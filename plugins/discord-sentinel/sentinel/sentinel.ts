@@ -880,6 +880,18 @@ function dropStaleLock(botName: string) {
   quitScreen(screenNameFor(botName))
 }
 
+const listsScreen = (ids: string[], botName: string) =>
+  ids.some(id => id.slice(id.indexOf('.') + 1) === screenNameFor(botName))
+
+/**
+ * What to make of a live lock found while connecting. It is stale only when a
+ * trusted listing shows no screen for it; in doubt the session is adopted, and
+ * the monitor's own checks settle it.
+ */
+export function adoptionVerdict(screenIds: string[] | null, botName: string): 'adopt' | 'stale' {
+  return screenIds && !listsScreen(screenIds, botName) ? 'stale' : 'adopt'
+}
+
 function removeLock(botName: string) {
   try {
     unlinkSync(getLockPath(botName))
@@ -1438,7 +1450,13 @@ function createClient(botName: string, config: BotConfig): Client {
 async function connectBot(botName: string, state: BotState): Promise<void> {
   if (state.status === 'connecting' || state.status === 'disconnecting' || state.status === 'spawning' || state.status === 'active' || state.status === 'errored') return
 
-  if (isSessionActive(botName)) {
+  let active = isSessionActive(botName)
+  // After a reboot the lock's PID may be an unrelated process.
+  if (active && adoptionVerdict(listScreenIds(), botName) === 'stale') {
+    dropStaleLock(botName)
+    active = false
+  }
+  if (active) {
     log(`[${botName}] Active session detected — staying disconnected`)
     state.status = 'active'
     // The lock monitor needs a start time; a session that predates this daemon
@@ -1579,7 +1597,7 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     state.tickCount = (state.tickCount ?? 0) + 1
     const ids = state.tickCount % SCREEN_CHECK_TICKS === 0 ? io.listScreenIds() : null
     if (ids) {
-      const id = ids.find(id => id.slice(id.indexOf('.') + 1) === screenNameFor(botName))
+      const id = ids.find(id => listsScreen([id], botName))
       state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
       if (id) screen = classifyScreen(io.captureScreen(id))
       // Hooks do not run while the trust prompt is up, so a ready session is
@@ -1685,6 +1703,22 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
+      // The last look before ending a session: is the lock's PID still it?
+      let screenIsGone = false
+      if (kill) {
+        const ids = io.listScreenIds()
+        if (!ids) {
+          // Cannot tell, so touch nothing. A kill the screen called for needs
+          // the screen read again, which the next tick then does.
+          if (input.screen) state.tickCount = (state.tickCount ?? 1) - 1
+          return
+        }
+        screenIsGone = !listsScreen(ids, botName)
+        if (kill === 'stale-screen' && !screenIsGone) {
+          state.screenMisses = 0
+          return
+        }
+      }
       if (input.failure && notify === `failure_${input.failure.type}`) state.failureHandledAt = input.failure.at
       if (notify === 'not_ready') state.notReadyNotified = true
       if (kill) {
@@ -1693,7 +1727,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         state.pendingWake = undefined
         state.screenMisses = 0
-        if (kill === 'stale-screen') dropStaleLock(botName)
+        // Without its screen the PID may be anyone's by now: never signal it.
+        if (screenIsGone) dropStaleLock(botName)
         else killSession(botName)
         if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }

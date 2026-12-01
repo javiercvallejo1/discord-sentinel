@@ -11,6 +11,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
+  adoptionVerdict,
   buildBotSettings,
   buildSpawnWrapper,
   buildWakePrompt,
@@ -994,6 +995,15 @@ describe('listScreenIds', () => {
   })
 })
 
+describe('adoptionVerdict', () => {
+  test('calls a lock stale only when a trusted listing lacks the screen', () => {
+    expect(adoptionVerdict(['1.claude-test-a'], 'test-a')).toBe('adopt')
+    expect(adoptionVerdict(null, 'test-a')).toBe('adopt')
+    expect(adoptionVerdict([], 'test-a')).toBe('stale')
+    expect(adoptionVerdict(['1.claude-test-a0', '2.other'], 'test-a')).toBe('stale')
+  })
+})
+
 // ── The monitor tick (real files; Discord and the screen listing are stubbed) ─
 describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   const name = 'test-tick'
@@ -1043,7 +1053,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     dir = mkdtempSync(join(tmpdir(), 'sentinel-tick-'))
     rmSync(run(), { recursive: true, force: true })
     mkdirSync(run(), { recursive: true })
-    sent = []; connects = 0; listing = null; screenText = ''; pids = []
+    sent = []; connects = 0; screenText = ''; pids = []
+    listing = [`124.claude-${name}`]  // a trusted listing that has the session
   })
   afterEach(() => {
     quitScreen(`claude-${name}`)
@@ -1058,6 +1069,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('never counts an untrustworthy listing as a missing screen', async () => {
     const child = liveSession()
     const state = launched()
+    listing = null
     await ticks(state, 20)
     expect(state.screenMisses).toBe(0)
     expect(alive(child.pid)).toBe(true)
@@ -1103,6 +1115,85 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     } finally {
       kill.mockRestore()
     }
+  })
+
+  // Before any session is ended, one more listing says whether the lock's PID is
+  // still that session. process.kill is stubbed: no real process is involved.
+  describe('ending a session', () => {
+    const pid = 999_999
+    let kill: ReturnType<typeof spyOn<typeof process, 'kill'>>
+    beforeEach(() => {
+      writeFileSync(lock(), `${pid}\n`)
+      kill = spyOn(process, 'kill').mockImplementation(() => true)
+    })
+    afterEach(() => { kill.mockRestore() })
+    const signals = () => kill.mock.calls.filter(([, signal]) => signal !== 0)
+
+    test('signals the PID when the screen is there', async () => {
+      const state = launched()
+      put('sleep')
+      await ticks(state)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(existsSync(lock())).toBe(false)
+    })
+
+    test('only drops the lock, whatever the reason, when the screen is gone', async () => {
+      const state = launched('pinned')
+      listing = [`124.claude-${name}0`]
+      put('sleep')
+      await ticks(state)
+      expect(signals()).toEqual([])
+      expect(existsSync(lock())).toBe(false)
+      expect(existsSync(join(run(), 'sleep'))).toBe(false)
+      expect(logged()).toContain(`Stale lock: PID ${pid} is alive`)
+      await ticks(state)
+      expect(connects).toBe(1)
+      expect(sent).toEqual([])
+    })
+
+    test('does nothing while the listing cannot be trusted, and decides again on the next tick', async () => {
+      const state = launched('pinned')
+      put('failure.json', '{"error_type":"authentication_failed"}')
+      put('sleep')
+      listing = null
+      await ticks(state, 3)
+      expect(signals()).toEqual([])
+      expect(existsSync(lock())).toBe(true)
+      expect(existsSync(join(run(), 'sleep'))).toBe(true)
+      expect(state).toMatchObject({ expectReady: true, pendingWake: wake })
+      rmSync(join(run(), 'sleep'))
+      await ticks(state)
+      expect(state.failureHandledAt).toBeUndefined()
+      expect(sent).toEqual([])
+      listing = [`124.claude-${name}`]
+      await ticks(state)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(sent).toHaveLength(1)
+      expect(state).toMatchObject({ expectReady: false, pendingWake: undefined })
+    })
+
+    // The screen is only captured every fifth tick, so a skipped kill must not
+    // wait for the next one.
+    test('looks at the screen again at once after skipping a kill it called for', async () => {
+      const state = launched()
+      screenText = "You've hit your limit\n /rate-limit-options"
+      const answers = [listing, null]  // the screen check, then the kill-time check
+      const flaky = { ...io, listScreenIds: () => answers.length ? answers.shift()! : listing }
+      for (let i = 0; i < 5; i++) await monitorTick(name, state, flaky)
+      expect(signals()).toEqual([])
+      await monitorTick(name, state, flaky)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(sent).toHaveLength(1)
+    })
+
+    test('keeps a session whose screen turns up again at the last moment', async () => {
+      const state = launched()
+      state.screenMisses = 2
+      await ticks(state)
+      expect(signals()).toEqual([])
+      expect(existsSync(lock())).toBe(true)
+      expect(state.screenMisses).toBe(0)
+    })
   })
 
   test('on first readiness drops the wake message, once', async () => {

@@ -6,14 +6,17 @@
  * locks/logs/personalities directories as soon as it is imported.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { spawnSync } from 'child_process'
+import { execFileSync, spawnSync } from 'child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
+  adoptionVerdict,
+  buildStatus,
+  createStatusPublisher,
   buildBotSettings,
   buildSpawnWrapper,
-  buildWakePrompt,
+  buildWakeFile,
   captureScreen,
   chooseResume,
   createSyncState,
@@ -50,6 +53,10 @@ import {
   runPluginSync,
   spawnSession,
   type TickInput,
+  resolveSentinelDir,
+  updateAllowlist,
+  usableBots,
+  WAKE_PROMPT,
 } from './sentinel.ts'
 
 const CLAUDE = '/usr/local/bin/claude'
@@ -160,9 +167,9 @@ describe('claudeLaunchLine session options', () => {
   test('resumes the pinned session with a permission mode, settings file and wake prompt, the prompt last', () => {
     expect(claudeLaunchLine({
       claudeBin: CLAUDE, resume: { kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' },
-      permissionMode: 'auto', settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+      permissionMode: 'auto', settingsPath: '/s/run/a/settings.json', wake: true,
     })).toBe(
-      "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --permission-mode 'auto' --settings '/s/run/a/settings.json' --resume '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' -- \"$(cat '/s/run/a/wake.txt')\"")
+      "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --permission-mode 'auto' --settings '/s/run/a/settings.json' --resume '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' -- '" + WAKE_PROMPT + "'")
   })
 
   test('normalises the permission mode before building the flag', () => {
@@ -173,13 +180,17 @@ describe('claudeLaunchLine session options', () => {
       .toContain('--dangerously-skip-permissions')
   })
 
-  test('shell-escapes a single quote in the settings and wake prompt paths', () => {
-    const line = claudeLaunchLine({
-      claudeBin: CLAUDE, resume: { kind: 'fresh' },
-      settingsPath: "/home/o'brien/settings.json", wakePromptPath: "/home/o'brien/wake.txt",
-    })
+  test('shell-escapes a single quote in the settings path', () => {
+    const line = claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, settingsPath: "/home/o'brien/settings.json" })
     expect(line).toContain("--settings '/home/o'\\''brien/settings.json'")
-    expect(line).toEndWith("-- \"$(cat '/home/o'\\''brien/wake.txt')\"")
+  })
+
+  // The DM would be readable in `ps`: only a fixed prompt goes on the command line.
+  test('ends with the fixed wake prompt, quoted as it stands, when a DM woke the bot', () => {
+    const line = claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, wake: true })
+    expect(line).toEndWith(`-- '${WAKE_PROMPT}'`)
+    expect(line).not.toContain('$(')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).not.toContain(' -- ')
   })
 })
 
@@ -223,11 +234,11 @@ describe('buildSpawnWrapper session options', () => {
     const resume = { kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' }
     const script = buildSpawnWrapper(wrapperOptions({
       config: { token: 'tok', label: 'agent-1', permission_mode: 'auto' },
-      resume, settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+      resume, settingsPath: '/s/run/a/settings.json', wake: true,
     }))
     expect(script.trimEnd().split('\n').at(-1)).toBe(claudeLaunchLine({
       claudeBin: CLAUDE, resume: resume as any, permissionMode: 'auto',
-      settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+      settingsPath: '/s/run/a/settings.json', wake: true,
     }))
     expect(script).not.toContain('--dangerously-skip-permissions')
   })
@@ -278,6 +289,20 @@ describe('parseRegistry', () => {
   test('an owner cleared in the file is cleared, not replaced by the previous one', () => {
     const previous = { owner_id: '42', default_project: '/srv/app' }
     expect(parseRegistry('{"_config":{"owner_id":""}}', previous)!.config.owner_id).toBe('')
+  })
+
+  // A removed owner must stop being authorised.
+  test('a missing owner_id is empty, never one carried over', () => {
+    const previous = { owner_id: '42', default_project: '/home/u/Documents' }
+    for (const text of ['{}', '{"_config":{}}', '{"_config":null}', '{"_config":{"default_project":"/x"}}']) {
+      expect(parseRegistry(text, previous)!.config.owner_id).toBe('')
+    }
+  })
+
+  // JSON.parse rounds an unquoted snowflake to some other id.
+  test('accepts an owner_id and a default_project only as text', () => {
+    const parsed = parseRegistry('{"_config":{"owner_id":123456789012345678,"default_project":7}}', DEFAULTS)!
+    expect(parsed.config).toEqual(DEFAULTS)
   })
 })
 
@@ -338,8 +363,9 @@ describe('buildSpawnWrapper', () => {
   test('records its own PID as the lock, atomically, after entering the project and before exec', () => {
     const lines = buildSpawnWrapper(wrapperOptions()).split('\n')
     const cd = lines.findIndex(l => l.startsWith("cd '/srv/app' ||"))
+    // The umask is the subshell's alone: claude must not inherit it. $$ is still the wrapper.
     const lock = lines.indexOf(
-      "echo $$ > '/home/u/.claude/discord-sentinel/locks/agent-1.lock.tmp' && " +
+      "( umask 077; echo $$ > '/home/u/.claude/discord-sentinel/locks/agent-1.lock.tmp' ) && " +
       "mv '/home/u/.claude/discord-sentinel/locks/agent-1.lock.tmp' '/home/u/.claude/discord-sentinel/locks/agent-1.lock'"
     )
     const exec = lines.findIndex(l => l.startsWith('exec '))
@@ -498,6 +524,33 @@ describe('bot-hook.sh contract', () => {
   })
 })
 
+describe('bot-hook.sh wake delivery', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-wake-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('the generated SessionStart command marks the session ready and prints the DM once', () => {
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), join(dir, 'bot-hook.sh'))
+    const run = runDirFor('test-hook', dir)
+    mkdirSync(run, { recursive: true })
+    const marker = join(dir, 'marker')
+    const file = buildWakeFile({
+      chatId: '1', messageId: '2', author: 'owner', attachmentCount: 0,
+      content: 'run `$(touch ' + marker + ')` "now" \'please\' %s \\n $HOME\n\n',
+    })
+    writeFileSync(join(run, 'wake.txt'), file)
+    const settings = buildBotSettings({ sentinelDir: dir, botName: 'test-hook', approval: false })
+    const command = (settings.hooks.SessionStart as any[])[0].hooks[0].command
+    const start = () => spawnSync('bash', ['-c', command], { input: '{"source":"startup"}' }).stdout.toString()
+
+    expect(start()).toContain(`=== WAKE MESSAGE ===\n${file}\n=== END WAKE MESSAGE ===\n`)
+    expect(existsSync(join(run, 'wake.txt'))).toBe(false)
+    expect(existsSync(join(run, 'ready'))).toBe(true)
+    expect(existsSync(marker)).toBe(false)
+    expect(start()).not.toContain('=== WAKE MESSAGE ===\n')
+  })
+})
+
 describe('readSessionPin', () => {
   let dir: string
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-pin-')) })
@@ -543,28 +596,27 @@ describe('readSessionPin', () => {
   })
 })
 
-// ── Wake prompt ───────────────────────────────────────────────────────────────
-describe('buildWakePrompt', () => {
+// ── Wake message ──────────────────────────────────────────────────────────────
+describe('buildWakeFile', () => {
   const message = { chatId: '111', messageId: '222', author: 'owner', content: 'hello\nthere $HOME', attachmentCount: 0 }
   const expected = (attachments: string) =>
-    '[discord-sentinel] You were just woken by a Discord DM. It arrived before this session connected, so it will not come through the channel again. Handle it now and answer with the Discord reply tool.\n' +
-    '\n' +
-    'chat_id: 111\n' +
-    'message_id: 222\n' +
-    'from: owner\n' +
+    'chat_id: 111\nmessage_id: 222\nfrom: owner\n' +
     `attachments: ${attachments}\n` +
-    'message:\n' +
-    'hello\nthere $HOME\n' +
-    '\n' +
-    'After answering, call fetch_messages once for this chat_id to catch anything sent while you were starting.'
+    'message:\nhello\nthere $HOME'  // no trailing newline
 
-  // toBe also pins down the missing trailing newline: $(cat …) would strip one.
-  test('is the contract text, with the message verbatim', () => {
-    expect(buildWakePrompt(message)).toBe(expected('0'))
+  test('is the contract block, with the message verbatim', () => {
+    expect(buildWakeFile(message)).toBe(expected('0'))
   })
 
   test('says how to fetch attachments when there are some', () => {
-    expect(buildWakePrompt({ ...message, attachmentCount: 2 })).toBe(expected('2 (use download_attachment with the ids above)'))
+    expect(buildWakeFile({ ...message, attachmentCount: 2 })).toBe(expected('2 (use download_attachment with the ids above)'))
+  })
+})
+
+describe('WAKE_PROMPT', () => {
+  test('is the contract text, with no apostrophe to quote', () => {
+    expect(WAKE_PROMPT).toBe('[discord-sentinel] A Discord DM woke you. It arrived before this session connected, so it will not come through the channel again. Its details are in your context between the "=== WAKE MESSAGE ===" markers. Handle it now and answer with the Discord reply tool, then call fetch_messages once for that chat_id to catch anything sent while you were starting.')
+    expect(WAKE_PROMPT).not.toContain("'")
   })
 })
 
@@ -609,6 +661,7 @@ describe.skipIf(!hasScreen)('launchInScreen', () => {
     expect(pid).not.toBeNull()
     expect(alive(pid!)).toBe(true)
     expect(readFileSync(join(dir, `${name}.lock`), 'utf8').trim()).toBe(String(pid))
+    expect(statSync(join(dir, `${name}.lock`)).mode & 0o777).toBe(0o600)
     // The wrapper's own PID became the launched program through exec.
     expect(spawnSync('ps', ['-o', 'command=', '-p', String(pid)]).stdout.toString())
       .toContain(`${fakeClaude} --channels`)
@@ -728,8 +781,10 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     pid = launched?.pid ?? null
     expect(launched?.resume).toBe('fresh')
     const args = await recordedArgs(dir)
-    expect(args.at(-1)).toBe(buildWakePrompt(wake(content)))
+    expect(args.at(-1)).toBe(WAKE_PROMPT)
     expect(args.at(-2)).toBe('--')
+    expect(args.join()).not.toContain('second line')
+    expect(readFileSync(join(run(), 'wake.txt'), 'utf8')).toBe(buildWakeFile(wake(content)))
     expect(args).toContain(join(run(), 'settings.json'))
     expect(existsSync(marker)).toBe(false)
     expect(mode(join(run(), 'wake.txt'))).toBe(0o600)
@@ -793,7 +848,8 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     writeFileSync(join(sessions, 'other.jsonl'), '{}\n')
     writeFileSync(join(run, 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
     writeFileSync(join(dir, 'fake-claude'),
-      `#!/bin/bash\necho "$*" >> '${dir}/launches'\ncase " $* " in *" --resume "*) exit 1;; esac\n${recordAndStay(dir)}`,
+      // The failing launch takes the wake file with it: the retry must write it again.
+      `#!/bin/bash\necho "$*" >> '${dir}/launches'\ncase " $* " in *" --resume "*) rm -f '${run}/wake.txt'; exit 1;; esac\n${recordAndStay(dir)}`,
       { mode: 0o755 })
     writeFileSync(join(dir, 'spawn.ts'), `
       import { hasResumableSession, spawnSession } from ${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}
@@ -817,7 +873,8 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--resume')
     expect(args).not.toContain('--continue')
-    expect(args.at(-1)).toContain('message:\nhi\n')
+    expect(args.at(-1)).toBe(WAKE_PROMPT)
+    expect(readFileSync(join(run, 'wake.txt'), 'utf8')).toEndWith('message:\nhi')
     const launches = (await waitForFile(join(dir, 'launches'))).match(/--channels/g)
     expect(launches).toHaveLength(2)
     expect(readFileSync(join(dir, 'launches'), 'utf8')).toContain(`--resume ${UUID}`)
@@ -961,6 +1018,13 @@ describe('owner-facing copy', () => {
     }
   })
 
+  test('words the sync results', () => {
+    expect(renderMessage('sync_failed', { version: '2.0.0' }))
+      .toBe('⚠️ Discord Sentinel could not install dependencies for v2.0.0. Run /doctor.')
+    expect(renderMessage('sync_done', { version: '2.0.0' }))
+      .toBe('🔄 Discord Sentinel updated to v2.0.0. Restarting to load it.')
+  })
+
   test('names the folder to trust', () => {
     expect(renderMessage('trust_prompt', { label: 'A', project: '/p' })).toContain('`/p`')
   })
@@ -991,6 +1055,15 @@ describe('listScreenIds', () => {
     expect(listScreenIds(fake(`${listing}; kill -9 $$`))).toBeNull()         // killed
     expect(listScreenIds(fake("echo 'Cannot open your terminal'; exit 1"))).toBeNull()
     expect(listScreenIds(join(dir, 'missing'))).toBeNull()                   // cannot run
+  })
+})
+
+describe('adoptionVerdict', () => {
+  test('calls a lock stale only when a trusted listing lacks the screen', () => {
+    expect(adoptionVerdict(['1.claude-test-a'], 'test-a')).toBe('adopt')
+    expect(adoptionVerdict(null, 'test-a')).toBe('adopt')
+    expect(adoptionVerdict([], 'test-a')).toBe('stale')
+    expect(adoptionVerdict(['1.claude-test-a0', '2.other'], 'test-a')).toBe('stale')
   })
 })
 
@@ -1043,7 +1116,9 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     dir = mkdtempSync(join(tmpdir(), 'sentinel-tick-'))
     rmSync(run(), { recursive: true, force: true })
     mkdirSync(run(), { recursive: true })
-    sent = []; connects = 0; listing = null; screenText = ''; pids = []
+    mkdirSync(dirname(lock()), { recursive: true })
+    sent = []; connects = 0; screenText = ''; pids = []
+    listing = [`124.claude-${name}`]  // a trusted listing that has the session
   })
   afterEach(() => {
     quitScreen(`claude-${name}`)
@@ -1058,6 +1133,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('never counts an untrustworthy listing as a missing screen', async () => {
     const child = liveSession()
     const state = launched()
+    listing = null
     await ticks(state, 20)
     expect(state.screenMisses).toBe(0)
     expect(alive(child.pid)).toBe(true)
@@ -1105,7 +1181,103 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     }
   })
 
-  test('on first readiness drops the wake message, once', async () => {
+  // Before any session is ended, one more listing says whether the lock's PID is
+  // still that session. process.kill is stubbed: no real process is involved.
+  describe('ending a session', () => {
+    const pid = 999_999
+    let kill: ReturnType<typeof spyOn<typeof process, 'kill'>>
+    beforeEach(() => {
+      writeFileSync(lock(), `${pid}\n`)
+      kill = spyOn(process, 'kill').mockImplementation(() => true)
+    })
+    afterEach(() => { kill.mockRestore() })
+    const signals = () => kill.mock.calls.filter(([, signal]) => signal !== 0)
+
+    test('signals the PID when the screen is there', async () => {
+      const state = launched()
+      put('sleep')
+      await ticks(state)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(existsSync(lock())).toBe(false)
+    })
+
+    test('only drops the lock, whatever the reason, when the screen is gone', async () => {
+      const state = launched('pinned')
+      listing = [`124.claude-${name}0`]
+      put('sleep')
+      await ticks(state)
+      expect(signals()).toEqual([])
+      expect(existsSync(lock())).toBe(false)
+      expect(existsSync(join(run(), 'sleep'))).toBe(false)
+      expect(logged()).toContain(`Stale lock: PID ${pid} is alive`)
+      await ticks(state)
+      expect(connects).toBe(1)
+      expect(sent).toEqual([])
+    })
+
+    test('does nothing while the listing cannot be trusted, and decides again on the next tick', async () => {
+      const state = launched('pinned')
+      put('failure.json', '{"error_type":"authentication_failed"}')
+      put('sleep')
+      listing = null
+      await ticks(state, 3)
+      expect(signals()).toEqual([])
+      expect(existsSync(lock())).toBe(true)
+      expect(existsSync(join(run(), 'sleep'))).toBe(true)
+      expect(state).toMatchObject({ expectReady: true, pendingWake: wake })
+      rmSync(join(run(), 'sleep'))
+      await ticks(state)
+      expect(state.failureHandledAt).toBeUndefined()
+      expect(sent).toEqual([])
+      listing = [`124.claude-${name}`]
+      await ticks(state)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(sent).toHaveLength(1)
+      expect(state).toMatchObject({ expectReady: false, pendingWake: undefined })
+    })
+
+    // The screen is only captured every fifth tick, so a skipped kill must not
+    // wait for the next one.
+    test('looks at the screen again at once after skipping a kill it called for', async () => {
+      const state = launched()
+      screenText = "You've hit your limit\n /rate-limit-options"
+      const answers = [listing, null]  // the screen check, then the kill-time check
+      const flaky = { ...io, listScreenIds: () => answers.length ? answers.shift()! : listing }
+      for (let i = 0; i < 5; i++) await monitorTick(name, state, flaky)
+      expect(signals()).toEqual([])
+      await monitorTick(name, state, flaky)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(sent).toHaveLength(1)
+    })
+
+    test('keeps a session whose screen turns up again at the last moment', async () => {
+      const state = launched()
+      state.screenMisses = 2
+      await ticks(state)
+      expect(signals()).toEqual([])
+      expect(existsSync(lock())).toBe(true)
+      expect(state.screenMisses).toBe(0)
+    })
+  })
+
+  test('notes the session PID and id for status.json, and forgets them when it ends', async () => {
+    const child = liveSession()
+    const state = launched()
+    pinNow()
+    utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
+    await ticks(state)
+    expect(state.sessionPid).toBe(child.pid)
+    expect(state.sessionId).toBeUndefined()  // that pin is an earlier session's
+    pinNow()
+    await ticks(state)
+    expect(state.sessionId).toBe(UUID)
+    rmSync(lock())
+    await ticks(state)
+    expect([state.sessionPid, state.sessionId]).toEqual([undefined, undefined])
+  })
+
+  // The hook prints the file and deletes it; deleting it here could beat the hook.
+  test('on first readiness forgets the pending DM but leaves wake.txt to the hook', async () => {
     liveSession()
     const state = launched()
     put('wake.txt', 'x')
@@ -1116,9 +1288,6 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     await ticks(state)
     expect(state.readyAt).toBeGreaterThan(0)
     expect(state.pendingWake).toBeUndefined()
-    expect(existsSync(join(run(), 'wake.txt'))).toBe(false)
-    put('wake.txt', 'x')
-    await ticks(state)
     expect(existsSync(join(run(), 'wake.txt'))).toBe(true)
   })
 
@@ -1268,7 +1437,9 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
 
   test('tells the owner when a launch dies before it is ready', async () => {
     const state = launched('continue')
+    put('wake.txt', 'x')
     await ticks(state, 2)
+    expect(existsSync(join(run(), 'wake.txt'))).toBe(false)  // never delivered to a later session
     expect(connects).toBe(1)
     expect(sent).toEqual([renderMessage('died_before_ready', { label: 'Test Tick' })])
     expect(logged()).not.toContain('wake-secret')
@@ -1305,6 +1476,18 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(existsSync(lock())).toBe(false)
   }, 20000)
 
+  // screen may still be writing when `-X hardcopy` returns.
+  test('captures the whole screen every time, into a file that already exists', async () => {
+    execFileSync('screen', ['-dmS', `claude-${name}`, 'bash', '-c', 'echo capture-me; exec sleep 30'])
+    let id: string | undefined
+    for (let i = 0; i < 50 && !(id && captureScreen(id).includes('capture-me')); i++) {
+      await new Promise(r => setTimeout(r, 100))
+      id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
+    }
+    const captures = Array.from({ length: 150 }, () => captureScreen(id!))
+    expect(captures.filter(text => !text.includes('capture-me'))).toEqual([])
+  }, 30000)
+
   // The slow death the launch ladder cannot see: claude accepts the launch, then
   // fails to resume a second or two later.
   test('relaunches fresh, with the same DM, when a pinned session dies before it is ready', async () => {
@@ -1314,7 +1497,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     // could still count as "since the launch".
     utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
     writeFileSync(join(dir, 'fake-claude'),
-      `#!/bin/bash\ncase " $* " in *" --resume "*) sleep 2; exit 1;; esac\n${recordAndStay(dir)}`, { mode: 0o755 })
+      `#!/bin/bash\ncase " $* " in *" --resume "*) sleep 2; rm -f '${run()}/wake.txt'; exit 1;; esac\n${recordAndStay(dir)}`, { mode: 0o755 })
     process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
     const state = newState()
     const startedAt = Date.now()
@@ -1328,7 +1511,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     pids.push(Number(readFileSync(lock(), 'utf8')))
     expect(args).not.toContain('--resume')
     expect(args).not.toContain('--continue')
-    expect(args.at(-1)).toBe(buildWakePrompt(wake))
+    expect(args.at(-1)).toBe(WAKE_PROMPT)
+    expect(readFileSync(join(run(), 'wake.txt'), 'utf8')).toBe(buildWakeFile(wake))
     expect(readFileSync(join(run(), 'session.json'), 'utf8').trim()).toBe('{}')
     expect(state).toMatchObject({ status: 'active', expectReady: true, launchedPinned: false, freshRetried: true, pendingWake: wake })
     expect(state.sessionStartedAt).toBeGreaterThan(startedAt)
@@ -1546,7 +1730,7 @@ describe('runPluginSync', () => {
     expect(read('sentinel.ts')).toContain('2.0.0')
     expect(read('doctor')).toContain('2.0.0')
     expect(read('.synced-version')).toBe('2.0.0\n')
-    expect(sent).toHaveLength(1)
+    expect(sent).toEqual([renderMessage('sync_done', { version: '2.0.0' })])
     expect(restarts).toBe(1)
     await sync()  // nothing more until the process has restarted
     expect(installs).toBe(1)
@@ -1723,6 +1907,202 @@ describe('runPluginSync', () => {
     rmSync(join(root, 'installed_plugins.json'))
     await sync()
     expect(readdirSync(dest)).toEqual([])
+  })
+})
+
+// ── status.json ───────────────────────────────────────────────────────────────
+describe('buildStatus', () => {
+  const token = 'secret-token-value'
+  const startedAt = Date.parse('2026-12-01T10:00:00.000Z')
+  const build = (bots: Array<[string, ReturnType<typeof newBotState>]>, now = startedAt + 1000) =>
+    buildStatus({ version: '2.0.0', pid: 123, startedAt, now, bots: new Map(bots), defaultProject: '/home/u/Documents' })
+
+  test('describes an idle bot, with nulls for what is not set', () => {
+    expect(build([['agent-1', newBotState({ token, label: 'Agent 1' })]])).toEqual({
+      version: '2.0.0', pid: 123, started_at: '2026-12-01T10:00:00.000Z', updated_at: '2026-12-01T10:00:01.000Z',
+      bots: {
+        'agent-1': {
+          label: 'Agent 1', status: 'idle', project: '/home/u/Documents',
+          model: null, effort: null, permission_mode: 'bypass', session: null,
+        },
+      },
+    })
+  })
+
+  test('describes the session of an active bot', () => {
+    const state = newBotState({ token, label: 'A', project: '/p', model: 'opus', effort: 'high', permission_mode: 'atuo' })
+    markLaunched(state, startedAt, 'fresh', { chatId: '1', messageId: '2', author: 'o', content: 'wake-secret', attachmentCount: 0 })
+    Object.assign(state, { sessionPid: 456, sessionId: UUID, readyAt: startedAt + 500 })
+    const status = build([['a', state]])
+    expect(status.bots.a).toEqual({
+      label: 'A', status: 'active', project: '/p', model: 'opus', effort: 'high', permission_mode: 'manual',
+      session: { pid: 456, started_at: '2026-12-01T10:00:00.000Z', session_id: UUID, ready: true },
+    })
+    expect(JSON.stringify(status)).not.toContain(token)
+    expect(JSON.stringify(status)).not.toContain('wake-secret')
+  })
+
+  test('reports an unknown id and readiness, and no session without a PID or when not active', () => {
+    const state = newBotState({ token, label: 'A' })
+    markLaunched(state, startedAt, 'fresh')
+    expect(build([['a', state]]).bots.a.session).toBeNull()
+    state.sessionPid = 456
+    expect(build([['a', state]]).bots.a.session).toMatchObject({ session_id: null, ready: false })
+    state.status = 'spawning'
+    expect(build([['a', state]]).bots.a.session).toBeNull()
+  })
+})
+
+describe('createStatusPublisher', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-status-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('writes privately and atomically, on a change and otherwise every 30 seconds', () => {
+    const file = join(dir, 'status.json')
+    let now = 1_000_000
+    const state = newBotState({ token: 't', label: 'A' })
+    const publish = createStatusPublisher(file,
+      at => buildStatus({ version: '1', pid: 1, startedAt: 0, now: at, bots: new Map([['a', state]]), defaultProject: '/p' }),
+      () => now)
+    const written = () => JSON.parse(readFileSync(file, 'utf8'))
+    writeFileSync(file, 'old', { mode: 0o644 })
+    publish()
+    expect(mode(file)).toBe(0o600)
+    expect(readdirSync(dir)).toEqual(['status.json'])
+    const first = written().updated_at
+    now += 29_999
+    publish()
+    expect(written().updated_at).toBe(first)
+    now += 1
+    publish()
+    expect(written().updated_at).not.toBe(first)
+    now += 1
+    state.status = 'errored'
+    publish()
+    expect(written().bots.a.status).toBe('errored')
+  })
+
+  test('does not throw when the file cannot be written, and tries again', () => {
+    const file = join(dir, 'missing', 'status.json')
+    const publish = createStatusPublisher(file, at => buildStatus({ version: '1', pid: 1, startedAt: 0, now: at, bots: new Map(), defaultProject: '/p' }))
+    publish()
+    mkdirSync(join(dir, 'missing'))
+    publish()
+    expect(existsSync(file)).toBe(true)
+  })
+})
+
+// The command-line reader of status.json.
+describe.skipIf(!hasJq)('doctor --status', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('reads the state the daemon publishes, without the token', () => {
+    const token = 'secret-token-value'
+    const sentinelDir = join(dir, 'sentinel')
+    mkdirSync(sentinelDir)
+    writeFileSync(join(sentinelDir, 'bots.json'),
+      JSON.stringify({ _config: { owner_id: '42' }, 'test-status': { token, label: 'Test Status' } }))
+    const state = newBotState({ token, label: 'Test Status' })
+    markLaunched(state, Date.now(), 'fresh')
+    state.sessionPid = 456
+    createStatusPublisher(join(sentinelDir, 'status.json'), now => buildStatus({
+      version: '2.0.0', pid: 123, startedAt: now, now, bots: new Map([['test-status', state]]), defaultProject: '/p',
+    }))()
+
+    const r = spawnSync('bash', [join(import.meta.dir, '..', 'scripts', 'doctor.sh'), '--status'], {
+      env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), SENTINEL_DIR: sentinelDir, SENTINEL_SKIP_SERVICE: '1' },
+    })
+    expect(r.status).toBe(0)
+    const out = r.stdout.toString()
+    const report = JSON.parse(out)
+    expect(report.source).toBe('daemon')
+    expect(report.daemon).toMatchObject({ version: '2.0.0', pid: 123 })
+    expect(report.bots['test-status']).toMatchObject({ status: 'active', session: { pid: 456, ready: false } })
+    expect(out + r.stderr.toString()).not.toContain(token)
+  })
+})
+
+// ── Hardening ─────────────────────────────────────────────────────────────────
+describe('usableBots', () => {
+  test('loads the good entries and names each one it skips, without its value', () => {
+    const { bots, problems } = usableBots({
+      'agent-1': { token: 't1', label: 'A' },
+      'agent-2': null,
+      'agent-3': 'secret-string',
+      'agent-4': ['secret-in-array'],
+      'agent-5': { label: 'no token' },
+      'agent-6': { token: 12345 },
+      '../test-evil': { token: 'secret-evil' },
+      'agent-7': { token: 't7', label: 'B' },
+    } as any)
+    expect(Object.keys(bots)).toEqual(['agent-1', 'agent-7'])
+    expect(problems).toHaveLength(6)
+    for (const name of ['agent-2', 'agent-3', 'agent-4', 'agent-5', 'agent-6', '../test-evil']) {
+      expect(problems.filter(p => p.includes(JSON.stringify(name)))).toHaveLength(1)
+    }
+    expect(problems.join()).not.toContain('secret')
+    expect(problems.join()).not.toContain('12345')
+  })
+})
+
+describe('updateAllowlist', () => {
+  test('adds the owner when missing, leaving other entries', () => {
+    expect(updateAllowlist(['7'], '42', '')).toEqual(['7', '42'])
+    expect(updateAllowlist(undefined, '42', '')).toEqual(['42'])
+  })
+
+  test('replaces the previous owner when the owner changes', () => {
+    expect(updateAllowlist(['7', '41', '8'], '42', '41')).toEqual(['7', '8', '42'])
+    expect(updateAllowlist(['41', '42'], '42', '41')).toEqual(['42'])
+  })
+
+  test('is null when nothing has to change', () => {
+    expect(updateAllowlist(['42', '7'], '42', '')).toBeNull()
+    expect(updateAllowlist(['42'], '42', '42')).toBeNull()
+  })
+
+  test('changes nothing while no owner is configured', () => {
+    expect(updateAllowlist(['41'], '', '41')).toBeNull()
+  })
+})
+
+describe('resolveSentinelDir', () => {
+  test('treats an empty value as unset and makes a relative one absolute', () => {
+    expect(resolveSentinelDir(undefined, '/home/u')).toBe('/home/u/.claude/discord-sentinel')
+    expect(resolveSentinelDir('', '/home/u')).toBe('/home/u/.claude/discord-sentinel')
+    expect(resolveSentinelDir('/srv/s/', '/home/u')).toBe('/srv/s')
+    expect(resolveSentinelDir('rel/s', '/home/u')).toBe(join(process.cwd(), 'rel/s'))
+  })
+})
+
+describe('importing sentinel.ts', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-import-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  const run = (code: string, env: Record<string, string>) => spawnSync(process.execPath, ['-e',
+    `const m = await import(${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}); ${code}; process.exit(0)`,
+  ], { cwd: join(import.meta.dir, '..'), env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), ...env } })
+
+  test('writes nothing, with or without SENTINEL_DIR', () => {
+    mkdirSync(join(dir, 'home'))
+    expect(run('', { SENTINEL_DIR: join(dir, 'sentinel') }).status).toBe(0)
+    expect(run('', {}).status).toBe(0)
+    expect(readdirSync(dir)).toEqual(['home'])
+    expect(existsSync(join(dir, 'home', '.claude'))).toBe(false)  // bun may add its own caches
+  })
+
+  test('creates private directories only when something has to be written', () => {
+    const sentinelDir = join(dir, 'sentinel')
+    mkdirSync(join(sentinelDir, 'logs'), { recursive: true })
+    chmodSync(join(sentinelDir, 'logs'), 0o755)
+    const r = run('m.createSentinelDirs()', { SENTINEL_DIR: sentinelDir })
+    expect(r.status).toBe(0)
+    expect(readdirSync(sentinelDir).sort()).toEqual(['locks', 'logs', 'personalities', 'run'])
+    for (const name of ['locks', 'logs', 'personalities', 'run']) expect(mode(join(sentinelDir, name))).toBe(0o700)
   })
 })
 

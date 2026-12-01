@@ -41,10 +41,15 @@ import {
 } from 'fs'
 import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { join } from 'path'
+import { join, resolve } from 'path'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
-const SENTINEL_DIR = process.env.SENTINEL_DIR ?? join(homedir(), '.claude', 'discord-sentinel')
+/** SENTINEL_DIR as an absolute path; unset or empty means the default install. */
+export function resolveSentinelDir(value: string | undefined, home = homedir()): string {
+  return value ? resolve(value) : join(home, '.claude', 'discord-sentinel')
+}
+
+const SENTINEL_DIR = resolveSentinelDir(process.env.SENTINEL_DIR)
 const BOTS_FILE = join(SENTINEL_DIR, 'bots.json')
 const LOCKS_DIR = join(SENTINEL_DIR, 'locks')
 const LOGS_DIR = join(SENTINEL_DIR, 'logs')
@@ -57,9 +62,18 @@ const PLUGINS_DIR = join(homedir(), '.claude', 'plugins')
 // races (lock cleanup vs. respawn), short enough to avoid silent zombie loops.
 const MAX_RECLAIM_ATTEMPTS = 10
 
-mkdirSync(LOCKS_DIR, { recursive: true })
-mkdirSync(LOGS_DIR, { recursive: true })
-mkdirSync(PERSONALITIES_DIR, { recursive: true })
+const RUN_DIR = join(SENTINEL_DIR, 'run')
+
+// Importing this module writes nothing: directories are made at start-up, and by
+// the functions that write into them.
+function ensurePrivateDir(path: string) {
+  mkdirSync(path, { recursive: true, mode: 0o700 })
+  chmodSync(path, 0o700)  // `mode` only applies to a directory being created
+}
+
+export function createSentinelDirs() {
+  for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR]) ensurePrivateDir(path)
+}
 
 // Daily logs older than this are deleted at boot and then once a day.
 const LOG_KEEP_DAYS = 30
@@ -112,6 +126,8 @@ export interface BotState {
   pendingWake?: WakeMessage  // The waking DM, kept until the session is ready
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
+  sessionPid?: number  // For status.json
+  sessionId?: string  // From this session's pin, for status.json
 }
 
 export function newBotState(config: BotConfig): BotState {
@@ -129,6 +145,8 @@ function resetSessionState(state: BotState) {
   state.pendingWake = undefined
   state.screenMisses = 0
   state.tickCount = 0
+  state.sessionPid = undefined
+  state.sessionId = undefined
 }
 
 /**
@@ -154,10 +172,11 @@ export function markLaunched(
 // ── State ──────────────────────────────────────────────────────────────────────
 const bots = new Map<string, BotState>()
 const spawnCooldown = new Map<string, number>()
-let poolConfig: PoolConfig = {
+const DEFAULT_POOL: PoolConfig = {
   owner_id: '',
   default_project: join(homedir(), 'Documents'),
 }
+let poolConfig: PoolConfig = DEFAULT_POOL
 
 // ── Logging ────────────────────────────────────────────────────────────────────
 // Anything shaped like a Discord bot token.
@@ -182,6 +201,7 @@ function log(msg: string) {
   // to a file, which would be a second, unpruned copy of the log.
   if (process.stderr.isTTY) process.stderr.write(line)
   try {
+    mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 })
     const logFile = join(LOGS_DIR, `sentinel-${ts.slice(0, 10)}.log`)
     writeFileSync(logFile, line, { flag: 'a', mode: 0o600 })
   } catch {}
@@ -238,7 +258,8 @@ export const MESSAGES: Record<string, string> = {
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   died_before_ready: '⚠️ **{label}** started but exited before it was ready, so your message was not handled. Run /doctor, then DM the bot again.',
-  sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}; still running the previous version. Run /doctor.',
+  sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}. Run /doctor.',
+  sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */
@@ -366,6 +387,8 @@ export function classifyScreen(text: string): ScreenState {
   return null
 }
 
+const CAPTURE_WAIT_MS = 500
+
 /**
  * The visible screen of a session (`hardcopy` without `-h`, so no scrollback).
  * Empty on any error.
@@ -373,8 +396,16 @@ export function classifyScreen(text: string): ScreenState {
 export function captureScreen(sessionId: string): string {
   const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`)
   try {
+    ensurePrivateDir(LOCKS_DIR)
+    writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
     execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
-    return readFileSync(captureFile, 'utf8')
+    // The command can return before screen has written: even a blank screen
+    // ends up as a non-empty file.
+    for (let waited = 0; ; waited += 5) {
+      const text = readFileSync(captureFile, 'utf8')
+      if (text || waited >= CAPTURE_WAIT_MS) return text
+      Bun.sleepSync(5)
+    }
   } catch {
     return ''
   } finally {
@@ -752,9 +783,9 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
   if (!await installSourceDependencies(o, source, files, version)) return
   reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
   reconcileRuntimeFiles(source, o.destDir, files.filter(f => f.dst === 'sentinel.ts'))
-  writeFileSync(join(o.destDir, '.synced-version'), `${version}\n`, { mode: 0o600 })
+  writePrivateFile(join(o.destDir, '.synced-version'), `${version}\n`)
   log(`Auto-sync: v${version} deployed. Restarting...`)
-  await o.notify(`🔄 **Discord Sentinel auto-synced** to v${version}. Restarting daemon to pick up new code.`)
+  await o.notify(renderMessage('sync_done', { version }))
   restart()
 }
 
@@ -784,17 +815,122 @@ function installDependencies(cwd: string): Promise<void> {
   })
 }
 
+// ── status.json ────────────────────────────────────────────────────────────────
+// What the daemon knows, for `doctor --status` and the commands built on it.
+const STATUS_REFRESH_MS = 30_000  // Readers distrust a file older than 120 s
+const STATUS_CHECK_MS = 5000
+
+export interface StatusFile {
+  version: string
+  pid: number
+  started_at: string
+  updated_at: string
+  bots: Record<string, {
+    label: string
+    status: BotState['status']
+    project: string
+    model: string | null
+    effort: string | null
+    permission_mode: ReturnType<typeof normalizePermissionMode>
+    session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
+  }>
+}
+
+export function buildStatus(i: {
+  version: string
+  pid: number
+  startedAt: number
+  now: number
+  bots: Map<string, BotState>
+  defaultProject: string
+}): StatusFile {
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const entries: StatusFile['bots'] = {}
+  for (const [name, state] of i.bots) {
+    // Field by field: the config holds the token.
+    const { config, sessionPid, sessionStartedAt } = state
+    entries[name] = {
+      label: config.label,
+      status: state.status,
+      project: config.project || i.defaultProject,
+      model: config.model || null,
+      effort: config.effort || null,
+      permission_mode: normalizePermissionMode(config.permission_mode),
+      session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
+        ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
+        : null,
+    }
+  }
+  return { version: i.version, pid: i.pid, started_at: iso(i.startedAt), updated_at: iso(i.now), bots: entries }
+}
+
+/**
+ * Returns a function to call whenever state may have changed: it rewrites the
+ * file if anything did, or if the last write is old.
+ */
+export function createStatusPublisher(
+  path: string,
+  build: (now: number) => StatusFile,
+  clock: () => number = Date.now,
+): () => void {
+  let lastBody = ''
+  let lastAt = -Infinity
+  return () => {
+    const now = clock()
+    try {
+      const status = build(now)
+      const body = JSON.stringify({ ...status, updated_at: undefined })
+      if (body === lastBody && now - lastAt < STATUS_REFRESH_MS) return
+      writePrivateFile(path, JSON.stringify(status, null, 2) + '\n')
+      lastBody = body
+      lastAt = now
+    } catch (err: any) {
+      log(`Could not write status.json: ${err.message}`)
+    }
+  }
+}
+
+/** Set by the running daemon; does nothing in an imported module. */
+let publishStatus = () => {}
+
 // ── Channel auto-provisioning ──────────────────────────────────────────────────
-function provisionChannel(botName: string, config: BotConfig) {
+/**
+ * The allowFrom list of a bot's access.json with the owner in it, and the
+ * previous owner out if the owner changed. Null when it can stay as it is.
+ */
+export function updateAllowlist(allowFrom: unknown, owner: string, previousOwner: string): unknown[] | null {
+  if (!owner) return null
+  const current: unknown[] = Array.isArray(allowFrom) ? allowFrom : []
+  const next = current.filter(id => id === owner || !previousOwner || id !== previousOwner)
+  if (!next.includes(owner)) next.push(owner)
+  return next.length === current.length && next.every((id, i) => id === current[i]) ? null : next
+}
+
+/** Keep the owner on the allowlist of a channel that already has one. */
+function allowOwner(botName: string, accessFile: string, previousOwner: string) {
+  try {
+    const access = JSON.parse(readFileSync(accessFile, 'utf8'))
+    const allowFrom = updateAllowlist(access.allowFrom, poolConfig.owner_id, previousOwner)
+    if (!allowFrom) return
+    writePrivateFile(accessFile, JSON.stringify({ ...access, allowFrom }, null, 2))
+    log(`[${botName}] Updated the owner in access.json`)
+  } catch (err: any) {
+    log(`[${botName}] Left access.json as it is: ${err.message}`)
+  }
+}
+
+function provisionChannel(botName: string, config: BotConfig, previousOwner: string) {
   const channelDir = join(CHANNELS_DIR, `discord-${botName}`)
   mkdirSync(channelDir, { recursive: true, mode: 0o700 })
 
   const envFile = join(channelDir, '.env')
-  writeFileSync(envFile, `DISCORD_BOT_TOKEN=${config.token}\n`, { mode: 0o600 })
+  writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}\n`)
 
   const accessFile = join(channelDir, 'access.json')
-  if (!existsSync(accessFile) && poolConfig.owner_id) {
-    writeFileSync(accessFile, JSON.stringify({
+  if (existsSync(accessFile)) {
+    allowOwner(botName, accessFile, previousOwner)
+  } else if (poolConfig.owner_id) {
+    writePrivateFile(accessFile, JSON.stringify({
       dmPolicy: 'allowlist',
       allowFrom: [poolConfig.owner_id],
       groups: {},
@@ -880,6 +1016,18 @@ function dropStaleLock(botName: string) {
   quitScreen(screenNameFor(botName))
 }
 
+const listsScreen = (ids: string[], botName: string) =>
+  ids.some(id => id.slice(id.indexOf('.') + 1) === screenNameFor(botName))
+
+/**
+ * What to make of a live lock found while connecting. It is stale only when a
+ * trusted listing shows no screen for it; in doubt the session is adopted, and
+ * the monitor's own checks settle it.
+ */
+export function adoptionVerdict(screenIds: string[] | null, botName: string): 'adopt' | 'stale' {
+  return screenIds && !listsScreen(screenIds, botName) ? 'stale' : 'adopt'
+}
+
 function removeLock(botName: string) {
   try {
     unlinkSync(getLockPath(botName))
@@ -930,7 +1078,7 @@ export interface LaunchOptions {
   effort?: string
   permissionMode?: string | null  // As written in bots.json; normalised here
   settingsPath?: string
-  wakePromptPath?: string  // File whose content becomes the initial prompt
+  wake?: boolean  // A DM woke the bot: start with WAKE_PROMPT
 }
 
 export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
@@ -959,7 +1107,7 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   if (o.settingsPath) flags.push(`--settings '${sq(o.settingsPath)}'`)
   if (o.resume.kind === 'pinned') flags.push(`--resume '${sq(o.resume.sessionId)}'`)
   if (o.resume.kind === 'continue') flags.push('--continue')
-  if (o.wakePromptPath) flags.push(`-- "$(cat '${sq(o.wakePromptPath)}')"`)
+  if (o.wake) flags.push(`-- '${sq(WAKE_PROMPT)}'`)
   return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
 }
 
@@ -1067,24 +1215,24 @@ export interface WakeMessage {
 }
 
 /**
- * The initial prompt of a session started by a DM. No trailing newline: the
- * launch line passes it as "$(cat file)", which would strip one.
+ * The fixed initial prompt of a session started by a DM. The message itself
+ * reaches the session through its SessionStart hook: anything on a command line
+ * can be read by other local users with `ps`.
  */
-export function buildWakePrompt(m: WakeMessage): string {
+export const WAKE_PROMPT = '[discord-sentinel] A Discord DM woke you. It arrived before this session connected, so it will not come through the channel again. Its details are in your context between the "=== WAKE MESSAGE ===" markers. Handle it now and answer with the Discord reply tool, then call fetch_messages once for that chat_id to catch anything sent while you were starting.'
+
+/** The content of run/<bot>/wake.txt, which the hook prints once and deletes. */
+export function buildWakeFile(m: WakeMessage): string {
   const attachments = m.attachmentCount > 0
     ? `${m.attachmentCount} (use download_attachment with the ids above)`
     : '0'
   return [
-    '[discord-sentinel] You were just woken by a Discord DM. It arrived before this session connected, so it will not come through the channel again. Handle it now and answer with the Discord reply tool.',
-    '',
     `chat_id: ${m.chatId}`,
     `message_id: ${m.messageId}`,
     `from: ${m.author}`,
     `attachments: ${attachments}`,
     'message:',
     m.content,
-    '',
-    'After answering, call fetch_messages once for this chat_id to catch anything sent while you were starting.',
   ].join('\n')
 }
 
@@ -1099,7 +1247,7 @@ export interface SpawnWrapperOptions {
   lockPath: string
   resume: ResumeMode
   settingsPath?: string
-  wakePromptPath?: string
+  wake?: boolean
 }
 
 /**
@@ -1139,7 +1287,8 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
   lines.push(
     `mkdir -p '${sq(o.project)}'`,
     `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
-    `echo $$ > '${lock}.tmp' && mv '${lock}.tmp' '${lock}'`,
+    // The umask stays in the subshell, so claude's own files do not get it.
+    `( umask 077; echo $$ > '${lock}.tmp' ) && mv '${lock}.tmp' '${lock}'`,
     claudeLaunchLine({
       claudeBin: o.claudeBin,
       resume: o.resume,
@@ -1147,7 +1296,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
       effort: o.config.effort,
       permissionMode: o.config.permission_mode,
       settingsPath: o.settingsPath,
-      wakePromptPath: o.wakePromptPath,
+      wake: o.wake,
     }),
   )
   return lines.join('\n') + '\n'
@@ -1196,21 +1345,26 @@ export function resolveClaudeBin(): string {
   return claudePaths.find(p => existsSync(p)) ?? 'claude'
 }
 
-/** (Re)write a file only the owner can read. A `mode` option alone only applies to new files. */
-function writePrivateFile(path: string, content: string) {
-  rmSync(path, { force: true })
-  writeFileSync(path, content, { mode: 0o600 })
-  chmodSync(path, 0o600)
+/**
+ * (Re)write a file only the owner can read, in one step. A `mode` option alone
+ * only applies to new files.
+ */
+function writePrivateFile(path: string, content: string, mode = 0o600) {
+  const temp = `${path}.tmp-${process.pid}`
+  rmSync(temp, { force: true })
+  writeFileSync(temp, content, { mode })
+  chmodSync(temp, mode)
+  renameSync(temp, path)
 }
 
 /**
- * Set up run/<bot>/ for a new session: drop what the last one left, write the
- * settings file and the wake prompt. session.json, the pin, stays.
+ * Set up run/<bot>/ for a new session: drop what the last one left and write the
+ * settings file. session.json, the pin, stays.
  */
-function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
+function prepareRunDir(botName: string, config: BotConfig) {
   const runDir = runDirFor(botName)
-  mkdirSync(runDir, { recursive: true, mode: 0o700 })
-  chmodSync(runDir, 0o700)
+  ensurePrivateDir(RUN_DIR)
+  ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
   for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) {
@@ -1220,13 +1374,7 @@ function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
   const settingsPath = join(runDir, 'settings.json')
   const settings = buildBotSettings({ sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
-
-  let wakePromptPath: string | undefined
-  if (wake) {
-    wakePromptPath = join(runDir, 'wake.txt')
-    writePrivateFile(wakePromptPath, buildWakePrompt(wake))
-  }
-  return { runDir, settingsPath, wakePromptPath }
+  return { runDir, settingsPath }
 }
 
 /**
@@ -1247,7 +1395,7 @@ export async function spawnSession(
   }
 
   try {
-    const { runDir, settingsPath, wakePromptPath } = prepareRunDir(botName, config, wake)
+    const { runDir, settingsPath } = prepareRunDir(botName, config)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
@@ -1255,7 +1403,10 @@ export async function spawnSession(
       log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
-      writeFileSync(wrapperScript, buildSpawnWrapper({
+      // Written for every launch: the hook of a failed one may have consumed it.
+      if (wake) writePrivateFile(join(runDir, 'wake.txt'), buildWakeFile(wake))
+      ensurePrivateDir(LOCKS_DIR)
+      writePrivateFile(wrapperScript, buildSpawnWrapper({
         botName,
         config,
         project,
@@ -1265,8 +1416,8 @@ export async function spawnSession(
         lockPath: getLockPath(botName),
         resume,
         settingsPath,
-        wakePromptPath,
-      }), { mode: 0o700 })
+        wake: !!wake,
+      }), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
 
@@ -1364,6 +1515,7 @@ function createClient(botName: string, config: BotConfig): Client {
     spawnCooldown.set(botName, now)
 
     state.status = 'spawning'
+    publishStatus()
 
     try {
       // Fetch the full message: it is handed to the session, which was not
@@ -1410,6 +1562,8 @@ function createClient(botName: string, config: BotConfig): Client {
       const launched = await spawnSession(botName, state.config, wake)
       if (launched) {
         markLaunched(state, startedAt, launched.resume, wake)
+        state.sessionPid = launched.pid
+        publishStatus()
         return
       }
     } catch (err: any) {
@@ -1421,6 +1575,7 @@ function createClient(botName: string, config: BotConfig): Client {
     // Only while this bot is still registered: it may have been removed from
     // bots.json during the spawn, and a client for it would belong to nobody.
     state.status = 'idle'
+    discardWakeFile(botName)
     notifyBot(botName, state, 'died_before_ready', monitorIO)
     if (!state.client && bots.get(botName) === state) {
       log(`[${botName}] Spawn failed — reclaiming gateway`)
@@ -1438,7 +1593,13 @@ function createClient(botName: string, config: BotConfig): Client {
 async function connectBot(botName: string, state: BotState): Promise<void> {
   if (state.status === 'connecting' || state.status === 'disconnecting' || state.status === 'spawning' || state.status === 'active' || state.status === 'errored') return
 
-  if (isSessionActive(botName)) {
+  let active = isSessionActive(botName)
+  // After a reboot the lock's PID may be an unrelated process.
+  if (active && adoptionVerdict(listScreenIds(), botName) === 'stale') {
+    dropStaleLock(botName)
+    active = false
+  }
+  if (active) {
     log(`[${botName}] Active session detected — staying disconnected`)
     state.status = 'active'
     // The lock monitor needs a start time; a session that predates this daemon
@@ -1557,6 +1718,11 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   const runDir = runDirFor(botName)
   const pin = readSessionPin(runDir)
 
+  if (sessionActive && state.status === 'active') {
+    state.sessionPid = readPid(getLockPath(botName)) ?? undefined
+    if (pin && pin.at >= (state.sessionStartedAt ?? 0)) state.sessionId = pin.sessionId
+  }
+
   // A signal left over from an earlier session is no signal.
   const during = (name: string) => {
     const at = mtimeOf(join(runDir, name))
@@ -1570,7 +1736,6 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   ) {
     state.readyAt = readyAt
     state.pendingWake = undefined
-    rmSync(join(runDir, 'wake.txt'), { force: true })
     log(`[${botName}] Session ready`)
   }
 
@@ -1579,7 +1744,7 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     state.tickCount = (state.tickCount ?? 0) + 1
     const ids = state.tickCount % SCREEN_CHECK_TICKS === 0 ? io.listScreenIds() : null
     if (ids) {
-      const id = ids.find(id => id.slice(id.indexOf('.') + 1) === screenNameFor(botName))
+      const id = ids.find(id => listsScreen([id], botName))
       state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
       if (id) screen = classifyScreen(io.captureScreen(id))
       // Hooks do not run while the trust prompt is up, so a ready session is
@@ -1614,9 +1779,19 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   }
 }
 
+/** An undelivered DM must not reach a later session. */
+function discardWakeFile(botName: string) {
+  try {
+    rmSync(join(runDirFor(botName), 'wake.txt'), { force: true })
+  } catch (err: any) {
+    log(`[${botName}] Could not delete wake.txt: ${err.message}`)
+  }
+}
+
 /** The session is over: take the gateway back. */
 async function reclaimBot(botName: string, state: BotState, io: MonitorIO, notify?: string) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
+  discardWakeFile(botName)
   resetSessionState(state)
   state.status = 'idle'
   if (notify) notifyBot(botName, state, notify, io)
@@ -1650,7 +1825,8 @@ async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
   try {
     // The file has to stay: without it the next launch would use --continue.
     const runDir = runDirFor(botName)
-    mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    ensurePrivateDir(RUN_DIR)
+    ensurePrivateDir(runDir)
     writePrivateFile(join(runDir, 'session.json'), '{}\n')
     startedAt = Date.now()
     launched = await spawnSession(botName, state.config, wake)
@@ -1660,6 +1836,7 @@ async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
 
   if (launched) {
     markLaunched(state, startedAt, launched.resume, wake, true)
+    state.sessionPid = launched.pid
     return
   }
   await reclaimBot(botName, state, io, 'died_before_ready')
@@ -1685,6 +1862,22 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
+      // The last look before ending a session: is the lock's PID still it?
+      let screenIsGone = false
+      if (kill) {
+        const ids = io.listScreenIds()
+        if (!ids) {
+          // Cannot tell, so touch nothing. A kill the screen called for needs
+          // the screen read again, which the next tick then does.
+          if (input.screen) state.tickCount = (state.tickCount ?? 1) - 1
+          return
+        }
+        screenIsGone = !listsScreen(ids, botName)
+        if (kill === 'stale-screen' && !screenIsGone) {
+          state.screenMisses = 0
+          return
+        }
+      }
       if (input.failure && notify === `failure_${input.failure.type}`) state.failureHandledAt = input.failure.at
       if (notify === 'not_ready') state.notReadyNotified = true
       if (kill) {
@@ -1693,7 +1886,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         state.pendingWake = undefined
         state.screenMisses = 0
-        if (kill === 'stale-screen') dropStaleLock(botName)
+        // Without its screen the PID may be anyone's by now: never signal it.
+        if (screenIsGone) dropStaleLock(botName)
         else killSession(botName)
         if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }
@@ -1706,7 +1900,9 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
 
 function startLockMonitor(botName: string, state: BotState) {
   state.lockCheckTimer = setInterval(() => {
-    monitorTick(botName, state).catch(err => log(`[${botName}] Monitor error: ${err.message}`))
+    monitorTick(botName, state)
+      .catch(err => log(`[${botName}] Monitor error: ${err.message}`))
+      .finally(() => publishStatus())
   }, MONITOR_INTERVAL_MS)
 }
 
@@ -1723,7 +1919,11 @@ interface Registry {
   bots: Record<string, BotConfig>
 }
 
-/** Parse bots.json. Returns null when the text is not a JSON object. */
+/**
+ * Parse bots.json. Returns null when the text is not a JSON object. A setting
+ * missing from _config takes its default: an owner removed from the file must
+ * stop being authorised.
+ */
 export function parseRegistry(text: string, defaults: PoolConfig): Registry | null {
   let raw: any
   try { raw = JSON.parse(text) } catch { return null }
@@ -1731,8 +1931,9 @@ export function parseRegistry(text: string, defaults: PoolConfig): Registry | nu
   const { _config, ...botEntries } = raw
   return {
     config: {
-      owner_id: _config?.owner_id ?? defaults.owner_id,
-      default_project: _config?.default_project || defaults.default_project,
+      // Text only: JSON.parse rounds an unquoted Discord id to another number.
+      owner_id: typeof _config?.owner_id === 'string' ? _config.owner_id : '',
+      default_project: (typeof _config?.default_project === 'string' && _config.default_project) || defaults.default_project,
     },
     bots: botEntries,
   }
@@ -1744,9 +1945,26 @@ function loadBots(): Registry | null {
     text = readFileSync(BOTS_FILE, 'utf8')
   } catch {
     log('No bots.json found — empty registry')
-    return { config: poolConfig, bots: {} }
+    return { config: DEFAULT_POOL, bots: {} }
   }
-  return parseRegistry(text, poolConfig)
+  return parseRegistry(text, DEFAULT_POOL)
+}
+
+/** The registry entries that can be loaded, and a line about each that cannot. */
+export function usableBots(entries: Record<string, unknown>): { bots: Record<string, BotConfig>; problems: string[] } {
+  const bots: Record<string, BotConfig> = {}
+  const problems: string[] = []
+  for (const [name, entry] of Object.entries(entries)) {
+    // The value is never quoted back: it may hold a token.
+    if (!isValidBotName(name)) {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`)
+    } else if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof (entry as any).token !== 'string') {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: it needs to be an object with a "token" string`)
+    } else {
+      bots[name] = entry as BotConfig
+    }
+  }
+  return { bots, problems }
 }
 
 async function syncBots() {
@@ -1756,7 +1974,12 @@ async function syncBots() {
     log('bots.json is not valid JSON — keeping the current bots until it is fixed')
     return
   }
-  const { config, bots: registry } = loaded
+  const { config } = loaded
+  // Checked before anything uses a name: provisioning writes the token to a path
+  // built from it.
+  const { bots: registry, problems } = usableBots(loaded.bots)
+  for (const problem of problems) log(problem)
+  const previousOwner = poolConfig.owner_id
   poolConfig = config
   if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
 
@@ -1777,13 +2000,7 @@ async function syncBots() {
   }
 
   for (const [name, config] of Object.entries(registry)) {
-    // Checked before anything uses the name: provisioning writes the token to a
-    // path built from it.
-    if (!isValidBotName(name)) {
-      log(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`)
-      continue
-    }
-    provisionChannel(name, config)
+    provisionChannel(name, config, previousOwner)
 
     const existing = bots.get(name)
 
@@ -1793,7 +2010,7 @@ async function syncBots() {
         stopLockMonitor(existing)
         await disconnectBot(name, existing)
         existing.config = config
-        provisionChannel(name, config)
+        provisionChannel(name, config, previousOwner)
         await connectBot(name, existing)
         startLockMonitor(name, existing)
       } else {
@@ -1806,6 +2023,7 @@ async function syncBots() {
       startLockMonitor(name, state)
     }
   }
+  publishStatus()
 }
 
 // ── Watch bots.json for changes ────────────────────────────────────────────────
@@ -1844,11 +2062,21 @@ process.on('SIGTERM', shutdown)
 // Guarded so sentinel.test.ts can import the helpers above without booting the
 // daemon. `bun sentinel.ts` (the launchd/systemd entrypoint) still runs all of this.
 if (import.meta.main) {
+  createSentinelDirs()
   restrictLogPermissions()
   log('Discord Sentinel starting...')
   try { chmodSync(SENTINEL_DIR, 0o700) } catch {}  // tokens live here: bots.json and the spawn wrappers
   pruneOldLogs()
   setInterval(pruneOldLogs, DAY_MS)
+  if (process.env.CLAUDECODE) {
+    log('Started from inside a Claude Code session; its session markers are removed from the sessions this daemon starts')
+  }
+  // Read once: an update rewrites package.json before this process has exited.
+  const version = readVersion(join(SENTINEL_DIR, 'package.json')) ?? 'unknown'
+  const startedAt = Date.now()
+  publishStatus = createStatusPublisher(join(SENTINEL_DIR, 'status.json'), now => buildStatus({
+    version, pid: process.pid, startedAt, now, bots, defaultProject: poolConfig.default_project,
+  }))
   // Before any bot can start a session: completes an upgrade made by an older
   // daemon, which copied only some of the files the sessions' hooks need.
   removeObsoleteFiles(SENTINEL_DIR)
@@ -1869,6 +2097,7 @@ if (import.meta.main) {
   for (const message of bootMessages) await notifyOwner(message)
   if (restartAfterBoot) process.exit(0)  // KeepAlive starts the new code
   watchRegistry()
+  setInterval(publishStatus, STATUS_CHECK_MS)
   log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'not set — DMs ignored'}`)
 
   // Notify owner on startup (useful for crash recovery detection via launchd KeepAlive)

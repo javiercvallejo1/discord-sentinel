@@ -131,6 +131,7 @@ export interface BotState {
   tickCount?: number  // Throttles the screen checks
   skippedKills?: number  // Kills in a row put off because screens could not be listed
   limitPrompt?: { transcriptMtime?: number }  // The last screen check showed the usage-limit prompt
+  noticeSent?: { key: string; failureAt?: number }  // Sent ahead of a kill that had to wait
   sessionPid?: number  // For status.json
   sessionId?: string  // From this session's pin, for status.json
 }
@@ -152,6 +153,7 @@ function resetSessionState(state: BotState) {
   state.tickCount = 0
   state.skippedKills = 0
   state.limitPrompt = undefined
+  state.noticeSent = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -458,7 +460,8 @@ export interface TickInput {
   status: BotState['status']
   sessionActive: boolean
   screenMisses: number  // Consecutive trustworthy listings without this bot's screen
-  screen: ScreenState
+  screen: ScreenState  // 'rate-limit' only once two checks in a row have shown it
+  transcriptStill: boolean  // The transcript time is known and did not change between those checks
   autoRecoverRateLimit: boolean
   now: number
   sessionStartedAt?: number
@@ -470,6 +473,7 @@ export interface TickInput {
   wakePending: boolean  // The waking DM has had no finished turn yet
   timeoutHours: number
   idleTimeoutMinutes: number
+  turnEndedAt?: number
   stoppedAt?: number
   transcriptMtime?: number
   sleepRequested: boolean
@@ -483,6 +487,31 @@ export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
   kill?: KillReason
   notify?: string  // A key of MESSAGES
+}
+
+/** The hook gives turn-ended the failure's own time; a later clean turn is newer. */
+function lastTurnFailed(i: Pick<TickInput, 'failure' | 'turnEndedAt'>): boolean {
+  return !!i.failure && (i.turnEndedAt === undefined || i.failure.at >= i.turnEndedAt)
+}
+
+/**
+ * Whether the usage-limit prompt on screen is what holds the session. The words
+ * also turn up in conversations, so the screen alone proves nothing.
+ */
+function stuckAtLimit(i: TickInput): boolean {
+  const failed = lastTurnFailed(i)
+  // Idle after a clean turn: whatever is on screen is an answer.
+  const idle = i.turnEndedAt !== undefined && !failed &&
+    (i.transcriptMtime === undefined || i.transcriptMtime <= i.turnEndedAt + IDLE_TRANSCRIPT_SLACK_MS)
+  if (idle) return false
+  return i.transcriptStill || (failed && i.failure!.type === 'rate_limit')
+}
+
+/** The message about a failed turn. */
+function failureKey(type: string): string {
+  const own = `failure_${type}`
+  if (own in MESSAGES) return own
+  return ACCOUNT_FAILURES.includes(type) ? 'failure_account' : 'failure_other'
 }
 
 /** What to do about a bot now. The first matching rule wins. */
@@ -503,11 +532,10 @@ export function decideTick(i: TickInput): TickDecision {
   if (i.screenMisses >= 2) return { kill: 'stale-screen' }
   if (i.sleepRequested) return { kill: 'sleep' }
   if (i.screen === 'trust-prompt') return { kill: 'trust-prompt', notify: 'trust_prompt' }
-  if (i.screen === 'rate-limit' && i.autoRecoverRateLimit) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
+  if (i.screen === 'rate-limit' && i.autoRecoverRateLimit && stuckAtLimit(i)) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
 
   if (i.failure && i.failure.at > i.failureHandledAt) {
-    const own = `failure_${i.failure.type}`
-    const notify = own in MESSAGES ? own : ACCOUNT_FAILURES.includes(i.failure.type) ? 'failure_account' : 'failure_other'
+    const notify = failureKey(i.failure.type)
     return FATAL_FAILURES.includes(i.failure.type) ? { notify, kill: 'auth' } : { notify }
   }
 
@@ -1779,7 +1807,18 @@ export function adoptSession(botName: string, state: BotState) {
   state.failureHandledAt = Date.now()  // Reported by the daemon that saw them, or old news
 }
 
-async function connectBot(botName: string, state: BotState): Promise<void> {
+/** What connecting needs from outside. Tests replace it. */
+export interface ConnectDeps {
+  createClient: (botName: string, config: BotConfig) => Client
+  isRegistered: (botName: string, state: BotState) => boolean
+}
+
+const connectDeps: ConnectDeps = {
+  createClient,
+  isRegistered: (botName, state) => bots.get(botName) === state,
+}
+
+export async function connectBot(botName: string, state: BotState, deps: ConnectDeps = connectDeps): Promise<void> {
   if (state.status === 'connecting' || state.status === 'disconnecting' || state.status === 'spawning' || state.status === 'active' || state.status === 'errored') return
 
   let active = isSessionActive(botName)
@@ -1795,11 +1834,18 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
   }
 
   state.status = 'connecting'
-  const client = createClient(botName, state.config)
+  const client = deps.createClient(botName, state.config)
   state.client = client
 
   try {
     await client.login(state.config.token)
+    if (!deps.isRegistered(botName, state)) {
+      // Removed from bots.json meanwhile: nothing else would close this client.
+      client.destroy()
+      state.client = null
+      state.status = 'idle'
+      return
+    }
     state.status = 'idle'
     state.retryCount = 0
     state.reclaimAttempts = 0
@@ -1807,6 +1853,7 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
   } catch (err: any) {
     state.status = 'errored'
     state.client = null
+    if (!deps.isRegistered(botName, state)) return  // No retry for a removed bot
     state.retryCount++
 
     const delays = [5000, 10000, 30000, 60000, 300000]
@@ -1815,9 +1862,19 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
 
     state.retryTimer = setTimeout(() => {
       state.status = 'idle' // Reset so connectBot's guard doesn't block
-      connectBot(botName, state)
+      connectBot(botName, state, deps)
     }, delay)
   }
+}
+
+/** Connect a bot and watch it, unless it was removed while connecting. */
+export async function connectAndMonitor(botName: string, state: BotState, io: {
+  connect: (botName: string, state: BotState) => Promise<void>
+  isRegistered: ConnectDeps['isRegistered']
+  monitor: (botName: string, state: BotState) => void
+} = { connect: connectBot, isRegistered: connectDeps.isRegistered, monitor: startLockMonitor }) {
+  await io.connect(botName, state)
+  if (io.isRegistered(botName, state)) io.monitor(botName, state)
 }
 
 async function disconnectBot(botName: string, state: BotState): Promise<void> {
@@ -1944,15 +2001,17 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   const stoppedAt = during('stopped-at')
   const failedAt = during('failure.json')
   const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
+  const turnEndedAt = during('turn-ended')
   // The first finished turn answers the waking DM. A session found dead after a
   // failed turn has answered nothing. A DM also stops counting as unanswered
   // after a while, or it would hold back restarts for good.
-  const answered = during('turn-ended') !== undefined && (sessionActive || !failure)
+  const answered = turnEndedAt !== undefined && (sessionActive || !lastTurnFailed({ failure, turnEndedAt }))
   const expired = Date.now() - (state.sessionStartedAt ?? 0) >= WAKE_PENDING_MS
   if (answered || expired) state.pendingWake = undefined
   const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
 
   let screen: ScreenState = null
+  let transcriptStill = false
   if (sessionActive && state.status === 'active') {
     state.tickCount = (state.tickCount ?? 0) + 1
     const ids = state.tickCount % SCREEN_CHECK_TICKS === 0 ? io.listScreenIds() : null
@@ -1961,13 +2020,16 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
       const id = ids.find(id => listsScreen([id], botName))
       state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
       if (id) screen = classifyScreen(io.captureScreen(id))
-      // A working session may only be quoting the usage-limit prompt. A stuck
-      // one shows it twice and writes nothing in between.
+      // A prompt that is gone may come back: its notice is due again.
+      const sent = state.noticeSent?.key
+      if ((sent === 'trust_prompt' && screen !== 'trust-prompt') || (sent === 'rate_limit_prompt' && screen !== 'rate-limit')) {
+        state.noticeSent = undefined
+      }
+      // The usage-limit prompt counts from its second check in a row.
       if (screen === 'rate-limit') {
         const before = state.limitPrompt
-        const wrote = before?.transcriptMtime !== undefined && transcriptMtime !== undefined &&
-          before.transcriptMtime !== transcriptMtime
-        if (!before || wrote) screen = null
+        if (!before) screen = null
+        transcriptStill = transcriptMtime !== undefined && before?.transcriptMtime === transcriptMtime
         state.limitPrompt = { transcriptMtime }
       } else {
         state.limitPrompt = undefined
@@ -1983,6 +2045,7 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     sessionActive,
     screenMisses: state.screenMisses ?? 0,
     screen,
+    transcriptStill,
     autoRecoverRateLimit: state.config.auto_recover_rate_limit !== false,
     now: Date.now(),
     sessionStartedAt: state.sessionStartedAt,
@@ -1995,6 +2058,7 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     // bots.json is edited by hand: a number may arrive as text.
     timeoutHours: Number(state.config.timeout_hours) || 0,
     idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
+    turnEndedAt,
     stoppedAt,
     transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
@@ -2027,13 +2091,23 @@ function restorePin(botName: string) {
 }
 
 /** The session is over: take the gateway back. */
-async function reclaimBot(botName: string, state: BotState, io: MonitorIO, notify?: string) {
+async function reclaimBot(
+  botName: string,
+  state: BotState,
+  io: MonitorIO,
+  notify?: string,
+  failure?: { type: string; wakePending: boolean },  // Recorded, and not yet reported
+) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   resetSessionState(state)
   state.status = 'idle'
   if (!io.isRegistered(botName, state)) return
+  if (failure) {
+    const urgent = failure.wakePending || FATAL_FAILURES.includes(failure.type)
+    notifyBot(botName, state, failureKey(failure.type), io, { urgent, type: failure.type })
+  }
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
 
@@ -2107,10 +2181,16 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       state.sessionStartedAt = Date.now()
       state.reclaimAttempts = 0
     } else if (transition === 'reclaim') {
-      await reclaimBot(botName, state, io, notify)
+      // The session may have died before a tick could report its last failure.
+      const { failure } = input
+      const unreported = failure && failure.at > input.failureHandledAt && state.noticeSent?.failureAt !== failure.at
+      if (unreported) state.failureHandledAt = failure.at
+      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined)
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
+      const failed = notify?.startsWith('failure_') ? input.failure : undefined
+      const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at
       // The last look before ending a session: is the lock's PID still it?
       let screenIsGone = false
       if (kill) {
@@ -2121,7 +2201,15 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
           if (state.skippedKills === 1 || state.skippedKills % SKIPPED_KILL_LOG_EVERY === 0) {
             log(`[${botName}] Cannot list screen sessions — not ending ${botName} (${kill}) yet`)
           }
-          // Cannot tell, so otherwise touch nothing. A kill the screen called for needs
+          // The notice does not wait: this may never pass. The owner is told, so
+          // the death of this session is no news and its DM is answered.
+          if (notify && !alreadySent) {
+            state.noticeSent = { key: notify, failureAt: failed?.at }
+            state.expectReady = false
+            state.pendingWake = undefined
+            notifyBot(botName, state, notify, io, { urgent: true, type: failed?.type })
+          }
+          // Cannot tell, so end nothing yet. A kill the screen called for needs
           // the screen read again, which the next tick then does.
           if (input.screen) state.tickCount = (state.tickCount ?? 1) - 1
           return
@@ -2133,7 +2221,6 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
           return
         }
       }
-      const failed = notify?.startsWith('failure_') ? input.failure : undefined
       if (failed) state.failureHandledAt = failed.at
       if (notify === 'not_ready') state.notReadyNotified = true
       if (kill) {
@@ -2150,7 +2237,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         else killSession(botName)
         if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }
-      if (notify) {
+      if (notify && !alreadySent) {
         const answersWake = !!failed && hadWake
         notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed?.type })
         if (answersWake) state.pendingWake = undefined
@@ -2274,16 +2361,14 @@ async function syncBots() {
         stopLockMonitor(existing)
         await disconnectBot(name, existing)
         existing.config = config
-        await connectBot(name, existing)
-        startLockMonitor(name, existing)
+        await connectAndMonitor(name, existing)
       } else {
         existing.config = config
       }
     } else {
       const state = newBotState(config)
       bots.set(name, state)
-      await connectBot(name, state)
-      startLockMonitor(name, state)
+      await connectAndMonitor(name, state)
     }
   }
   publishStatus()

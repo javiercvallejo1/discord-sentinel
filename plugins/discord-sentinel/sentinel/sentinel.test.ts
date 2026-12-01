@@ -25,6 +25,8 @@ import {
   DEFAULT_RUNTIME_FILES,
   classifyScreen,
   claudeLaunchLine,
+  connectAndMonitor,
+  connectBot,
   decideTick,
   FAILURE_TYPES,
   handleWake,
@@ -922,6 +924,7 @@ const activeBase: TickInput = {
   status: 'active', sessionActive: true, screenMisses: 0, screen: null, autoRecoverRateLimit: true,
   now: t0 + 10 * minute, sessionStartedAt: t0, readyAt: t0 + 5000, notReadyNotified: false,
   expectReady: true, launchedPinned: false, freshRetried: false, wakePending: false,
+  transcriptStill: false, turnEndedAt: undefined,
   timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, failureHandledAt: 0,
 }
 const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
@@ -977,8 +980,43 @@ describe('decideTick', () => {
   })
 
   test('6: ends a session stuck on the usage-limit prompt, unless auto recovery is off', () => {
-    expect(tick({ screen: 'rate-limit' })).toEqual({ kill: 'rate-limit', notify: 'rate_limit_prompt' })
-    expect(tick({ screen: 'rate-limit', autoRecoverRateLimit: false })).toEqual({})
+    const stuck = { screen: 'rate-limit' as const, transcriptStill: true }
+    expect(tick(stuck)).toEqual({ kill: 'rate-limit', notify: 'rate_limit_prompt' })
+    expect(tick({ ...stuck, autoRecoverRateLimit: false })).toEqual({})
+  })
+
+  describe('6: what makes the prompt on screen count', () => {
+    const ended = { kill: 'rate-limit' as const, notify: 'rate_limit_prompt' }
+    const turn = t0 + 2 * minute
+    // The failure is already reported, so only rule 6 is in question.
+    const prompt = { screen: 'rate-limit' as const, failureHandledAt: turn + minute }
+    const limited = { type: 'rate_limit', at: turn }
+
+    test('never after a clean turn with nothing written since', () => {
+      const clean = { ...prompt, turnEndedAt: turn }
+      for (const transcript of [turn - 1, turn + 3000, undefined]) {
+        expect(tick({ ...clean, transcriptStill: true, transcriptMtime: transcript })).toEqual({})
+      }
+      expect(tick({ ...clean, transcriptStill: true, transcriptMtime: turn, failure: { type: 'rate_limit', at: turn - 1 } })).toEqual({})
+    })
+
+    test('never without a transcript time or a usage-limit failure', () => {
+      expect(tick(prompt)).toEqual({})
+      expect(tick({ ...prompt, turnEndedAt: turn, transcriptMtime: turn + minute })).toEqual({})  // it is still writing
+      expect(tick({ ...prompt, turnEndedAt: turn, failure: { type: 'server_error', at: turn } })).toEqual({})
+    })
+
+    test('during a turn whose transcript has gone silent', () => {
+      expect(tick({ ...prompt, transcriptStill: true, transcriptMtime: turn + 3001, turnEndedAt: turn })).toEqual(ended)
+      expect(tick({ ...prompt, transcriptStill: true, transcriptMtime: turn })).toEqual(ended)  // the first turn
+    })
+
+    // failure.json and turn-ended carry the same time for a failed turn.
+    test('after a turn that failed on the usage limit', () => {
+      expect(tick({ ...prompt, turnEndedAt: turn, failure: limited })).toEqual(ended)
+      expect(tick({ ...prompt, turnEndedAt: turn, failure: limited, transcriptMtime: turn + minute })).toEqual(ended)
+      expect(tick({ ...prompt, turnEndedAt: turn + 1, failure: limited })).toEqual({})
+    })
   })
 
   test('7: reports a failed turn once', () => {
@@ -1299,8 +1337,9 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       expect(state).toMatchObject({ expectReady: true, pendingWake: wake })
       rmSync(join(run(), 'sleep'))
       await ticks(state)
+      // The notice does not wait for the kill; the failure stays to be acted on.
       expect(state.failureHandledAt).toBeUndefined()
-      expect(sent).toEqual([])
+      expect(sent).toHaveLength(1)
       listing = [`124.claude-${name}`]
       await ticks(state)
       expect(signals()).toEqual([[pid, 'SIGTERM']])
@@ -1337,6 +1376,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     // wait for the next one.
     test('looks at the screen again at once after skipping a kill it called for', async () => {
       const state = launched()
+      pinNow()
       screenText = "You've hit your limit\n /rate-limit-options"
       const answers = [listing, listing, null]  // two screen checks, then the kill-time check
       const flaky = { ...io, listScreenIds: () => answers.length ? answers.shift()! : listing }
@@ -1430,7 +1470,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     put('turn-ended')
     put('failure.json', '{"error_type":"server_error"}')
     await ticks(state)
-    expect(sent).toEqual([lost()])
+    expect(sent).toEqual([renderMessage('failure_other', { label: 'Test Tick', type: 'server_error' }), lost()])
   })
 
   test('reports a lost wake every time, and every message that comes with a kill', async () => {
@@ -1455,7 +1495,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     screenText = 'Quick safety check\n Yes, I trust this folder'
     expect(await twice(() => {}, 5)).toBe(2)
     screenText = "You've hit your limit\n /rate-limit-options"
-    expect(await twice(() => {}, 10)).toBe(2)
+    expect(await twice(() => pinNow(), 10)).toBe(2)
     screenText = ''
     // A failure notice that answers a pending wake is not throttled either.
     expect(await twice(() => { put('turn-ended'); put('failure.json', '{"error_type":"billing_error"}') }, 1)).toBe(2)
@@ -1555,6 +1595,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
 
     test('ends nothing when seen once', async () => {
       const { state } = start()
+      pinNow()
       await ticks(state, 9)
       expect(existsSync(lock())).toBe(true)  // the lock goes as soon as a session is ended
     })
@@ -1582,6 +1623,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
 
     test('starts over after a check that does not show it, but not after an unusable listing', async () => {
       const { child, state } = start()
+      pinNow()
       await ticks(state, 5)
       screenText = ''
       await ticks(state, 5)
@@ -1594,6 +1636,195 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       listing = here
       await ticks(state, 5)
       await child.exited
+    })
+  })
+
+  // The prompt's words in the answers of a session that is fine.
+  describe('a screen that only quotes the usage-limit prompt', () => {
+    const prompt = "You've hit your limit\n /rate-limit-options"
+    const at = (path: string, ms: number) => utimesSync(path, new Date(ms), new Date(ms))
+    const ready = () => {
+      liveSession()
+      const state = newState()
+      markLaunched(state, hourAgo, 'fresh')
+      put('ready')
+      screenText = prompt
+      return state
+    }
+    const turnEnded = (ms: number) => { put('turn-ended'); at(join(run(), 'turn-ended'), ms) }
+    const failed = (type: string, ms: number) => {
+      put('failure.json', JSON.stringify({ error_type: type }))
+      at(join(run(), 'failure.json'), ms)
+      turnEnded(ms)
+    }
+    const survives = async (state: any) => {
+      await ticks(state, 15)
+      expect(existsSync(lock())).toBe(true)
+      expect(sent.filter(m => m.includes('limit prompt'))).toEqual([])
+    }
+
+    test('leaves an idle session alone after a clean turn', async () => {
+      const state = ready()
+      pinNow()
+      at(join(dir, 't.jsonl'), hourAgo + 60_000)
+      failed('rate_limit', hourAgo + 30_000)
+      turnEnded(hourAgo + 60_000)
+      await survives(state)
+    })
+
+    test('leaves a working session alone when there is no pin', async () => {
+      const state = ready()
+      await survives(state)
+      turnEnded(hourAgo + 60_000)
+      await survives(state)
+    })
+
+    test('ends a turn in progress whose transcript stays silent', async () => {
+      const state = ready()
+      pinNow()
+      turnEnded(hourAgo + 60_000)
+      at(join(dir, 't.jsonl'), hourAgo + 120_000)
+      await ticks(state, 10)
+      expect(existsSync(lock())).toBe(false)
+    })
+
+    test('ends a session whose last turn failed on the usage limit, pin or not', async () => {
+      const state = ready()
+      failed('rate_limit', hourAgo + 60_000)
+      await ticks(state, 10)
+      expect(existsSync(lock())).toBe(false)
+      expect(sent.filter(m => m.includes('limit prompt'))).toHaveLength(1)
+    })
+
+    // The real hook, run as the settings file runs it.
+    test('reads the hook: a failed turn shares its time with turn-ended, a clean one is newer', async () => {
+      const sentinelDir = process.env.SENTINEL_DIR!
+      copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), join(sentinelDir, 'bot-hook.sh'))
+      const hooks = buildBotSettings({ sentinelDir, botName: name, approval: false }).hooks as any
+      const stopFailure = hooks.StopFailure.find((e: any) => e.matcher === 'rate_limit').hooks[0].command
+      const hook = (command: string) => expect(spawnSync('bash', ['-c', command], { input: '{}' }).status).toBe(0)
+      const time = (file: string) => statSync(join(run(), file)).mtimeMs
+
+      liveSession()
+      const state = launched()
+      screenText = prompt
+      hook(stopFailure)
+      expect(time('failure.json')).toBeGreaterThanOrEqual(time('turn-ended'))
+      await new Promise(r => setTimeout(r, 50))
+      hook(hooks.Stop[0].hooks[0].command)
+      expect(time('turn-ended')).toBeGreaterThan(time('failure.json'))
+      await survives(state)
+      hook(stopFailure)
+      await ticks(state, 10)
+      expect(existsSync(lock())).toBe(false)
+    })
+  })
+
+  describe('a failure recorded just before the session died', () => {
+    const notice = () => renderMessage('failure_authentication_failed', { label: 'Test Tick' })
+    const fail = (type = 'authentication_failed') => put('failure.json', JSON.stringify({ error_type: type }))
+    const quiet = () => {
+      const state = launched()
+      state.pendingWake = undefined
+      put('ready')
+      return state
+    }
+
+    test('is still reported, once', async () => {
+      const state = quiet()
+      fail()
+      await ticks(state, 3)
+      expect(sent).toEqual([notice()])
+      expect(state.failureHandledAt).toBeGreaterThan(0)
+    })
+
+    test('is not reported again once handled, nor from an earlier session or for a removed bot', async () => {
+      let state = quiet()
+      fail()
+      state.failureHandledAt = Date.now() + 1000
+      await ticks(state)
+      state = quiet()
+      utimesSync(join(run(), 'failure.json'), new Date(hourAgo), new Date(hourAgo))
+      await ticks(state)
+      state = quiet()
+      fail()
+      registered = false
+      await ticks(state)
+      expect(sent).toEqual([])
+    })
+  })
+
+  describe('a notice whose kill has to wait', () => {
+    const pid = 999_999
+    const notice = (key: string) => renderMessage(key, { label: 'Test Tick', project: join(dir, 'project') })
+    let kill: ReturnType<typeof spyOn<typeof process, 'kill'>>
+    let alive: boolean
+    beforeEach(() => {
+      alive = true
+      writeFileSync(lock(), `${pid}\n`)
+      kill = spyOn(process, 'kill').mockImplementation(() => {
+        if (!alive) throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+        return true
+      })
+    })
+    afterEach(() => { kill.mockRestore() })
+    const signals = () => kill.mock.calls.filter(([, signal]) => signal !== 0)
+    const fatal = () => put('failure.json', '{"error_type":"authentication_failed"}')
+
+    test('goes out at the first skip, and not again when the kill happens', async () => {
+      const state = launched('pinned')
+      put('ready')
+      fatal()
+      listing = null
+      await ticks(state, 4)
+      expect(sent).toEqual([notice('failure_authentication_failed')])
+      expect(signals()).toEqual([])
+      listing = [`124.claude-${name}`]
+      await ticks(state, 2)
+      expect(signals()).toEqual([[pid, 'SIGTERM']])
+      expect(sent).toHaveLength(1)
+    })
+
+    test('is the only one when the session then dies by itself', async () => {
+      const state = launched('pinned')
+      fatal()
+      listing = null
+      await ticks(state, 2)
+      alive = false
+      await ticks(state, 2)
+      expect(connects).toBe(1)
+      expect(sent).toEqual([notice('failure_authentication_failed')])
+
+      // The next session's own notice is not held back.
+      alive = true
+      writeFileSync(lock(), `${pid}\n`)
+      markLaunched(state, Date.now() - 1000, 'fresh')
+      rmSync(join(run(), 'failure.json'))
+      fatal()
+      utimesSync(join(run(), 'failure.json'), new Date(Date.now() + 1000), new Date(Date.now() + 1000))
+      await ticks(state)
+      expect(sent).toHaveLength(2)
+    })
+
+    test('goes out again if the prompt it was about went away and came back', async () => {
+      const state = launched()
+      screenText = 'Quick safety check\n Yes, I trust this folder'
+      // Screen checks can list screens; the check before a kill cannot.
+      let calls = 0
+      const blind = { ...io, listScreenIds: () => state.tickCount! % 5 === 0 && calls++ % 2 === 0 ? listing : null }
+      const run5 = async () => { for (let i = 0; i < 5; i++) await monitorTick(name, state, blind) }
+      await run5()
+      expect(sent).toEqual([notice('trust_prompt')])
+      screenText = ''
+      calls = 0
+      await run5()
+      await run5()
+      screenText = 'Quick safety check\n Yes, I trust this folder'
+      calls = 0
+      await run5()
+      await run5()
+      expect(sent).toEqual([notice('trust_prompt'), notice('trust_prompt')])
+      expect(signals()).toEqual([])
     })
   })
 
@@ -1802,6 +2033,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await new Promise(r => setTimeout(r, 100))
     }
 
+    pinNow()  // a transcript that stays silent
     const real = { ...io, listScreenIds: () => listScreenIds(), captureScreen }
     // Two screen checks in a row are needed, and a capture can fail under load.
     const ended = `[${name}] Ending session: rate-limit`
@@ -2829,5 +3061,51 @@ describe('graceful shutdown', () => {
       daemon.kill('SIGKILL')
     }
   }, 30000)
+})
+
+// ── Removal during a login (the Discord client is stubbed) ────────────────────
+describe.skipIf(!process.env.SENTINEL_DIR)('connectBot for a bot removed during the login', () => {
+  const name = `test-login-${process.pid}`
+  let registered: boolean
+  let destroyed: number
+  const deps = (login: () => Promise<void>) => ({
+    createClient: () => ({ login, destroy: () => { destroyed++ } }) as any,
+    isRegistered: () => registered,
+  })
+  beforeEach(() => { registered = true; destroyed = 0 })
+  const removedThen = (outcome: () => void) => async () => { registered = false; outcome() }
+  const refused = () => { throw new Error('login refused') }
+
+  test('arms a retry for a registered bot whose login fails', async () => {
+    const state = newBotState({ token: 't', label: 'a' })
+    await connectBot(name, state, deps(async () => refused()))
+    expect(state.status).toBe('errored')
+    expect(state.retryTimer).not.toBeNull()
+    clearTimeout(state.retryTimer!)
+  })
+
+  test('arms none once the bot is gone', async () => {
+    const state = newBotState({ token: 't', label: 'a' })
+    await connectBot(name, state, deps(removedThen(refused)))
+    expect(state.retryTimer).toBeNull()
+    expect(state.client).toBeNull()
+  })
+
+  test('closes a client whose login succeeds after the bot is gone', async () => {
+    const state = newBotState({ token: 't', label: 'a' })
+    await connectBot(name, state, deps(removedThen(() => {})))
+    expect(destroyed).toBe(1)
+    expect(state.client).toBeNull()
+  })
+
+  test('starts a monitor only for a bot still registered after the connect', async () => {
+    let monitors = 0
+    const state = newBotState({ token: 't', label: 'a' })
+    const io = { connect: async () => {}, isRegistered: () => registered, monitor: () => { monitors++ } }
+    await connectAndMonitor(name, state, io)
+    expect(monitors).toBe(1)
+    await connectAndMonitor(name, state, { ...io, connect: async () => { registered = false } })
+    expect(monitors).toBe(1)
+  })
 })
 

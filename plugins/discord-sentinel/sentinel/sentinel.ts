@@ -41,10 +41,15 @@ import {
 } from 'fs'
 import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { join } from 'path'
+import { join, resolve } from 'path'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
-const SENTINEL_DIR = process.env.SENTINEL_DIR ?? join(homedir(), '.claude', 'discord-sentinel')
+/** SENTINEL_DIR as an absolute path; unset or empty means the default install. */
+export function resolveSentinelDir(value: string | undefined, home = homedir()): string {
+  return value ? resolve(value) : join(home, '.claude', 'discord-sentinel')
+}
+
+const SENTINEL_DIR = resolveSentinelDir(process.env.SENTINEL_DIR)
 const BOTS_FILE = join(SENTINEL_DIR, 'bots.json')
 const LOCKS_DIR = join(SENTINEL_DIR, 'locks')
 const LOGS_DIR = join(SENTINEL_DIR, 'logs')
@@ -57,9 +62,18 @@ const PLUGINS_DIR = join(homedir(), '.claude', 'plugins')
 // races (lock cleanup vs. respawn), short enough to avoid silent zombie loops.
 const MAX_RECLAIM_ATTEMPTS = 10
 
-mkdirSync(LOCKS_DIR, { recursive: true })
-mkdirSync(LOGS_DIR, { recursive: true })
-mkdirSync(PERSONALITIES_DIR, { recursive: true })
+const RUN_DIR = join(SENTINEL_DIR, 'run')
+
+// Importing this module writes nothing: directories are made at start-up, and by
+// the functions that write into them.
+function ensurePrivateDir(path: string) {
+  mkdirSync(path, { recursive: true, mode: 0o700 })
+  chmodSync(path, 0o700)  // `mode` only applies to a directory being created
+}
+
+export function createSentinelDirs() {
+  for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR]) ensurePrivateDir(path)
+}
 
 // Daily logs older than this are deleted at boot and then once a day.
 const LOG_KEEP_DAYS = 30
@@ -158,10 +172,11 @@ export function markLaunched(
 // ── State ──────────────────────────────────────────────────────────────────────
 const bots = new Map<string, BotState>()
 const spawnCooldown = new Map<string, number>()
-let poolConfig: PoolConfig = {
+const DEFAULT_POOL: PoolConfig = {
   owner_id: '',
   default_project: join(homedir(), 'Documents'),
 }
+let poolConfig: PoolConfig = DEFAULT_POOL
 
 // ── Logging ────────────────────────────────────────────────────────────────────
 // Anything shaped like a Discord bot token.
@@ -186,6 +201,7 @@ function log(msg: string) {
   // to a file, which would be a second, unpruned copy of the log.
   if (process.stderr.isTTY) process.stderr.write(line)
   try {
+    mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 })
     const logFile = join(LOGS_DIR, `sentinel-${ts.slice(0, 10)}.log`)
     writeFileSync(logFile, line, { flag: 'a', mode: 0o600 })
   } catch {}
@@ -378,6 +394,8 @@ export function classifyScreen(text: string): ScreenState {
 export function captureScreen(sessionId: string): string {
   const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`)
   try {
+    ensurePrivateDir(LOCKS_DIR)
+    writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
     execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
     return readFileSync(captureFile, 'utf8')
   } catch {
@@ -757,7 +775,7 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
   if (!await installSourceDependencies(o, source, files, version)) return
   reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
   reconcileRuntimeFiles(source, o.destDir, files.filter(f => f.dst === 'sentinel.ts'))
-  writeFileSync(join(o.destDir, '.synced-version'), `${version}\n`, { mode: 0o600 })
+  writePrivateFile(join(o.destDir, '.synced-version'), `${version}\n`)
   log(`Auto-sync: v${version} deployed. Restarting...`)
   await o.notify(renderMessage('sync_done', { version }))
   restart()
@@ -868,16 +886,43 @@ export function createStatusPublisher(
 let publishStatus = () => {}
 
 // ── Channel auto-provisioning ──────────────────────────────────────────────────
-function provisionChannel(botName: string, config: BotConfig) {
+/**
+ * The allowFrom list of a bot's access.json with the owner in it, and the
+ * previous owner out if the owner changed. Null when it can stay as it is.
+ */
+export function updateAllowlist(allowFrom: unknown, owner: string, previousOwner: string): unknown[] | null {
+  if (!owner) return null
+  const current: unknown[] = Array.isArray(allowFrom) ? allowFrom : []
+  const next = current.filter(id => id === owner || !previousOwner || id !== previousOwner)
+  if (!next.includes(owner)) next.push(owner)
+  return next.length === current.length && next.every((id, i) => id === current[i]) ? null : next
+}
+
+/** Keep the owner on the allowlist of a channel that already has one. */
+function allowOwner(botName: string, accessFile: string, previousOwner: string) {
+  try {
+    const access = JSON.parse(readFileSync(accessFile, 'utf8'))
+    const allowFrom = updateAllowlist(access.allowFrom, poolConfig.owner_id, previousOwner)
+    if (!allowFrom) return
+    writePrivateFile(accessFile, JSON.stringify({ ...access, allowFrom }, null, 2))
+    log(`[${botName}] Updated the owner in access.json`)
+  } catch (err: any) {
+    log(`[${botName}] Left access.json as it is: ${err.message}`)
+  }
+}
+
+function provisionChannel(botName: string, config: BotConfig, previousOwner: string) {
   const channelDir = join(CHANNELS_DIR, `discord-${botName}`)
   mkdirSync(channelDir, { recursive: true, mode: 0o700 })
 
   const envFile = join(channelDir, '.env')
-  writeFileSync(envFile, `DISCORD_BOT_TOKEN=${config.token}\n`, { mode: 0o600 })
+  writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}\n`)
 
   const accessFile = join(channelDir, 'access.json')
-  if (!existsSync(accessFile) && poolConfig.owner_id) {
-    writeFileSync(accessFile, JSON.stringify({
+  if (existsSync(accessFile)) {
+    allowOwner(botName, accessFile, previousOwner)
+  } else if (poolConfig.owner_id) {
+    writePrivateFile(accessFile, JSON.stringify({
       dmPolicy: 'allowlist',
       allowFrom: [poolConfig.owner_id],
       groups: {},
@@ -1234,7 +1279,8 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
   lines.push(
     `mkdir -p '${sq(o.project)}'`,
     `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
-    `echo $$ > '${lock}.tmp' && mv '${lock}.tmp' '${lock}'`,
+    // The umask stays in the subshell, so claude's own files do not get it.
+    `( umask 077; echo $$ > '${lock}.tmp' ) && mv '${lock}.tmp' '${lock}'`,
     claudeLaunchLine({
       claudeBin: o.claudeBin,
       resume: o.resume,
@@ -1295,11 +1341,11 @@ export function resolveClaudeBin(): string {
  * (Re)write a file only the owner can read, in one step. A `mode` option alone
  * only applies to new files.
  */
-function writePrivateFile(path: string, content: string) {
+function writePrivateFile(path: string, content: string, mode = 0o600) {
   const temp = `${path}.tmp-${process.pid}`
   rmSync(temp, { force: true })
-  writeFileSync(temp, content, { mode: 0o600 })
-  chmodSync(temp, 0o600)
+  writeFileSync(temp, content, { mode })
+  chmodSync(temp, mode)
   renameSync(temp, path)
 }
 
@@ -1309,8 +1355,8 @@ function writePrivateFile(path: string, content: string) {
  */
 function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
   const runDir = runDirFor(botName)
-  mkdirSync(runDir, { recursive: true, mode: 0o700 })
-  chmodSync(runDir, 0o700)
+  ensurePrivateDir(RUN_DIR)
+  ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
   for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) {
@@ -1355,7 +1401,8 @@ export async function spawnSession(
       log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
-      writeFileSync(wrapperScript, buildSpawnWrapper({
+      ensurePrivateDir(LOCKS_DIR)
+      writePrivateFile(wrapperScript, buildSpawnWrapper({
         botName,
         config,
         project,
@@ -1366,7 +1413,7 @@ export async function spawnSession(
         resume,
         settingsPath,
         wakePromptPath,
-      }), { mode: 0o700 })
+      }), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
 
@@ -1764,7 +1811,8 @@ async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
   try {
     // The file has to stay: without it the next launch would use --continue.
     const runDir = runDirFor(botName)
-    mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    ensurePrivateDir(RUN_DIR)
+    ensurePrivateDir(runDir)
     writePrivateFile(join(runDir, 'session.json'), '{}\n')
     startedAt = Date.now()
     launched = await spawnSession(botName, state.config, wake)
@@ -1857,7 +1905,11 @@ interface Registry {
   bots: Record<string, BotConfig>
 }
 
-/** Parse bots.json. Returns null when the text is not a JSON object. */
+/**
+ * Parse bots.json. Returns null when the text is not a JSON object. A setting
+ * missing from _config takes its default: an owner removed from the file must
+ * stop being authorised.
+ */
 export function parseRegistry(text: string, defaults: PoolConfig): Registry | null {
   let raw: any
   try { raw = JSON.parse(text) } catch { return null }
@@ -1865,8 +1917,9 @@ export function parseRegistry(text: string, defaults: PoolConfig): Registry | nu
   const { _config, ...botEntries } = raw
   return {
     config: {
-      owner_id: _config?.owner_id ?? defaults.owner_id,
-      default_project: _config?.default_project || defaults.default_project,
+      // Text only: JSON.parse rounds an unquoted Discord id to another number.
+      owner_id: typeof _config?.owner_id === 'string' ? _config.owner_id : '',
+      default_project: (typeof _config?.default_project === 'string' && _config.default_project) || defaults.default_project,
     },
     bots: botEntries,
   }
@@ -1878,9 +1931,26 @@ function loadBots(): Registry | null {
     text = readFileSync(BOTS_FILE, 'utf8')
   } catch {
     log('No bots.json found — empty registry')
-    return { config: poolConfig, bots: {} }
+    return { config: DEFAULT_POOL, bots: {} }
   }
-  return parseRegistry(text, poolConfig)
+  return parseRegistry(text, DEFAULT_POOL)
+}
+
+/** The registry entries that can be loaded, and a line about each that cannot. */
+export function usableBots(entries: Record<string, unknown>): { bots: Record<string, BotConfig>; problems: string[] } {
+  const bots: Record<string, BotConfig> = {}
+  const problems: string[] = []
+  for (const [name, entry] of Object.entries(entries)) {
+    // The value is never quoted back: it may hold a token.
+    if (!isValidBotName(name)) {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`)
+    } else if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof (entry as any).token !== 'string') {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: it needs to be an object with a "token" string`)
+    } else {
+      bots[name] = entry as BotConfig
+    }
+  }
+  return { bots, problems }
 }
 
 async function syncBots() {
@@ -1890,7 +1960,12 @@ async function syncBots() {
     log('bots.json is not valid JSON — keeping the current bots until it is fixed')
     return
   }
-  const { config, bots: registry } = loaded
+  const { config } = loaded
+  // Checked before anything uses a name: provisioning writes the token to a path
+  // built from it.
+  const { bots: registry, problems } = usableBots(loaded.bots)
+  for (const problem of problems) log(problem)
+  const previousOwner = poolConfig.owner_id
   poolConfig = config
   if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
 
@@ -1911,13 +1986,7 @@ async function syncBots() {
   }
 
   for (const [name, config] of Object.entries(registry)) {
-    // Checked before anything uses the name: provisioning writes the token to a
-    // path built from it.
-    if (!isValidBotName(name)) {
-      log(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`)
-      continue
-    }
-    provisionChannel(name, config)
+    provisionChannel(name, config, previousOwner)
 
     const existing = bots.get(name)
 
@@ -1927,7 +1996,7 @@ async function syncBots() {
         stopLockMonitor(existing)
         await disconnectBot(name, existing)
         existing.config = config
-        provisionChannel(name, config)
+        provisionChannel(name, config, previousOwner)
         await connectBot(name, existing)
         startLockMonitor(name, existing)
       } else {
@@ -1979,6 +2048,7 @@ process.on('SIGTERM', shutdown)
 // Guarded so sentinel.test.ts can import the helpers above without booting the
 // daemon. `bun sentinel.ts` (the launchd/systemd entrypoint) still runs all of this.
 if (import.meta.main) {
+  createSentinelDirs()
   restrictLogPermissions()
   log('Discord Sentinel starting...')
   try { chmodSync(SENTINEL_DIR, 0o700) } catch {}  // tokens live here: bots.json and the spawn wrappers

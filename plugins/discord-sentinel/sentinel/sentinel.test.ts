@@ -53,6 +53,9 @@ import {
   runPluginSync,
   spawnSession,
   type TickInput,
+  resolveSentinelDir,
+  updateAllowlist,
+  usableBots,
 } from './sentinel.ts'
 
 const CLAUDE = '/usr/local/bin/claude'
@@ -282,6 +285,20 @@ describe('parseRegistry', () => {
     const previous = { owner_id: '42', default_project: '/srv/app' }
     expect(parseRegistry('{"_config":{"owner_id":""}}', previous)!.config.owner_id).toBe('')
   })
+
+  // A removed owner must stop being authorised.
+  test('a missing owner_id is empty, never one carried over', () => {
+    const previous = { owner_id: '42', default_project: '/home/u/Documents' }
+    for (const text of ['{}', '{"_config":{}}', '{"_config":null}', '{"_config":{"default_project":"/x"}}']) {
+      expect(parseRegistry(text, previous)!.config.owner_id).toBe('')
+    }
+  })
+
+  // JSON.parse rounds an unquoted snowflake to some other id.
+  test('accepts an owner_id and a default_project only as text', () => {
+    const parsed = parseRegistry('{"_config":{"owner_id":123456789012345678,"default_project":7}}', DEFAULTS)!
+    expect(parsed.config).toEqual(DEFAULTS)
+  })
 })
 
 // ── Who may start a session ───────────────────────────────────────────────────
@@ -341,8 +358,9 @@ describe('buildSpawnWrapper', () => {
   test('records its own PID as the lock, atomically, after entering the project and before exec', () => {
     const lines = buildSpawnWrapper(wrapperOptions()).split('\n')
     const cd = lines.findIndex(l => l.startsWith("cd '/srv/app' ||"))
+    // The umask is the subshell's alone: claude must not inherit it. $$ is still the wrapper.
     const lock = lines.indexOf(
-      "echo $$ > '/home/u/.claude/discord-sentinel/locks/agent-1.lock.tmp' && " +
+      "( umask 077; echo $$ > '/home/u/.claude/discord-sentinel/locks/agent-1.lock.tmp' ) && " +
       "mv '/home/u/.claude/discord-sentinel/locks/agent-1.lock.tmp' '/home/u/.claude/discord-sentinel/locks/agent-1.lock'"
     )
     const exec = lines.findIndex(l => l.startsWith('exec '))
@@ -612,6 +630,7 @@ describe.skipIf(!hasScreen)('launchInScreen', () => {
     expect(pid).not.toBeNull()
     expect(alive(pid!)).toBe(true)
     expect(readFileSync(join(dir, `${name}.lock`), 'utf8').trim()).toBe(String(pid))
+    expect(statSync(join(dir, `${name}.lock`)).mode & 0o777).toBe(0o600)
     // The wrapper's own PID became the launched program through exec.
     expect(spawnSync('ps', ['-o', 'command=', '-p', String(pid)]).stdout.toString())
       .toContain(`${fakeClaude} --channels`)
@@ -1062,6 +1081,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     dir = mkdtempSync(join(tmpdir(), 'sentinel-tick-'))
     rmSync(run(), { recursive: true, force: true })
     mkdirSync(run(), { recursive: true })
+    mkdirSync(dirname(lock()), { recursive: true })
     sent = []; connects = 0; screenText = ''; pids = []
     listing = [`124.claude-${name}`]  // a trusted listing that has the session
   })
@@ -1954,6 +1974,87 @@ describe.skipIf(!hasJq)('doctor --status', () => {
     expect(report.daemon).toMatchObject({ version: '2.0.0', pid: 123 })
     expect(report.bots['test-status']).toMatchObject({ status: 'active', session: { pid: 456, ready: false } })
     expect(out + r.stderr.toString()).not.toContain(token)
+  })
+})
+
+// ── Hardening ─────────────────────────────────────────────────────────────────
+describe('usableBots', () => {
+  test('loads the good entries and names each one it skips, without its value', () => {
+    const { bots, problems } = usableBots({
+      'agent-1': { token: 't1', label: 'A' },
+      'agent-2': null,
+      'agent-3': 'secret-string',
+      'agent-4': ['secret-in-array'],
+      'agent-5': { label: 'no token' },
+      'agent-6': { token: 12345 },
+      '../test-evil': { token: 'secret-evil' },
+      'agent-7': { token: 't7', label: 'B' },
+    } as any)
+    expect(Object.keys(bots)).toEqual(['agent-1', 'agent-7'])
+    expect(problems).toHaveLength(6)
+    for (const name of ['agent-2', 'agent-3', 'agent-4', 'agent-5', 'agent-6', '../test-evil']) {
+      expect(problems.filter(p => p.includes(JSON.stringify(name)))).toHaveLength(1)
+    }
+    expect(problems.join()).not.toContain('secret')
+    expect(problems.join()).not.toContain('12345')
+  })
+})
+
+describe('updateAllowlist', () => {
+  test('adds the owner when missing, leaving other entries', () => {
+    expect(updateAllowlist(['7'], '42', '')).toEqual(['7', '42'])
+    expect(updateAllowlist(undefined, '42', '')).toEqual(['42'])
+  })
+
+  test('replaces the previous owner when the owner changes', () => {
+    expect(updateAllowlist(['7', '41', '8'], '42', '41')).toEqual(['7', '8', '42'])
+    expect(updateAllowlist(['41', '42'], '42', '41')).toEqual(['42'])
+  })
+
+  test('is null when nothing has to change', () => {
+    expect(updateAllowlist(['42', '7'], '42', '')).toBeNull()
+    expect(updateAllowlist(['42'], '42', '42')).toBeNull()
+  })
+
+  test('changes nothing while no owner is configured', () => {
+    expect(updateAllowlist(['41'], '', '41')).toBeNull()
+  })
+})
+
+describe('resolveSentinelDir', () => {
+  test('treats an empty value as unset and makes a relative one absolute', () => {
+    expect(resolveSentinelDir(undefined, '/home/u')).toBe('/home/u/.claude/discord-sentinel')
+    expect(resolveSentinelDir('', '/home/u')).toBe('/home/u/.claude/discord-sentinel')
+    expect(resolveSentinelDir('/srv/s/', '/home/u')).toBe('/srv/s')
+    expect(resolveSentinelDir('rel/s', '/home/u')).toBe(join(process.cwd(), 'rel/s'))
+  })
+})
+
+describe('importing sentinel.ts', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-import-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  const run = (code: string, env: Record<string, string>) => spawnSync(process.execPath, ['-e',
+    `const m = await import(${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}); ${code}; process.exit(0)`,
+  ], { cwd: join(import.meta.dir, '..'), env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), ...env } })
+
+  test('writes nothing, with or without SENTINEL_DIR', () => {
+    mkdirSync(join(dir, 'home'))
+    expect(run('', { SENTINEL_DIR: join(dir, 'sentinel') }).status).toBe(0)
+    expect(run('', {}).status).toBe(0)
+    expect(readdirSync(dir)).toEqual(['home'])
+    expect(existsSync(join(dir, 'home', '.claude'))).toBe(false)  // bun may add its own caches
+  })
+
+  test('creates private directories only when something has to be written', () => {
+    const sentinelDir = join(dir, 'sentinel')
+    mkdirSync(join(sentinelDir, 'logs'), { recursive: true })
+    chmodSync(join(sentinelDir, 'logs'), 0o755)
+    const r = run('m.createSentinelDirs()', { SENTINEL_DIR: sentinelDir })
+    expect(r.status).toBe(0)
+    expect(readdirSync(sentinelDir).sort()).toEqual(['locks', 'logs', 'personalities', 'run'])
+    for (const name of ['locks', 'logs', 'personalities', 'run']) expect(mode(join(sentinelDir, name))).toBe(0o700)
   })
 })
 

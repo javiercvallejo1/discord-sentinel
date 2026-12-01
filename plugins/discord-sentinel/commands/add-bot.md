@@ -2,7 +2,7 @@
 name: add-bot
 description: Register a new Discord bot with the sentinel — sets up personality and optional approval hook
 allowed-tools: Read(~/.claude/discord-sentinel/personalities/**), Bash(~/.claude/discord-sentinel/doctor:*)
-argument-hint: "[name] [token]"
+argument-hint: "[name]"
 ---
 
 # Add Bot to Sentinel Pool
@@ -13,7 +13,7 @@ Register a new Discord bot with personality and optional approval hook.
 
 ## Step 1: Get bot details
 
-If name and token weren't provided as arguments, ask for them:
+Ask for the name, if it wasn't provided as an argument, and for the token (if the user already gave the token, use it; don't ask again):
 - **Bot name**: short identifier (e.g., "data-bot", "assistant"). Used for screen sessions, files, and commands.
 - **Bot token**: from the Discord Developer Portal (Applications → Bot → Token)
 

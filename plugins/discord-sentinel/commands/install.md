@@ -74,7 +74,7 @@ The owner ID is required: bots ignore every DM until it is set.
 
 Ask: "Do you want to add your first bot now?"
 
-If yes, guide them to run `/add-bot` with their bot name and token.
+If yes, guide them to run `/add-bot` with their bot name; it asks for the token.
 
 ## Done
 

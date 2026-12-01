@@ -12,6 +12,7 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [Updating](#updating)
 - [Upgrading from 1.x](#upgrading-from-1x)
 - [Uninstall](#uninstall)
+- [A second install](#a-second-install)
 
 ## Quickstart
 

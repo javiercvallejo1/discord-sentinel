@@ -143,8 +143,9 @@ describe('bot-hook.sh session-start', () => {
       const r = runHook(['session-start', BOT], startInput(source))
       expect(r.code).toBe(0)
       expect(r.stdout).toContain(`=== BOT IDENTITY ===\n\n${PERSONALITY}\n`)
-      expect(r.stdout.indexOf('=== END BOT IDENTITY ===')).toBeGreaterThan(r.stdout.indexOf(PERSONALITY))
-      expect(r.stdout).toContain(sessionInstructions())
+      // The instructions come before the identity, which can be long.
+      expect(r.stdout).toBe(
+        `${sessionInstructions()}\n\n=== BOT IDENTITY ===\n\n${PERSONALITY}\n\n=== END BOT IDENTITY ===\n`)
       expect(r.stdout).toContain(`touch '${dir}/run/${BOT}/sleep'`)
       expect(r.stdout).not.toContain('ready message')
       expect(r.stdout).not.toContain('kill $PPID')
@@ -156,7 +157,8 @@ describe('bot-hook.sh session-start', () => {
     test(`without a personality, ${source} runs the interview`, () => {
       const r = runHook(['session-start', BOT], startInput(source))
       expect(r.code).toBe(0)
-      expect(r.stdout).toContain('=== FIRST-RUN SETUP ===')
+      expect(r.stdout.startsWith(`${sessionInstructions()}\n\n=== FIRST-RUN SETUP ===\n`)).toBe(true)
+      expect(r.stdout.endsWith('=== END FIRST-RUN SETUP ===\n')).toBe(true)
       expect(r.stdout).toContain(`${dir}/personalities/${BOT}.md`)
       expect(r.stdout).toContain(sessionInstructions())
       expect(r.stdout).not.toContain('FIRST session')
@@ -244,16 +246,25 @@ describe('bot-hook.sh wake message', () => {
   const block = (content: string) => `=== WAKE MESSAGE ===\n${content}\n=== END WAKE MESSAGE ===\n`
   const message = 'chat_id: 1\nmessage_id: 2\nfrom: owner\nattachments: 0\nmessage:\nhello'
 
-  for (const personality of [true, false]) {
-    test(`is printed after the session instructions and deleted (${personality ? 'with' : 'without'} personality)`, () => {
+  // Claude Code may cut very long hook output down to its beginning, so what must
+  // not be lost comes first and the long, variable part last.
+  for (const [personality, last] of [[true, '=== BOT IDENTITY ==='], [false, '=== FIRST-RUN SETUP ===']] as const) {
+    test(`comes first, then the instructions, then ${last}`, () => {
       if (personality) writePersonality()
       writeWake(message)
       const r = runHook(['session-start', BOT], startInput('resume'))
       expect(r.code).toBe(0)
-      expect(r.stdout.endsWith(`${sessionInstructions()}\n${block(message)}`)).toBe(true)
+      expect(r.stdout.startsWith(`${block(message)}\n${sessionInstructions()}\n\n${last}\n`)).toBe(true)
+      expect(r.stdout.trimEnd().endsWith(last.replace('=== ', '=== END '))).toBe(true)
       expect(existsSync(wakeFile())).toBe(false)
     })
   }
+
+  test('without personality or interview, only the instructions follow', () => {
+    writeWake(message)
+    const r = runHook(['session-start', BOT], startInput('compact'))
+    expect(r.stdout).toBe(`${block(message)}\n${sessionInstructions()}\n`)
+  })
 
   for (const later of ['compact', 'clear', 'resume']) {
     test(`is not replayed by a later ${later}`, () => {
@@ -276,7 +287,7 @@ describe('bot-hook.sh wake message', () => {
     test(`comes out byte for byte: ${name}`, () => {
       writeWake(content)
       const r = runHook(['session-start', BOT], startInput('startup'))
-      expect(r.stdout.slice(r.stdout.indexOf('=== WAKE MESSAGE ==='))).toBe(block(content))
+      expect(r.stdout.startsWith(`${block(content)}\n${sessionInstructions()}\n`)).toBe(true)
       expect(existsSync(join(dir, 'pwned'))).toBe(false)
       expect(existsSync(wakeFile())).toBe(false)
     })

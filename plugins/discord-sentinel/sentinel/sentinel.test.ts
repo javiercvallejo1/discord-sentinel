@@ -1449,6 +1449,25 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(state.pendingWake).toBeUndefined()
   })
 
+  // turn-ended also fires for a failed turn: the notice is all the owner gets.
+  test('tells the owner when the waking turn fails, whatever was sent before', async () => {
+    const sentinelDir = process.env.SENTINEL_DIR!
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), join(sentinelDir, 'bot-hook.sh'))
+    const settings = buildBotSettings({ sentinelDir, botName: name, approval: false })
+    const command = (settings.hooks.StopFailure as any[]).find(e => e.matcher === 'rate_limit').hooks[0].command
+    const notice = renderMessage('failure_rate_limit', { label: 'Test Tick' })
+    for (const ago of [10 * 60_000, 10_000]) {  // also inside the burst guard
+      sent = []
+      liveSession()
+      const state = launched()
+      state.notifiedAt = { failure_rate_limit: Date.now() - ago }
+      expect(spawnSync('bash', ['-c', command], { input: '{}' }).status).toBe(0)
+      await ticks(state, 2)
+      expect(sent).toEqual([notice])
+      expect(state.pendingWake).toBeUndefined()
+    }
+  })
+
   test('stops counting a DM as pending after 30 minutes', async () => {
     const state = newState()
     markLaunched(state, Date.now() - 29 * 60_000, 'fresh', wake)
@@ -1823,7 +1842,12 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
     const state = launched('pinned')
     put('session.json', 'old pin')
-    await ticks(state)
+    // Usually the launch itself fails. If the fake is still alive at the first
+    // liveness check, a later tick finds it dead: the outcome is the same.
+    for (let i = 0; i < 100 && !connects; i++) {
+      await ticks(state)
+      if (!connects) await new Promise(r => setTimeout(r, 100))
+    }
     expect(readFileSync(join(run(), 'session.json'), 'utf8')).toBe('old pin')
     expect(connects).toBe(1)
     expect(state.status).toBe('idle')

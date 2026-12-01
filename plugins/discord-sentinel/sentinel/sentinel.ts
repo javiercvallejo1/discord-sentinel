@@ -387,6 +387,8 @@ export function classifyScreen(text: string): ScreenState {
   return null
 }
 
+const CAPTURE_WAIT_MS = 500
+
 /**
  * The visible screen of a session (`hardcopy` without `-h`, so no scrollback).
  * Empty on any error.
@@ -397,7 +399,13 @@ export function captureScreen(sessionId: string): string {
     ensurePrivateDir(LOCKS_DIR)
     writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
     execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
-    return readFileSync(captureFile, 'utf8')
+    // The command can return before screen has written: even a blank screen
+    // ends up as a non-empty file.
+    for (let waited = 0; ; waited += 5) {
+      const text = readFileSync(captureFile, 'utf8')
+      if (text || waited >= CAPTURE_WAIT_MS) return text
+      Bun.sleepSync(5)
+    }
   } catch {
     return ''
   } finally {

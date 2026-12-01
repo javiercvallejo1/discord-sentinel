@@ -6,7 +6,7 @@
  * locks/logs/personalities directories as soon as it is imported.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { spawnSync } from 'child_process'
+import { execFileSync, spawnSync } from 'child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
@@ -1475,6 +1475,18 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(sent).toEqual([renderMessage('rate_limit_prompt', { label: 'Test Tick' })])
     expect(existsSync(lock())).toBe(false)
   }, 20000)
+
+  // screen may still be writing when `-X hardcopy` returns.
+  test('captures the whole screen every time, into a file that already exists', async () => {
+    execFileSync('screen', ['-dmS', `claude-${name}`, 'bash', '-c', 'echo capture-me; exec sleep 30'])
+    let id: string | undefined
+    for (let i = 0; i < 50 && !(id && captureScreen(id).includes('capture-me')); i++) {
+      await new Promise(r => setTimeout(r, 100))
+      id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
+    }
+    const captures = Array.from({ length: 150 }, () => captureScreen(id!))
+    expect(captures.filter(text => !text.includes('capture-me'))).toEqual([])
+  }, 30000)
 
   // The slow death the launch ladder cannot see: claude accepts the launch, then
   // fails to resume a second or two later.

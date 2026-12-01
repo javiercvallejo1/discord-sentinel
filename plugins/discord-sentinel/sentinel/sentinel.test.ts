@@ -732,13 +732,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession('test-wake', config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -827,16 +827,16 @@ const activeBase: TickInput = {
   timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, failureHandledAt: 0,
 }
 const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
-const dead = { sessionActive: false, readyAt: undefined }
+const dead = { sessionActive: false, readyAt: undefined, now: t0 + minute }
 
 describe('decideTick', () => {
   test('1: hands the gateway to a session that appeared while idle', () => {
     expect(tick({ status: 'idle' })).toEqual({ transition: 'handoff' })
   })
 
-  test('2a: relaunches fresh when a pinned launch dies before it is ready, however late', () => {
+  test('2a: relaunches fresh when a pinned launch dies before it is ready', () => {
     expect(tick({ ...dead, launchedPinned: true })).toEqual({ transition: 'respawn-fresh' })
-    expect(tick({ ...dead, launchedPinned: true, now: t0 + 86_400_000 })).toEqual({ transition: 'respawn-fresh' })
+    expect(tick({ ...dead, launchedPinned: true, now: t0 + 2 * minute - 1 })).toEqual({ transition: 'respawn-fresh' })
   })
 
   test('2b: reports any other launch that dies before it is ready', () => {
@@ -848,6 +848,13 @@ describe('decideTick', () => {
   test('2c: reclaims quietly after a session that was ready, or that this daemon did not launch', () => {
     expect(tick({ sessionActive: false, launchedPinned: true })).toEqual({ transition: 'reclaim' })
     expect(tick({ ...dead, expectReady: false })).toEqual({ transition: 'reclaim' })
+  })
+
+  test('2a, 2b: only within two minutes of the launch; later it is a plain reclaim', () => {
+    const late = { ...dead, now: t0 + 3 * minute }
+    expect(tick(late)).toEqual({ transition: 'reclaim' })
+    expect(tick({ ...late, launchedPinned: true })).toEqual({ transition: 'reclaim' })
+    expect(tick({ ...dead, launchedPinned: true, now: t0 + 2 * minute })).toEqual({ transition: 'reclaim' })
   })
 
   test('3: ends a session whose screen is gone on two listings, not on one', () => {
@@ -1097,7 +1104,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     await ticks(state)
     expect(state.readyAt).toBeUndefined()
     expect(state.pendingWake).toEqual(wake)
-    pinNow()
+    put('ready')
     await ticks(state)
     expect(state.readyAt).toBeGreaterThan(0)
     expect(state.pendingWake).toBeUndefined()
@@ -1107,13 +1114,59 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(existsSync(join(run(), 'wake.txt'))).toBe(true)
   })
 
-  test('a pin older than the launch does not make the session ready', async () => {
+  test('a ready file older than the launch does not make the session ready, nor does a pin', async () => {
     liveSession()
-    pinNow()
-    utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
+    put('ready')
+    utimesSync(join(run(), 'ready'), new Date(hourAgo), new Date(hourAgo))
     const state = launched('pinned')
+    pinNow()
     await ticks(state)
     expect(state.readyAt).toBeUndefined()
+  })
+
+  // A hook without jq writes no pin; its sessions must not look dead.
+  test('a session that reported ready without a pin ends quietly', async () => {
+    const state = launched('pinned')
+    put('ready')
+    await ticks(state)
+    expect(state.status).toBe('idle')
+    expect(connects).toBe(1)
+    expect(sent).toEqual([])
+  })
+
+  test('always answers a lost wake or a trust prompt, but throttles other messages', async () => {
+    const state = launched('continue')
+    await ticks(state)
+    markLaunched(state, Date.now() - 1000, 'continue', wake)
+    await ticks(state)
+    expect(sent).toEqual(Array(2).fill(renderMessage('died_before_ready', { label: 'Test Tick' })))
+
+    sent = []
+    listing = [`124.claude-${name}`]
+    screenText = 'Quick safety check\n Yes, I trust this folder'
+    for (let i = 0; i < 2; i++) {
+      liveSession()
+      markLaunched(state, Date.now() - 1000, 'fresh')
+      await ticks(state, 5)
+    }
+    expect(sent).toHaveLength(2)
+
+    sent = []
+    screenText = "You've hit your limit\n /rate-limit-options"
+    for (let i = 0; i < 2; i++) {
+      liveSession()
+      markLaunched(state, Date.now() - 1000, 'fresh')
+      await ticks(state, 5)
+    }
+    expect(sent).toHaveLength(1)
+  })
+
+  test('names the default model when a missing model is reported and none is configured', async () => {
+    liveSession()
+    const state = launched()
+    put('failure.json', '{"error_type":"model_not_found"}')
+    await ticks(state)
+    expect(sent[0]).toContain("`Claude Code's default`")
   })
 
   test('/sleep ends the session, then reclaims without relaunching or complaining', async () => {
@@ -1148,7 +1201,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('ignores a trust prompt text on the screen of a session that is ready', async () => {
     const child = liveSession()
     const state = launched()
-    pinNow()
+    put('ready')
     listing = [`124.claude-${name}`]
     screenText = 'Quick safety check\n Yes, I trust this folder'
     await ticks(state, 5)
@@ -1159,7 +1212,6 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('reports a failed turn once per cooldown and ignores one from an earlier session', async () => {
     const child = liveSession()
     const state = launched()
-    pinNow()
     put('failure.json', '{"error_type":"billing_error"}')
     utimesSync(join(run(), 'failure.json'), new Date(hourAgo), new Date(hourAgo))
     await ticks(state)
@@ -1231,7 +1283,12 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(session).not.toBeNull()
     pids.push(session!.pid)
     markLaunched(state, startedAt, session!.resume)
-    await new Promise(r => setTimeout(r, 500))  // let screen draw the output
+    // Wait until screen has drawn the output.
+    for (let i = 0; i < 50; i++) {
+      const id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
+      if (id && captureScreen(id).includes('/rate-limit-options')) break
+      await new Promise(r => setTimeout(r, 100))
+    }
 
     const real = { ...io, listScreenIds: () => listScreenIds(), captureScreen }
     for (let i = 0; i < 5; i++) await monitorTick(name, state, real)

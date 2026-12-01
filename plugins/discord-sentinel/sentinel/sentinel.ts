@@ -133,7 +133,7 @@ function resetSessionState(state: BotState) {
 
 /**
  * Record a session this daemon has just launched. `startedAt` is from before the
- * launch: the session is ready once it writes its pin after that moment.
+ * launch: the session is ready once its hook touches run/<bot>/ready after that.
  */
 export function markLaunched(
   state: BotState,
@@ -382,7 +382,7 @@ export function captureScreen(sessionId: string): string {
 }
 
 // ── Tick decisions ─────────────────────────────────────────────────────────────
-const NOT_READY_AFTER_MS = 2 * 60_000
+const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
 const IDLE_TRANSCRIPT_SLACK_MS = 10_000  // The transcript is still written just after a turn ends
 
 /** Everything one monitor tick knows about a bot. Times are epoch milliseconds. */
@@ -421,8 +421,9 @@ export function decideTick(i: TickInput): TickDecision {
   if (i.sessionActive && i.status === 'idle') return { transition: 'handoff' }
 
   if (!i.sessionActive && i.status === 'active') {
-    // Dying before it reported in is what a failed launch looks like, whenever it happens.
-    if (i.expectReady && !i.readyAt) {
+    // Dying soon, before it reported in, is what a failed launch looks like.
+    const justLaunched = i.sessionStartedAt !== undefined && i.now - i.sessionStartedAt < NOT_READY_AFTER_MS
+    if (i.expectReady && !i.readyAt && justLaunched) {
       if (i.launchedPinned && !i.freshRetried) return { transition: 'respawn-fresh' }
       return { transition: 'reclaim', notify: 'died_before_ready' }
     }
@@ -1100,7 +1101,7 @@ function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
   chmodSync(runDir, 0o700)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
@@ -1291,8 +1292,8 @@ function createClient(botName: string, config: BotConfig): Client {
       await disconnectBot(botName, state)
       state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
 
-      // Taken before the launch: the session counts as ready once it writes its
-      // pin after this moment, which can be before spawnSession returns.
+      // Taken before the launch: the session counts as ready once its hook
+      // reports in after this moment, which can be before spawnSession returns.
       const startedAt = Date.now()
       const launched = await spawnSession(botName, state.config, wake)
       if (launched) {
@@ -1389,6 +1390,7 @@ async function disconnectBot(botName: string, state: BotState): Promise<void> {
 const MONITOR_INTERVAL_MS = 3000
 const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
+const ALWAYS_SENT = ['died_before_ready', 'trust_prompt']  // They answer a wake the owner just sent
 
 /** What a monitor tick does beyond files and processes. Tests replace it. */
 export interface MonitorIO {
@@ -1405,17 +1407,17 @@ const monitorIO: MonitorIO = {
   connect: connectBot,
 }
 
-/** Tell the owner, at most once per cooldown. Not awaited: a slow request must not stall the monitor. */
+/** Tell the owner, throttled unless the message is in ALWAYS_SENT. Not awaited: a slow request must not stall the monitor. */
 function notifyBot(botName: string, state: BotState, key: string, io: MonitorIO) {
   const now = Date.now()
   state.notifiedAt ??= {}
-  if (now - (state.notifiedAt[key] ?? 0) < NOTIFY_COOLDOWN_MS) return
+  if (!ALWAYS_SENT.includes(key) && now - (state.notifiedAt[key] ?? 0) < NOTIFY_COOLDOWN_MS) return
   state.notifiedAt[key] = now
   const message = renderMessage(key, {
     label: state.config.label,
     bot: botName,
     project: state.config.project || poolConfig.default_project,
-    model: state.config.model ?? '',
+    model: state.config.model || "Claude Code's default",
   })
   io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
 }
@@ -1443,11 +1445,18 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   const runDir = runDirFor(botName)
   const pin = readSessionPin(runDir)
 
+  // A signal left over from an earlier session is no signal.
+  const during = (name: string) => {
+    const at = mtimeOf(join(runDir, name))
+    return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
+  }
+
+  const readyAt = during('ready')
   if (
     state.status === 'active' && state.readyAt === undefined &&
-    state.sessionStartedAt !== undefined && pin && pin.at >= state.sessionStartedAt
+    state.sessionStartedAt !== undefined && readyAt !== undefined
   ) {
-    state.readyAt = pin.at
+    state.readyAt = readyAt
     state.pendingWake = undefined
     rmSync(join(runDir, 'wake.txt'), { force: true })
     log(`[${botName}] Session ready`)
@@ -1467,11 +1476,6 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     }
   }
 
-  // A signal left over from an earlier session is no signal.
-  const during = (name: string) => {
-    const at = mtimeOf(join(runDir, name))
-    return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
-  }
   const failedAt = during('failure.json')
 
   return {

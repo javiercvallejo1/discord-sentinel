@@ -24,6 +24,18 @@ describe('plugin manifests', () => {
     expect(invalid).toEqual([])
   })
 
+  test('no command pre-approves unscoped Bash or Write', () => {
+    const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
+
+    const unsafe = files.filter(f => {
+      const meta = frontmatter(readFileSync(join(COMMANDS_DIR, f), 'utf8'))
+      // The list must sit on the key's own line, so that this check sees all of it.
+      const tools = meta.match(/^allowed-tools:[ \t]*(\S.*)$/m)?.[1]
+      return !tools || /\bBash\b(?!\()/.test(tools) || /\bWrite\b/.test(tools)
+    })
+    expect(unsafe).toEqual([])
+  })
+
   test('plugin.json and package.json carry the same version', () => {
     const plugin = readJson(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'))
     const pkg = readJson(join(PLUGIN_ROOT, 'package.json'))

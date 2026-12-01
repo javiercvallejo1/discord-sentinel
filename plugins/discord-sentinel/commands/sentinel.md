@@ -1,7 +1,7 @@
 ---
 name: sentinel
 description: Manage the sentinel daemon — start, stop, status, or view logs
-allowed-tools: ["Bash", "Read"]
+allowed-tools: Read, Bash(jq:*), Bash(ls:*), Bash(uname:*), Bash(date:*), Bash(launchctl list:*), Bash(systemctl --user is-active:*), Bash(systemctl --user status:*)
 argument-hint: "<start|stop|status|logs>"
 ---
 

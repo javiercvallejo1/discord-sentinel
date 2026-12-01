@@ -1,7 +1,7 @@
 ---
 name: bots
 description: List all registered bots and their current status
-allowed-tools: ["Bash", "Read"]
+allowed-tools: Read, Bash(jq:*), Bash(ls:*), Bash(uname:*), Bash(date:*), Bash(launchctl list:*), Bash(systemctl --user is-active:*), Bash(systemctl --user status:*)
 ---
 
 # List Bots

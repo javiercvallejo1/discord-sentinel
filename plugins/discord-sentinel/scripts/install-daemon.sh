@@ -39,35 +39,70 @@ fi
 
 BUN_PATH=$(which bun)
 
-# ── Create sentinel directory ───────────────────────────────────────────────
-mkdir -p "${SENTINEL_DIR}"/{locks,logs,personalities}
-# bots.json and the spawn wrappers hold bot tokens: keep the directory private.
-chmod 700 "${SENTINEL_DIR}"
-
-# ── Copy sentinel files ─────────────────────────────────────────────────────
-cp "${PLUGIN_ROOT}/sentinel/sentinel.ts" "${SENTINEL_DIR}/sentinel.ts"
-cp "${PLUGIN_ROOT}/sentinel/runtime-files.txt" "${SENTINEL_DIR}/runtime-files.txt"
-
-# Copy package.json and the lockfile for dependencies
-cp "${PLUGIN_ROOT}/package.json" "${SENTINEL_DIR}/package.json"
-if [ -f "${PLUGIN_ROOT}/bun.lock" ]; then
-  cp "${PLUGIN_ROOT}/bun.lock" "${SENTINEL_DIR}/bun.lock"
+# ── Check the runtime manifest ──────────────────────────────────────────────
+# sentinel/runtime-files.txt lists every deployed file, one per line:
+# source<TAB>deployed name<TAB>octal mode. "#" starts a comment.
+MANIFEST="${PLUGIN_ROOT}/sentinel/runtime-files.txt"
+if [ ! -f "$MANIFEST" ]; then
+  echo "Error: ${MANIFEST} not found. Pass the plugin root: install-daemon.sh <plugin-root>" >&2
+  exit 1
 fi
 
-# Copy approval hook
-cp "${PLUGIN_ROOT}/scripts/discord-approve.sh" "${SENTINEL_DIR}/discord-approve.sh"
-chmod +x "${SENTINEL_DIR}/discord-approve.sh"
+manifest_entries() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] || printf '%s\n' "$line"
+  done <"$MANIFEST"
+}
 
-# Copy bot management scripts
-cp "${PLUGIN_ROOT}/scripts/add-bot.sh" "${SENTINEL_DIR}/add-bot"
-cp "${PLUGIN_ROOT}/scripts/remove-bot.sh" "${SENTINEL_DIR}/remove-bot"
-cp "${PLUGIN_ROOT}/scripts/uninstall-daemon.sh" "${SENTINEL_DIR}/uninstall"
-cp "${PLUGIN_ROOT}/scripts/bot-hook.sh" "${SENTINEL_DIR}/bot-hook.sh"
-chmod +x "${SENTINEL_DIR}/add-bot" "${SENTINEL_DIR}/remove-bot" "${SENTINEL_DIR}/uninstall" "${SENTINEL_DIR}/bot-hook.sh"
+bad_entry() {
+  echo "Error: bad line in ${MANIFEST}: $1" >&2
+  exit 1
+}
+
+# All lines are checked before anything is written.
+while IFS=$'\t' read -r src dst mode extra; do
+  entry="${src} ${dst} ${mode}"
+  if [ -z "$dst" ] || [ -n "$extra" ]; then
+    bad_entry "$entry"
+  fi
+  [[ "$mode" =~ ^[0-7]{3}$ ]] || bad_entry "$entry"
+  case "/${src}/" in
+    //* | */../*) bad_entry "$entry" ;;
+  esac
+  # A deployed name is a plain file name that cannot clobber the owner's data.
+  case "$dst" in
+    */* | . | .. | bots.json | locks | logs | personalities | run) bad_entry "$entry" ;;
+  esac
+done < <(manifest_entries)
+
+# ── Create sentinel directory ───────────────────────────────────────────────
+mkdir -p "${SENTINEL_DIR}"/{locks,logs,personalities,run}
+# bots.json and the spawn wrappers hold bot tokens: keep the directory private.
+chmod 700 "${SENTINEL_DIR}" "${SENTINEL_DIR}/logs" "${SENTINEL_DIR}/run"
+for log_file in "${SENTINEL_DIR}"/logs/*.log; do
+  if [ -f "$log_file" ]; then
+    chmod 600 "$log_file"
+  fi
+done
+
+# ── Copy sentinel files ─────────────────────────────────────────────────────
+while IFS=$'\t' read -r src dst mode; do
+  if [ ! -f "${PLUGIN_ROOT}/${src}" ]; then
+    echo "Warning: ${src} is listed in runtime-files.txt but missing; not installed." >&2
+    continue
+  fi
+  cp "${PLUGIN_ROOT}/${src}" "${SENTINEL_DIR}/${dst}"
+  chmod "$mode" "${SENTINEL_DIR}/${dst}"
+done < <(manifest_entries)
+
+# Files that earlier versions deployed and nothing uses any more.
+rm -f "${SENTINEL_DIR}/sentinel-lock.sh" "${SENTINEL_DIR}/session-start-hook.sh"
 
 # ── Initialize bots.json if it doesn't exist ────────────────────────────────
 if [ ! -f "${SENTINEL_DIR}/bots.json" ]; then
-  cat > "${SENTINEL_DIR}/bots.json" <<'BOTS'
+  (umask 077 && cat > "${SENTINEL_DIR}/bots.json") <<'BOTS'
 {
   "_config": {
     "owner_id": "",
@@ -84,7 +119,14 @@ if [ "${SENTINEL_SKIP_DEPS:-}" = "1" ]; then
   echo "SENTINEL_SKIP_DEPS=1 — not installing dependencies."
 else
   echo "Installing dependencies..."
-  cd "${SENTINEL_DIR}" && bun install --silent
+  (
+    cd "${SENTINEL_DIR}"
+    if [ -f bun.lock ]; then
+      bun install --silent --frozen-lockfile
+    else
+      bun install --silent
+    fi
+  )
 fi
 
 # SENTINEL_SKIP_SERVICE=1 stops here: files only. Nothing below runs, so the

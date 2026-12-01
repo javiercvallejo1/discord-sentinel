@@ -397,7 +397,26 @@ export function classifyScreen(text: string): ScreenState {
   return null
 }
 
-const CAPTURE_WAIT_MS = 500
+const CAPTURE_WAIT_MS = 2000  // For screen to write the file; stalls over 600 ms occur under load
+const CAPTURE_POLL_MS = 20
+const CAPTURE_ATTEMPTS = 3
+
+/**
+ * The file `screen -X hardcopy` writes, once it has stopped growing: the command
+ * can return before screen has written. Even a blank screen ends up non-empty.
+ * What is there when the wait runs out is returned as it is, so it may be partial
+ * or empty; the next check is 15 s away.
+ */
+function readWhenComplete(path: string): string {
+  let text = readFileSync(path, 'utf8')
+  for (let waited = 0; waited < CAPTURE_WAIT_MS; waited += CAPTURE_POLL_MS) {
+    Bun.sleepSync(CAPTURE_POLL_MS)
+    const next = readFileSync(path, 'utf8')
+    if (next && next.length === text.length) return next
+    text = next
+  }
+  return text
+}
 
 /**
  * The visible screen of a session (`hardcopy` without `-h`, so no scrollback).
@@ -407,15 +426,19 @@ export function captureScreen(sessionId: string): string {
   const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`)
   try {
     ensurePrivateDir(LOCKS_DIR)
-    writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
-    execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
-    // The command can return before screen has written: even a blank screen
-    // ends up as a non-empty file.
-    for (let waited = 0; ; waited += 5) {
-      const text = readFileSync(captureFile, 'utf8')
-      if (text || waited >= CAPTURE_WAIT_MS) return text
-      Bun.sleepSync(5)
+    for (let attempt = 1; ; attempt++) {
+      writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
+      try {
+        execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
+        break
+      } catch (err: any) {
+        // On a loaded machine screen now and then refuses a command. A timeout
+        // is not retried: it has blocked long enough.
+        if (err.code || err.signal || attempt >= CAPTURE_ATTEMPTS) return ''
+        Bun.sleepSync(CAPTURE_POLL_MS)
+      }
     }
+    return readWhenComplete(captureFile)
   } catch {
     return ''
   } finally {

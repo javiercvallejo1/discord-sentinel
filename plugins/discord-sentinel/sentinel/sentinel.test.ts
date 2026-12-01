@@ -1819,11 +1819,9 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await new Promise(r => setTimeout(r, 100))
       id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
     }
-    // On a loaded machine `screen` now and then fails or stalls, which reads as
-    // empty. Reading before screen has written lost about one capture in twenty.
-    const captures = Array.from({ length: 200 }, () => captureScreen(id!))
-    expect(captures.filter(text => !text.includes('capture-me')).length).toBeLessThanOrEqual(3)
-  }, 30000)
+    const captures = Array.from({ length: 150 }, () => captureScreen(id!))
+    expect(captures.filter(text => !text.includes('capture-me'))).toEqual([])
+  }, 60000)
 
   // The slow death the launch ladder cannot see: claude accepts the launch, then
   // fails to resume a second or two later.

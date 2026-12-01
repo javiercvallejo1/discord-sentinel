@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
@@ -29,7 +29,10 @@ import {
   quitScreen,
   readSessionPin,
   redactSecrets,
+  renderMessage,
+  resolveClaudeBin,
   runDirFor,
+  spawnSession,
 } from './sentinel.ts'
 
 const CLAUDE = '/usr/local/bin/claude'
@@ -620,3 +623,183 @@ describe.skipIf(!hasScreen)('launchInScreen', () => {
     expect(alive(siblingPid!)).toBe(true)
   })
 })
+
+// ── Choosing the claude binary ────────────────────────────────────────────────
+describe('resolveClaudeBin', () => {
+  const saved = process.env.SENTINEL_CLAUDE_BIN
+  afterEach(() => {
+    if (saved === undefined) delete process.env.SENTINEL_CLAUDE_BIN
+    else process.env.SENTINEL_CLAUDE_BIN = saved
+  })
+
+  test('prefers SENTINEL_CLAUDE_BIN, read at call time', () => {
+    process.env.SENTINEL_CLAUDE_BIN = '/tmp/one/claude'
+    expect(resolveClaudeBin()).toBe('/tmp/one/claude')
+    process.env.SENTINEL_CLAUDE_BIN = '/tmp/two/claude'
+    expect(resolveClaudeBin()).toBe('/tmp/two/claude')
+  })
+
+  test('falls back to an installed claude', () => {
+    delete process.env.SENTINEL_CLAUDE_BIN
+    expect(resolveClaudeBin()).toEndWith('claude')
+    expect(resolveClaudeBin()).not.toContain('/tmp/')
+  })
+})
+
+describe('renderMessage', () => {
+  test('renders the wake acknowledgement', () => {
+    expect(renderMessage('wake_ack', { label: 'Agent 1' })).toBe(
+      "Waking **Agent 1**… I'll answer your message as soon as I'm up.\n\nSend **/sleep** to end the session.")
+  })
+
+  test('inserts values literally, in a single pass', () => {
+    expect(renderMessage('wake_ack', { label: "$& $' {label}" })).toStartWith("Waking **$& $' {label}**…")
+  })
+})
+
+// ── Spawning a session (real `screen`, fake claude) ───────────────────────────
+const mode = (path: string) => statSync(path).mode & 0o777
+const waitForFile = async (path: string) => {
+  for (let i = 0; i < 100 && !existsSync(path); i++) await new Promise(r => setTimeout(r, 50))
+  return readFileSync(path, 'utf8')
+}
+/** The arguments a fake claude recorded. It writes `done` after them. */
+const recordedArgs = async (dir: string) => {
+  await waitForFile(join(dir, 'done'))
+  return readFileSync(join(dir, 'args'), 'utf8').split('\0').filter(Boolean)
+}
+const recordAndStay = (dir: string) =>
+  `printf '%s\\0' "$@" > '${dir}/args'\npwd > '${dir}/done'\nexec sleep 30\n`
+const quitAndKill = (screenName: string, pid: number | null) => {
+  quitScreen(screenName)
+  if (pid) { try { process.kill(pid, 'SIGKILL') } catch {} }
+}
+
+// These write run/<bot>/ into the sentinel directory, so never into a real one.
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
+  let dir: string
+  let project: string
+  let pid: number | null
+  const run = () => runDirFor('test-wake')
+  const config = (extra = {}) => ({ token: 't', label: 'Test Wake', project, ...extra })
+  const wake = (content: string) => ({ chatId: '1', messageId: '2', author: 'owner', content, attachmentCount: 0 })
+  const logged = () => {
+    const logs = join(process.env.SENTINEL_DIR!, 'logs')
+    return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('')
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-spawn-'))
+    project = join(dir, 'project')
+    pid = null
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+  })
+  afterEach(() => {
+    quitAndKill('claude-test-wake', pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  // Review Focus 1 — wake text arrives verbatim and executes nothing
+  test('hands the waking DM to claude byte for byte, without executing any of it', async () => {
+    const marker = join(dir, 'marker')
+    const content = 'run `$(touch ' + marker + ')` "now" \'please\'\nsecond line; $HOME'
+    pid = await spawnSession('test-wake', config(), wake(content))
+    expect(pid).not.toBeNull()
+    const args = await recordedArgs(dir)
+    expect(args.at(-1)).toBe(buildWakePrompt(wake(content)))
+    expect(args.at(-2)).toBe('--')
+    expect(args).toContain(join(run(), 'settings.json'))
+    expect(existsSync(marker)).toBe(false)
+    expect(mode(join(run(), 'wake.txt'))).toBe(0o600)
+    expect(logged()).toContain('[test-wake] Launch: ')
+    expect(logged()).not.toContain('second line')
+  }, 20000)
+
+  test('prepares a private run directory and clears what the last session left', async () => {
+    mkdirSync(run(), { recursive: true })
+    chmodSync(run(), 0o755)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
+    pid = await spawnSession('test-wake', config({ approval_channel: '99' }))
+    expect(pid).not.toBeNull()
+    const args = await recordedArgs(dir)
+    expect(args).not.toContain('--')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    expect(mode(run())).toBe(0o700)
+    expect(mode(join(run(), 'settings.json'))).toBe(0o600)
+    expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
+      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: 'test-wake', approval: true }))
+  }, 20000)
+
+  test('resumes the pinned conversation and keeps the pin', async () => {
+    const transcript = join(dir, `${UUID}.jsonl`)
+    writeFileSync(transcript, '{}\n')
+    mkdirSync(run(), { recursive: true })
+    const pin = JSON.stringify({ session_id: UUID, transcript_path: transcript, source: 'startup' })
+    writeFileSync(join(run(), 'session.json'), pin)
+    pid = await spawnSession('test-wake', config())
+    expect(pid).not.toBeNull()
+    const args = await recordedArgs(dir)
+    expect(args.slice(args.indexOf('--resume'))).toEqual(['--resume', UUID])
+    expect(readFileSync(join(run(), 'session.json'), 'utf8')).toBe(pin)
+    expect(logged()).toContain('[test-wake] Launch: pinned 0d0dc3f5 · permission bypass')
+  }, 20000)
+})
+
+// A pinned launch that dies. It runs in its own process with HOME in a temp
+// directory (homedir() cannot be redirected once a process is running), so that
+// the project can have another conversation that --continue would pick.
+describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
+  let dir: string
+  let pid: number | null
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-ladder-')); pid = null })
+  afterEach(() => {
+    quitAndKill('claude-test-ladder', pid)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('launches once more fresh, never with --continue, still handing over the DM', async () => {
+    const home = join(dir, 'home')
+    const sentinelDir = join(dir, 'sentinel')
+    const project = join(dir, 'project')
+    const transcript = join(dir, `${UUID}.jsonl`)
+    const sessions = projectSessionsDir(project, join(home, '.claude'))
+    const run = runDirFor('test-ladder', sentinelDir)
+    for (const d of [sessions, run, project]) mkdirSync(d, { recursive: true })
+    writeFileSync(transcript, '{}\n')
+    writeFileSync(join(sessions, 'other.jsonl'), '{}\n')
+    writeFileSync(join(run, 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+    writeFileSync(join(dir, 'fake-claude'),
+      `#!/bin/bash\necho "$*" >> '${dir}/launches'\ncase " $* " in *" --resume "*) exit 1;; esac\n${recordAndStay(dir)}`,
+      { mode: 0o755 })
+    writeFileSync(join(dir, 'spawn.ts'), `
+      import { hasResumableSession, spawnSession } from ${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}
+      const project = ${JSON.stringify(project)}
+      const pid = await spawnSession('test-ladder', { token: 't', label: 'Test Ladder', project },
+        { chatId: '1', messageId: '2', author: 'owner', content: 'hi', attachmentCount: 0 })
+      console.log(JSON.stringify({ pid, resumable: hasResumableSession(project) }))
+      process.exit(0)
+    `)
+
+    const child = spawnSync(process.execPath, [join(dir, 'spawn.ts')], {
+      cwd: join(import.meta.dir, '..'),
+      env: { ...process.env, HOME: home, SENTINEL_DIR: sentinelDir, SENTINEL_CLAUDE_BIN: join(dir, 'fake-claude') },
+      timeout: 25000,
+    })
+    const result = JSON.parse(child.stdout.toString())
+    pid = result.pid
+    expect(result.resumable).toBe(true)  // --continue would have had something to pick
+    expect(pid).not.toBeNull()
+    const args = await recordedArgs(dir)
+    expect(args).not.toContain('--resume')
+    expect(args).not.toContain('--continue')
+    expect(args.at(-1)).toContain('message:\nhi\n')
+    const launches = (await waitForFile(join(dir, 'launches'))).match(/--channels/g)
+    expect(launches).toHaveLength(2)
+    expect(readFileSync(join(dir, 'launches'), 'utf8')).toContain(`--resume ${UUID}`)
+  }, 30000)
+})
+

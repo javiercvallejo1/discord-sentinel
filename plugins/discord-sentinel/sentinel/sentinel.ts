@@ -36,6 +36,7 @@ import {
   openSync,
   closeSync,
   fstatSync,
+  rmSync,
 } from 'fs'
 import { execFileSync } from 'child_process'
 import { homedir } from 'os'
@@ -96,7 +97,8 @@ interface BotState {
   retryCount: number
   retryTimer: ReturnType<typeof setTimeout> | null
   lockCheckTimer: ReturnType<typeof setInterval> | null
-  sessionStartedAt?: number  // Timestamp when session was spawned
+  sessionStartedAt?: number  // For a session this daemon launched: just before the launch
+  expectReady?: boolean  // This daemon launched the session with a settings file, so its hooks should report in
   rateLimitTickCount?: number  // Internal counter for throttled rate-limit detection
   reclaimAttempts?: number  // Consecutive failed gateway reclaims; trips a crash-restart at MAX_RECLAIM_ATTEMPTS
   rateLimitLastNotifyAt?: number  // Last time we notified owner about a rate-limit (cooldown)
@@ -178,6 +180,16 @@ function pruneOldLogs() {
   if (removed.length) log(`Pruned ${removed.length} log file(s) older than ${LOG_KEEP_DAYS} days`)
 }
 
+// ── Owner-facing copy ──────────────────────────────────────────────────────────
+export const MESSAGES: Record<string, string> = {
+  wake_ack: "Waking **{label}**… I'll answer your message as soon as I'm up.\n\nSend **/sleep** to end the session.",
+}
+
+/** The copy for `key`, with each {name} replaced by vars[name]. */
+export function renderMessage(key: string, vars: Record<string, string>): string {
+  return (MESSAGES[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name) => vars[name] ?? placeholder)
+}
+
 // ── Health notifications ───────────────────────────────────────────────────────
 /**
  * Sends a DM to the owner via Discord. By default uses the first registered
@@ -254,8 +266,8 @@ export function quitScreen(screenName: string) {
 // (raw /dev/tty mode), so we can't programmatically dismiss the prompt — but
 // we CAN detect it from the screen's hardcopy output, notify the owner, and
 // kill the stuck session. The lock monitor's existing stale-lock cleanup +
-// gateway reclaim then brings the bot back to idle. The next DM respawns with
-// `--continue`, which preserves the conversation state on disk.
+// gateway reclaim then brings the bot back to idle. The next DM respawns and
+// resumes the conversation from disk.
 
 const RATE_LIMIT_PATTERNS: RegExp[] = [
   /You've hit your limit/i,
@@ -931,42 +943,102 @@ export async function launchInScreen(
   return null
 }
 
-async function spawnSession(botName: string, config: BotConfig): Promise<number | null> {
-  const project = config.project || poolConfig.default_project
-
-  // Resolve claude binary — check common locations
+/** SENTINEL_CLAUDE_BIN if set, else the first common install location, else PATH. */
+export function resolveClaudeBin(): string {
+  if (process.env.SENTINEL_CLAUDE_BIN) return process.env.SENTINEL_CLAUDE_BIN
   const claudePaths = [
     join(homedir(), '.local', 'bin', 'claude'),
     '/usr/local/bin/claude',
     '/opt/homebrew/bin/claude',
   ]
-  let claudeBin = 'claude'
-  for (const p of claudePaths) {
-    if (existsSync(p)) { claudeBin = p; break }
+  return claudePaths.find(p => existsSync(p)) ?? 'claude'
+}
+
+/** (Re)write a file only the owner can read. A `mode` option alone only applies to new files. */
+function writePrivateFile(path: string, content: string) {
+  rmSync(path, { force: true })
+  writeFileSync(path, content, { mode: 0o600 })
+  chmodSync(path, 0o600)
+}
+
+/**
+ * Set up run/<bot>/ for a new session: drop what the last one left, write the
+ * settings file and the wake prompt. session.json, the pin, stays.
+ */
+function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
+  const runDir = runDirFor(botName)
+  mkdirSync(runDir, { recursive: true, mode: 0o700 })
+  chmodSync(runDir, 0o700)
+
+  // wake.txt goes too, so an old message is never replayed.
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) {
+    rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
-  // See "Session resume detection" above for why --continue is conditional.
-  const resume = hasResumableSession(project)
+  const settingsPath = join(runDir, 'settings.json')
+  const settings = buildBotSettings({ sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel })
+  writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
+
+  let wakePromptPath: string | undefined
+  if (wake) {
+    wakePromptPath = join(runDir, 'wake.txt')
+    writePrivateFile(wakePromptPath, buildWakePrompt(wake))
+  }
+  return { runDir, settingsPath, wakePromptPath }
+}
+
+/**
+ * Start a session for a bot, handing it the DM that woke it. Resumes the bot's
+ * pinned conversation when it can, and starts fresh if that launch does not come
+ * up. Returns the session's PID, or null when none is running.
+ */
+export async function spawnSession(botName: string, config: BotConfig, wake?: WakeMessage): Promise<number | null> {
+  const project = config.project || poolConfig.default_project
   const permissionMode = normalizePermissionMode(config.permission_mode)
   if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
     log(`[${botName}] Unrecognised permission_mode ${JSON.stringify(config.permission_mode)} — using "manual"`)
   }
-  log(`[${botName}] ${resume ? 'Resuming saved conversation (--continue)' : 'No saved conversation for this project — starting fresh'}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''}`)
-
-  const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
-  writeFileSync(wrapperScript, buildSpawnWrapper({
-    botName,
-    config,
-    project,
-    channelDir: join(CHANNELS_DIR, `discord-${botName}`),
-    claudeBin,
-    ownerId: poolConfig.owner_id,
-    lockPath: getLockPath(botName),
-    resume: { kind: resume ? 'continue' : 'fresh' },
-  }), { mode: 0o700 })
 
   try {
-    const pid = await launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
+    const { runDir, settingsPath, wakePromptPath } = prepareRunDir(botName, config, wake)
+
+    const launch = async (resume: ResumeMode): Promise<number | null> => {
+      const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
+        : resume.kind === 'continue' ? '--continue (no pin yet)' : 'fresh'
+      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
+
+      const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
+      writeFileSync(wrapperScript, buildSpawnWrapper({
+        botName,
+        config,
+        project,
+        channelDir: join(CHANNELS_DIR, `discord-${botName}`),
+        claudeBin: resolveClaudeBin(),
+        ownerId: poolConfig.owner_id,
+        lockPath: getLockPath(botName),
+        resume,
+        settingsPath,
+        wakePromptPath,
+      }), { mode: 0o700 })
+      return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
+    }
+
+    // See "Session resume detection" above for why --continue is conditional.
+    const pin = readSessionPin(runDir)
+    const resume = chooseResume({
+      pinFileExists: existsSync(join(runDir, 'session.json')),
+      pin,
+      transcriptExists: !!pin && existsSync(pin.transcriptPath),
+      projectHasSessions: hasResumableSession(project),
+    })
+
+    let pid = await launch(resume)
+    if (!pid && resume.kind === 'pinned') {
+      // Never --continue here: it would pick up some other conversation.
+      log(`[${botName}] Pinned conversation did not come up — starting a fresh one`)
+      pid = await launch({ kind: 'fresh' })
+    }
+
     log(pid
       ? `[${botName}] Session running in screen '${screenNameFor(botName)}' (PID ${pid})`
       : `[${botName}] No live session after spawn — it exited or never started`)
@@ -1044,38 +1116,59 @@ function createClient(botName: string, config: BotConfig): Client {
 
     state.status = 'spawning'
     let pid: number | null = null
+    let startedAt = 0
 
     try {
-      // Fetch full channel and message so we can reply
-      const channel = await client.channels.fetch(data.channel_id)
-      if (channel && 'messages' in channel) {
-        const msg = await (channel as any).messages.fetch(data.id)
+      // Fetch the full message: it is handed to the session, which was not
+      // connected when it arrived. Without it the session still starts.
+      let msg: any
+      try {
+        const channel = await client.channels.fetch(data.channel_id)
+        if (channel && 'messages' in channel) msg = await (channel as any).messages.fetch(data.id)
+      } catch (err: any) {
+        log(`[${botName}] Could not fetch the waking DM: ${err.message}`)
+      }
 
+      let wake: WakeMessage | undefined
+      if (msg) {
+        wake = {
+          chatId: data.channel_id,
+          messageId: data.id,
+          author: data.author.username,
+          content: msg.content,
+          attachmentCount: msg.attachments.size,
+        }
         // state.config, not the config this client was created with: bots.json
         // may have been reloaded since.
-        await msg.reply(
-          `Starting session for **${state.config.label}**... send your request in a moment.\n\nSend **/sleep** to end the session.`
-        )
-        log(`[${botName}] DM from ${data.author.username} — spawning session`)
-
-        // MUST disconnect BEFORE spawning. With async sleep (non-blocking),
-        // discord.js processes "kicked off" events and auto-reconnects, creating
-        // a reconnection war with Claude's discord plugin. Disconnecting first
-        // (client.destroy()) prevents auto-reconnect entirely.
-        // The working hand-built version avoided this because Bun.sleepSync
-        // blocked the event loop, preventing discord.js from reconnecting.
-        await disconnectBot(botName, state)
-        state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
-
-        pid = await spawnSession(botName, state.config)
+        try {
+          await msg.reply(renderMessage('wake_ack', { label: state.config.label }))
+        } catch (err: any) {
+          log(`[${botName}] Could not acknowledge the waking DM: ${err.message}`)
+        }
       }
+      log(`[${botName}] DM from ${data.author.username} — spawning session`)
+
+      // MUST disconnect BEFORE spawning. With async sleep (non-blocking),
+      // discord.js processes "kicked off" events and auto-reconnects, creating
+      // a reconnection war with Claude's discord plugin. Disconnecting first
+      // (client.destroy()) prevents auto-reconnect entirely.
+      // The working hand-built version avoided this because Bun.sleepSync
+      // blocked the event loop, preventing discord.js from reconnecting.
+      await disconnectBot(botName, state)
+      state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
+
+      // Taken before the launch: the session counts as ready once it writes its
+      // pin after this moment, which can be before spawnSession returns.
+      startedAt = Date.now()
+      pid = await spawnSession(botName, state.config, wake)
     } catch (err: any) {
       log(`[${botName}] Spawn error: ${err.message}`)
     }
 
     if (pid) {
       state.status = 'active'
-      state.sessionStartedAt = Date.now()
+      state.sessionStartedAt = startedAt
+      state.expectReady = true
       return
     }
 
@@ -1103,6 +1196,7 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
   if (isSessionActive(botName)) {
     log(`[${botName}] Active session detected — staying disconnected`)
     state.status = 'active'
+    state.expectReady = false
     // The lock monitor's timeout and rate-limit checks need a start time; a
     // session that predates this daemon gets its lock's.
     if (!state.sessionStartedAt) {
@@ -1170,10 +1264,12 @@ function startLockMonitor(botName: string, state: BotState) {
       await disconnectBot(botName, state)
       state.status = 'active'
       state.sessionStartedAt = Date.now()
+      state.expectReady = false
       state.reclaimAttempts = 0
     } else if (!active && state.status === 'active') {
       log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
       state.sessionStartedAt = undefined
+      state.expectReady = false
       state.status = 'idle'
       await connectBot(botName, state)
 

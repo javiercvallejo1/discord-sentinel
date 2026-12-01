@@ -13,25 +13,26 @@ function frontmatter(markdown: string): string {
 }
 
 describe('plugin manifests', () => {
-  test('every command declares allowed-tools, never allowed_tools', () => {
+  test('no command uses the ignored allowed_tools key', () => {
     const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
     expect(files.length).toBeGreaterThan(0)
 
-    const invalid = files.filter(f => {
-      const meta = frontmatter(readFileSync(join(COMMANDS_DIR, f), 'utf8'))
-      return !/^allowed-tools:/m.test(meta) || /^allowed_tools:/m.test(meta)
-    })
+    const invalid = files.filter(f =>
+      /^allowed_tools:/m.test(frontmatter(readFileSync(join(COMMANDS_DIR, f), 'utf8'))),
+    )
     expect(invalid).toEqual([])
   })
 
-  test('no command pre-approves unscoped Bash or Write', () => {
+  test('no command pre-approves an unscoped Bash, Write, Edit or Read', () => {
     const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
 
     const unsafe = files.filter(f => {
       const meta = frontmatter(readFileSync(join(COMMANDS_DIR, f), 'utf8'))
+      // The key is optional: without it nothing is pre-approved.
+      if (!/^allowed-tools:/m.test(meta)) return false
       // The list must sit on the key's own line, so that this check sees all of it.
       const tools = meta.match(/^allowed-tools:[ \t]*(\S.*)$/m)?.[1]
-      return !tools || /\bBash\b(?!\()/.test(tools) || /\bWrite\b/.test(tools)
+      return !tools || /\b(Bash|Write|Edit|Read)\b(?!\()/.test(tools)
     })
     expect(unsafe).toEqual([])
   })

@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "discord-sentinel",
-      "description": "Discord bot pool manager with per-bot personality, memory integration, auto-spawn sessions on DM, and approval hook for dangerous commands",
+      "description": "Run Claude Code sessions from Discord DMs: a daemon keeps your bots online and starts a session when you message one, with per-bot project, personality and permission mode",
       "category": "productivity",
       "source": "./plugins/discord-sentinel"
     }

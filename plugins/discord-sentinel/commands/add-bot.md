@@ -1,7 +1,7 @@
 ---
 name: add-bot
 description: Register a new Discord bot with the sentinel — sets up personality and optional approval hook
-allowed-tools: Read(~/.claude/discord-sentinel/personalities/**)
+allowed-tools: Read(~/.claude/discord-sentinel/personalities/**), Bash(~/.claude/discord-sentinel/doctor:*)
 argument-hint: "[name] [token]"
 ---
 

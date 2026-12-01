@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-SENTINEL_DIR="${HOME}/.claude/discord-sentinel"
+SENTINEL_DIR="${SENTINEL_DIR:-${HOME}/.claude/discord-sentinel}"
 BOTS_FILE="${SENTINEL_DIR}/bots.json"
 
 if [ $# -lt 2 ]; then

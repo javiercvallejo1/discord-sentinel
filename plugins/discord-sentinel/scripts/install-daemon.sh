@@ -10,7 +10,7 @@
 set -euo pipefail
 
 PLUGIN_ROOT="${1:-.}"
-SENTINEL_DIR="${HOME}/.claude/discord-sentinel"
+SENTINEL_DIR="${SENTINEL_DIR:-${HOME}/.claude/discord-sentinel}"
 OS="$(uname -s)"
 
 echo "Installing Discord Sentinel daemon..."
@@ -32,7 +32,7 @@ if ! command -v screen &>/dev/null; then
   exit 1
 fi
 
-if ! command -v claude &>/dev/null; then
+if [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ] && ! command -v claude &>/dev/null; then
   echo "Error: claude CLI is required. Install Claude Code from https://claude.ai/code"
   exit 1
 fi
@@ -81,8 +81,21 @@ fi
 chmod 600 "${SENTINEL_DIR}/bots.json"
 
 # ── Install dependencies ────────────────────────────────────────────────────
-echo "Installing dependencies..."
-cd "${SENTINEL_DIR}" && bun install --silent
+if [ "${SENTINEL_SKIP_DEPS:-}" = "1" ]; then
+  echo "SENTINEL_SKIP_DEPS=1 — not installing dependencies."
+else
+  echo "Installing dependencies..."
+  cd "${SENTINEL_DIR}" && bun install --silent
+fi
+
+# SENTINEL_SKIP_SERVICE=1 stops here: files only. Nothing below runs, so the
+# script never calls `claude`, launchctl or systemctl. Used by the tests and for
+# a second, manually started instance (set SENTINEL_DIR as well).
+if [ "${SENTINEL_SKIP_SERVICE:-}" = "1" ]; then
+  echo ""
+  echo "SENTINEL_SKIP_SERVICE=1 — files installed to ${SENTINEL_DIR}; no service registered."
+  exit 0
+fi
 
 # ── Install discord channel plugin ──────────────────────────────────────────
 # The sentinel spawns claude with --channels plugin:discord@claude-plugins-official.

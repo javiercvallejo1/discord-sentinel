@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-SENTINEL_DIR="${HOME}/.claude/discord-sentinel"
+SENTINEL_DIR="${SENTINEL_DIR:-${HOME}/.claude/discord-sentinel}"
 OS="$(uname -s)"
 
 # `screen -S <name>` matches by prefix, so quitting "claude-agent-1" can hit
@@ -17,6 +17,11 @@ quit_screen() {
 
 echo "Uninstalling Discord Sentinel daemon..."
 
+# SENTINEL_SKIP_SERVICE=1 leaves launchd/systemd alone: only the sessions that
+# belong to SENTINEL_DIR are ended. Used by the tests and for a second instance.
+if [ "${SENTINEL_SKIP_SERVICE:-}" = "1" ]; then
+  echo "SENTINEL_SKIP_SERVICE=1 — leaving the service alone."
+else
 case "${OS}" in
   Darwin)
     PLIST_NAME="com.claude.discord-sentinel"
@@ -51,6 +56,7 @@ case "${OS}" in
     echo "Warning: unsupported OS '${OS}'. Skipping service removal."
     ;;
 esac
+fi
 
 # Kill any running screen sessions
 for lock in "${SENTINEL_DIR}"/locks/*.lock; do

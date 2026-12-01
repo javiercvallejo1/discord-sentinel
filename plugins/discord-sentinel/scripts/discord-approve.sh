@@ -9,8 +9,14 @@
 #   DISCORD_APPROVE_BOT_TOKEN  — Bot token for sending messages
 #   DISCORD_APPROVE_CHANNEL_ID — DM channel ID to send approval requests to
 #   DISCORD_APPROVE_USER_ID    — Your Discord user ID (for checking reactions)
-#   DISCORD_APPROVE_TIMEOUT    — Timeout in seconds (default: 120)
-#   DISCORD_APPROVE_POLL_INTERVAL — Seconds between reaction checks (default: 3)
+#   DISCORD_APPROVE_TIMEOUT    — Timeout in seconds (default: 120, at most 240)
+#   DISCORD_APPROVE_POLL_INTERVAL — Seconds between reaction checks (default: 3,
+#                                at most 10)
+#
+# The generated settings give this hook a 300-second timeout, and a hook that
+# Claude Code times out does not block. So the script must answer first: waiting
+# ends 240 s after it starts, and the last round of requests (10 s each at most)
+# finishes well within the remaining minute.
 #
 # Exit codes:
 #   0 = approved, or no approval needed (tool runs)
@@ -22,6 +28,11 @@
 
 set -euo pipefail
 
+# Bash counts seconds since start in SECONDS, unless the environment seeds it.
+SECONDS=0
+MAX_WAIT=240
+MAX_POLL_INTERVAL=10
+
 # ── Configuration ───────────────────────────────────────────────────────────
 BOT_TOKEN="${DISCORD_APPROVE_BOT_TOKEN:-}"
 CHANNEL_ID="${DISCORD_APPROVE_CHANNEL_ID:-}"
@@ -30,6 +41,10 @@ TIMEOUT="${DISCORD_APPROVE_TIMEOUT:-120}"
 POLL_INTERVAL="${DISCORD_APPROVE_POLL_INTERVAL:-3}"
 # Zero or junk would keep the elapsed time from ever reaching the timeout.
 [[ "$POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]] || POLL_INTERVAL=3
+# The length test comes first: [ -gt ] fails on numbers too big for the shell.
+if [ ${#POLL_INTERVAL} -gt 3 ] || [ "$POLL_INTERVAL" -gt "$MAX_POLL_INTERVAL" ]; then
+  POLL_INTERVAL=$MAX_POLL_INTERVAL
+fi
 
 if [ -z "$BOT_TOKEN" ] || [ -z "$CHANNEL_ID" ] || [ -z "$USER_ID" ]; then
   exit 0
@@ -125,6 +140,9 @@ if [ "$NEEDS_APPROVAL" != "true" ]; then
 fi
 
 [[ "$TIMEOUT" =~ ^(0|[1-9][0-9]*)$ ]] || block "DISCORD_APPROVE_TIMEOUT is not a number"
+if [ ${#TIMEOUT} -gt 3 ] || [ "$TIMEOUT" -gt "$MAX_WAIT" ]; then
+  TIMEOUT=$MAX_WAIT
+fi
 
 # ── Format the approval message ─────────────────────────────────────────────
 case "$TOOL_NAME" in
@@ -190,6 +208,8 @@ done
 # the hook cannot run long enough for Claude Code to give up on it.
 ELAPSED=0
 DEADLINE=$((SECONDS + TIMEOUT))
+# Time already spent sending the request counts against the overall limit.
+[ "$DEADLINE" -le "$MAX_WAIT" ] || DEADLINE=$MAX_WAIT
 
 while [ "$ELAPSED" -lt "$TIMEOUT" ] && [ "$SECONDS" -le "$DEADLINE" ]; do
   sleep "$POLL_INTERVAL"

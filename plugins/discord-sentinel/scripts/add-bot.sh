@@ -33,18 +33,27 @@ PROJECT="${3:-}"
 MODEL="${4:-}"
 LABEL="${NAME}"
 
-# Validate name — alphanumeric, hyphens, and underscores only (no shell metacharacters)
-if [[ ! "$NAME" =~ ^[a-zA-Z][a-zA-Z0-9_-]*$ ]]; then
-  echo "Error: bot name must start with a letter and contain only letters, numbers, hyphens, or underscores"
+# The daemon, the hooks and doctor use the same rule. It also keeps "_config"
+# and anything with a path or shell metacharacter out.
+valid_bot_name() {
+  local LC_ALL=C
+  local re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+  [[ "$1" =~ $re ]]
+}
+
+if ! valid_bot_name "$NAME"; then
+  echo "Error: bot name must start with a letter or digit, contain only letters, digits, hyphens or underscores, and be at most 64 characters" >&2
   exit 1
 fi
-if [[ "$NAME" == _* ]]; then
-  echo "Error: bot name cannot start with underscore (reserved for config)"
+
+# jq's own errors are discarded: they can quote the file, which holds tokens.
+if ! jq -es 'length == 1 and (.[0] | type == "object")' "$BOTS_FILE" >/dev/null 2>&1; then
+  echo "Error: ${BOTS_FILE} is missing or is not a valid JSON object. Run /install, or doctor to see why." >&2
   exit 1
 fi
 
 # Check if bot already exists
-if jq -e ".\"$NAME\"" "$BOTS_FILE" >/dev/null 2>&1; then
+if jq -e --arg name "$NAME" 'has($name)' "$BOTS_FILE" >/dev/null 2>&1; then
   echo "Bot '$NAME' already exists. Remove it first or choose a different name."
   exit 1
 fi
@@ -67,8 +76,12 @@ ENTRY=$(jq -n \
 
 # Add to bots.json (sentinel watches this file and hot-reloads)
 # The file holds bot tokens: the umask keeps the rewritten copy private.
-( umask 077; jq --arg name "$NAME" --argjson entry "$ENTRY" '.[$name] = $entry' "$BOTS_FILE" > "${BOTS_FILE}.tmp" ) \
-  && mv "${BOTS_FILE}.tmp" "$BOTS_FILE"
+if ! ( umask 077; jq --arg name "$NAME" --argjson entry "$ENTRY" '.[$name] = $entry' "$BOTS_FILE" > "${BOTS_FILE}.tmp" ) ||
+  ! mv "${BOTS_FILE}.tmp" "$BOTS_FILE"; then
+  rm -f "${BOTS_FILE}.tmp"
+  echo "Error: could not write ${BOTS_FILE}" >&2
+  exit 1
+fi
 
 echo "Added bot '$NAME' to pool."
 echo "Sentinel will auto-provision channel config and connect within seconds."

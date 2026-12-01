@@ -1172,6 +1172,24 @@ describe('doctor.sh', () => {
       })
     }
 
+    // A Discord id does not survive as a JSON number, and the daemon ignores one.
+    for (const [name, owner] of [
+      ['an unquoted number', 123456789012345678], ['zero', 0], ['null', null], ['a boolean', true],
+      ['an array', ['1']], ['an object', { id: '1' }],
+    ] as const) {
+      for (const [registered, bots] of [
+        ['with a bot', () => ({ 'test-one': { token: TOKEN, project } })], ['without bots', () => ({})],
+      ] as const) {
+        test(`registry fails on an owner_id that is ${name}, ${registered}`, () => {
+          writeBots(bots() as Record<string, Bot>, { owner_id: owner })
+          const r = doctor()
+          expect(r.find('FAIL', 'registry')).toEqual(['FAIL registry — _config.owner_id must be a quoted string'])
+          expect(r.find('WARN', 'registry')).toEqual([])
+          expect(r.code).toBe(1)
+        })
+      }
+    }
+
     test('registry warns about an unknown permission_mode', () => {
       oneBot({ permission_mode: 'atuo' })
       const r = doctor()
@@ -1442,6 +1460,20 @@ describe('doctor.sh', () => {
       expect(r.code).toBe(0)
       expect(JSON.parse(r.stdout)).toMatchObject({ config: null, bots: {} })
       expect(r.stderr).toContain('not valid')
+    })
+
+    for (const [name, owner] of [
+      ['a number', 123456789012345678], ['false', false], ['an array', ['1']], ['an object', { id: '1' }],
+    ] as const) {
+      test(`an owner_id that is ${name} is reported as null`, () => {
+        writeBots({}, { owner_id: owner, default_project: project })
+        expect(status().config).toEqual({ owner_id: null, default_project: project })
+      })
+    }
+
+    test('an empty owner_id is reported as written', () => {
+      writeBots({}, { owner_id: '' })
+      expect(status().config.owner_id).toBe('')
     })
 
     test('odd entries still produce JSON without the token', () => {

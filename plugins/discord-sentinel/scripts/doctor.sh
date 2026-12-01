@@ -201,7 +201,8 @@ print_status() {
         service: $service,
         daemon: (if $fresh then $st | {version, pid, started_at, updated_at} else null end),
         config: (if $reg == null then null
-                 else $reg._config | object_or_empty | {owner_id, default_project} end),
+                 else $reg._config | object_or_empty
+                   | {owner_id: (.owner_id | if type == "string" then . else null end), default_project} end),
         bots: ($entries | with_entries(
           .key as $name
           | (.value | object_or_empty) as $e
@@ -381,8 +382,12 @@ check_registry() {
   fi
   REGISTRY_OK=true
 
+  # An unquoted id loses digits as a JSON number, and the daemon ignores it.
+  if jq -e '._config | type == "object" and has("owner_id") and (.owner_id | type != "string")' \
+    "$BOTS_FILE" >/dev/null 2>&1; then
+    fails="${fails:+${fails}; }_config.owner_id must be a quoted string"
   # Without a bot this is only an install that is not configured yet.
-  if ! jq -e '._config.owner_id | type == "string" and length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
+  elif ! jq -e '._config.owner_id | type == "string" and length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
     if jq -e 'del(._config) | length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
       fails="${fails:+${fails}; }_config.owner_id is not set, so every DM is ignored"
     else

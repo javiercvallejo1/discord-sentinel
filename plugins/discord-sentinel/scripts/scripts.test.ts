@@ -433,6 +433,29 @@ describe('discord-approve.sh', () => {
     expect(r.calls.filter(c => c.includes('/reactions/') && !c.includes('-X PUT'))).toHaveLength(2)
   }, 20_000)
 
+  const autoRejects = (calls: string[]) => sent(calls)[0].match(/Auto-rejects in (\d+)s/)?.[1]
+
+  for (const [given, used] of [
+    ['9999', '240'], ['241', '240'], ['1000', '240'], ['99999999999999999999', '240'],
+    ['240', '240'], ['30', '30'],
+  ]) {
+    test(`a timeout of ${given} waits at most ${used}s`, () => {
+      const r = runApprove(PUSH, { DISCORD_APPROVE_TIMEOUT: given })
+      expect(r.code).toBe(0)
+      expect(autoRejects(r.calls)).toBe(used)
+    })
+  }
+
+  test('a long poll interval is capped, so one wait cannot outlast the hook', () => {
+    const slept = join(outer, 'sleep.log')
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>'${slept}'\n`, { mode: 0o755 })
+    const r = runApprove(PUSH, { DISCORD_APPROVE_POLL_INTERVAL: '1000' })
+    expect(r.code).toBe(0)
+    expect(readFileSync(slept, 'utf8')).toBe('10\n')
+  })
+
   test('a zero poll interval still ends', () => {
     const r = runApprove(PUSH, { FAKE_UP: '[]', DISCORD_APPROVE_POLL_INTERVAL: '0' })
     expect(r.code).toBe(2)

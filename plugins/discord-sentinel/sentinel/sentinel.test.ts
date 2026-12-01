@@ -1004,7 +1004,6 @@ describe('decideTick', () => {
     test('never without a transcript time or a usage-limit failure', () => {
       expect(tick(prompt)).toEqual({})
       expect(tick({ ...prompt, turnEndedAt: turn, transcriptMtime: turn + minute })).toEqual({})  // it is still writing
-      expect(tick({ ...prompt, turnEndedAt: turn, failure: { type: 'server_error', at: turn } })).toEqual({})
     })
 
     test('during a turn whose transcript has gone silent', () => {
@@ -1013,10 +1012,27 @@ describe('decideTick', () => {
     })
 
     // failure.json and turn-ended carry the same time for a failed turn.
-    test('after a turn that failed on the usage limit', () => {
+    test('after a turn that failed on the usage limit, with nothing written since', () => {
       expect(tick({ ...prompt, turnEndedAt: turn, failure: limited })).toEqual(ended)
-      expect(tick({ ...prompt, turnEndedAt: turn, failure: limited, transcriptMtime: turn + minute })).toEqual(ended)
-      expect(tick({ ...prompt, turnEndedAt: turn + 1, failure: limited })).toEqual({})
+      expect(tick({ ...prompt, failure: limited })).toEqual(ended)  // no turn-ended at all
+      expect(tick({ ...prompt, turnEndedAt: turn, failure: limited, transcriptMtime: turn + 3000 })).toEqual(ended)
+      expect(tick({ ...prompt, turnEndedAt: turn + 1, failure: limited })).toEqual({})  // a clean turn since
+    })
+
+    test('never while idle after a turn that failed for another reason', () => {
+      for (const type of ['server_error', 'billing_error']) {
+        const idle = { ...prompt, turnEndedAt: turn, failure: { type, at: turn }, transcriptMtime: turn }
+        expect(tick({ ...idle, transcriptStill: true })).toEqual({})
+        expect(tick({ ...idle, turnEndedAt: undefined, transcriptStill: true })).toEqual({})
+      }
+    })
+
+    // Writing again, so the usage limit no longer holds it: only silence counts.
+    test('judges a session writing again after a failure like any turn in progress', () => {
+      const writing = { ...prompt, turnEndedAt: turn, failure: limited, transcriptMtime: turn + 3001 }
+      expect(tick(writing)).toEqual({})
+      expect(tick({ ...writing, transcriptStill: true })).toEqual(ended)
+      expect(tick({ ...writing, failure: { type: 'server_error', at: turn }, transcriptStill: true })).toEqual(ended)
     })
   })
 
@@ -1104,7 +1120,7 @@ describe('owner-facing copy', () => {
   test('has a message for every key decideTick can return', () => {
     const returned = FAILURE_TYPES.map(type => decideTick({ ...activeBase, failure: { type, at: t0 + minute } }).notify!)
     for (const key of ['wake_ack', 'wake_cooldown', 'wake_lost', 'rate_limit_prompt', 'trust_prompt', 'not_ready',
-      'sync_done', 'sync_failed', 'reconcile_failed', ...returned]) {
+      'sync_done', 'sync_failed', 'reconcile_failed', 'failure_exited', ...returned]) {
       expect(MESSAGES[key]).toBeString()
       expect(renderMessage(key, { label: 'A', bot: 'a', project: '/p', model: 'm', type: 'x', version: '1' })).not.toContain('{')
     }
@@ -1118,6 +1134,11 @@ describe('owner-facing copy', () => {
       .toBe('One moment: **A** is still settling from its last session. Send that again in a few seconds.')
     expect(renderMessage('failure_other', { label: 'A', type: 'server_error' }))
       .toBe('⚠️ **A**: a turn failed (server_error). The session is still up; send your message again.')
+  })
+
+  test('says a failure ended the session when the session is gone', () => {
+    expect(renderMessage('failure_exited', { label: 'A', type: 'server_error' }))
+      .toBe('⚠️ **A**: a turn failed (server_error) and the session has ended. DM the bot again.')
   })
 
   test('says an account failure ended the session', () => {
@@ -1471,7 +1492,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     put('turn-ended')
     put('failure.json', '{"error_type":"server_error"}')
     await ticks(state)
-    expect(sent).toEqual([renderMessage('failure_other', { label: 'Test Tick', type: 'server_error' }), lost()])
+    expect(sent).toEqual([renderMessage('failure_exited', { label: 'Test Tick', type: 'server_error' }), lost()])
   })
 
   test('reports a lost wake every time, and every message that comes with a kill', async () => {
@@ -1689,6 +1710,25 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       expect(existsSync(lock())).toBe(false)
     })
 
+    test('leaves a session idle after a server error', async () => {
+      const state = ready()
+      pinNow()
+      at(join(dir, 't.jsonl'), hourAgo + 60_000)
+      failed('server_error', hourAgo + 60_000)
+      await survives(state)
+    })
+
+    test('leaves a session that is writing again after a usage-limit failure', async () => {
+      const state = ready()
+      pinNow()
+      failed('rate_limit', hourAgo + 60_000)
+      for (let i = 1; i <= 4; i++) {
+        at(join(dir, 't.jsonl'), hourAgo + 60_000 + i * 10_000)
+        await ticks(state, 5)
+      }
+      expect(existsSync(lock())).toBe(true)
+    })
+
     test('ends a session whose last turn failed on the usage limit, pin or not', async () => {
       const state = ready()
       failed('rate_limit', hourAgo + 60_000)
@@ -1722,7 +1762,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   })
 
   describe('a failure recorded just before the session died', () => {
-    const notice = () => renderMessage('failure_authentication_failed', { label: 'Test Tick' })
+    const notice = (type = 'authentication_failed') => renderMessage('failure_exited', { label: 'Test Tick', type })
     const fail = (type = 'authentication_failed') => put('failure.json', JSON.stringify({ error_type: type }))
     const quiet = () => {
       const state = launched()
@@ -1737,6 +1777,16 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await ticks(state, 3)
       expect(sent).toEqual([notice()])
       expect(state.failureHandledAt).toBeGreaterThan(0)
+    })
+
+    test('says the session has ended, whatever the type', async () => {
+      const types = ['rate_limit', 'billing_error', 'model_not_found', 'account_on_hold', 'server_error']
+      for (const type of types) {
+        const state = quiet()
+        fail(type)
+        await ticks(state)
+      }
+      expect(sent).toEqual(types.map(type => notice(type)))
     })
 
     test('is not reported again once handled, nor from an earlier session or for a removed bot', async () => {

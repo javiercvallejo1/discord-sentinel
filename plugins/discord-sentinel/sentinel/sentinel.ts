@@ -268,6 +268,7 @@ export const MESSAGES: Record<string, string> = {
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
+  failure_exited: '⚠️ **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.',
   failure_account: '⚠️ **{label}**: Claude rejected the account ({type}). I ended the session. Check your Claude account, then DM the bot again.',
   sync_failed: '⚠️ Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.',
   reconcile_failed: '⚠️ Discord Sentinel could not reinstall its dependencies. Run /doctor.',
@@ -496,16 +497,20 @@ function lastTurnFailed(i: Pick<TickInput, 'failure' | 'turnEndedAt'>): boolean 
 }
 
 /**
- * Whether the usage-limit prompt on screen is what holds the session. The words
- * also turn up in conversations, so the screen alone proves nothing.
+ * Whether the usage-limit prompt, seen on two checks, is what holds the session.
+ * The words also turn up in conversations, so the turn state has to agree.
  */
 function stuckAtLimit(i: TickInput): boolean {
   const failed = lastTurnFailed(i)
-  // Idle after a clean turn: whatever is on screen is an answer.
-  const idle = i.turnEndedAt !== undefined && !failed &&
-    (i.transcriptMtime === undefined || i.transcriptMtime <= i.turnEndedAt + IDLE_TRANSCRIPT_SLACK_MS)
-  if (idle) return false
-  return i.transcriptStill || (failed && i.failure!.type === 'rate_limit')
+  const endedAt = failed ? i.failure!.at : i.turnEndedAt
+  const inProgress = endedAt === undefined ||
+    (i.transcriptMtime !== undefined && i.transcriptMtime > endedAt + IDLE_TRANSCRIPT_SLACK_MS)
+  // A working session is stuck only if it has gone silent. One long silent tool
+  // call with the words on screen can still be taken for that.
+  if (inProgress) return i.transcriptStill
+  // Idle since its last turn: only a turn that hit the limit leaves it stuck.
+  // After a clean turn, or another failure, it is waiting for input.
+  return failed && i.failure!.type === 'rate_limit'
 }
 
 /** The message about a failed turn. */
@@ -1940,7 +1945,8 @@ function notifyBot(
   { urgent = false, type = '' } = {},
 ) {
   const now = Date.now()
-  const throttle = key === 'failure_other' ? `${key}:${type}` : key
+  // The keys shared between failure types are throttled per type.
+  const throttle = key === 'failure_other' || key === 'failure_exited' ? `${key}:${type}` : key
   const quiet = key.startsWith('failure_') ? FAILURE_BURST_MS : NOTIFY_COOLDOWN_MS
   state.notifiedAt ??= {}
   if (!urgent && key !== 'wake_lost' && now - (state.notifiedAt[throttle] ?? 0) < quiet) return
@@ -2124,7 +2130,8 @@ async function reclaimBot(
   if (!io.isRegistered(botName, state)) return
   if (failure) {
     const urgent = failure.wakePending || FATAL_FAILURES.includes(failure.type)
-    notifyBot(botName, state, failureKey(failure.type), io, { urgent, type: failure.type })
+    // Not failureKey: those messages speak of a session that is still there.
+    notifyBot(botName, state, 'failure_exited', io, { urgent, type: failure.type })
   }
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)

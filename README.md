@@ -94,7 +94,7 @@ The daemon also DMs you when it starts, when it updates itself, and when a sessi
 
 ## Settings: `bots.json`
 
-Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart; session settings apply from the bot's next session.
+Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project` and `approval_channel` apply from the bot's next session.
 
 ```json
 {
@@ -120,7 +120,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `approval_channel` | string | unset (off) | ID of your DM channel with the bot; turns on the [approval hook](#approval-hook). |
 | `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. |
 
-If you change `owner_id` after adding bots, also put the new ID in `allowFrom` in each `~/.claude/channels/discord-<bot>/access.json`: the daemon creates that allowlist but does not update it.
+The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes.
 
 ## Commands
 
@@ -145,6 +145,7 @@ Run these inside Claude Code.
 - **The default is full access.** `permission_mode` defaults to `bypass`, which runs Claude Code with `--dangerously-skip-permissions`: a bot can do anything your account can do, in that project and beyond it. Protect your Discord account accordingly.
 - **Other modes ask you.** With `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan`, the session runs in that Claude Code permission mode, and permission prompts reach your DM as **Allow / Deny** buttons through the official Discord channel plugin. This needs Claude Code 2.1.234 or later.
 - **Tokens** are stored in `bots.json` (mode 0600) and copied into each bot's channel `.env` and spawn script, readable only by you. The daemon redacts them from its logs.
+- **Nothing secret on command lines.** The daemon and the approval hook never put the text of your DMs or your bot tokens on a command line, where other users of the machine could read them.
 - **No global hooks.** The plugin attaches hooks only to the sessions the daemon starts. It runs nothing in your other Claude Code sessions.
 
 ### Approval hook
@@ -195,7 +196,7 @@ Use `/sentinel logs`. Everything is under `~/.claude/discord-sentinel/` unless n
 |---|---|
 | Settings and tokens | `bots.json` |
 | Personalities | `personalities/<bot>.md` |
-| Logs (kept 30 days) | `logs/` |
+| Logs (daily daemon logs are deleted after 30 days; `hook.log` and the service's stdout/stderr files are not) | `logs/` |
 | Daemon state | `status.json` |
 | Per-bot session state | `run/<bot>/`, `locks/` |
 | Channel config | `~/.claude/channels/discord-<bot>/` |
@@ -239,7 +240,7 @@ What changes:
 - The plugin no longer installs global hooks.
 - `sentinel-lock.sh` and the SessionStart hook are gone. Starting a bot session by hand, outside the daemon, is no longer supported.
 - `/sleep` still works.
-- Logs older than 30 days are deleted.
+- Daily daemon logs older than 30 days are deleted.
 
 See the [changelog](CHANGELOG.md) for everything else.
 

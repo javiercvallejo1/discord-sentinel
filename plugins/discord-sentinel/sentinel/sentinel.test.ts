@@ -2382,8 +2382,13 @@ describe('updateAllowlist', () => {
     expect(updateAllowlist(['42'], '42', '42')).toBeNull()
   })
 
-  test('changes nothing while no owner is configured', () => {
-    expect(updateAllowlist(['41'], '', '41')).toBeNull()
+  test('takes the previous owner out when the owner is cleared', () => {
+    expect(updateAllowlist(['7', '41'], '', '41')).toEqual(['7'])
+  })
+
+  test('changes nothing when no owner is or was configured', () => {
+    expect(updateAllowlist(['41'], '', '')).toBeNull()
+    expect(updateAllowlist(['7'], '', '41')).toBeNull()
   })
 })
 
@@ -2550,6 +2555,79 @@ describe('--selfcheck', () => {
     await expect(selfCheckDaemon(dir, join(dir, 'broken.ts'))).rejects.toThrow()
     writeFileSync(join(dir, 'missing-dep.ts'), "import 'no-such-package-here'\n")
     await expect(selfCheckDaemon(dir, join(dir, 'missing-dep.ts'))).rejects.toThrow()
+  }, 30000)
+})
+
+// ── The owner across restarts, and shutdown ───────────────────────────────────
+// Child processes with HOME in a temp directory: channels live under ~/.claude.
+describe('provisionChannels', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-owner-'))
+    mkdirSync(join(dir, 'sentinel'))
+  })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  // Each call is a separate process, as across a daemon restart.
+  const provision = (owner: string, names = ['test-a']) => {
+    const bots = Object.fromEntries(names.map(name => [name, { token: 't', label: name }]))
+    const r = spawnSync(process.execPath, ['-e', `
+      const m = await import(${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))})
+      m.provisionChannels(${JSON.stringify(bots)}, ${JSON.stringify(owner)})
+      process.exit(0)
+    `], { cwd: join(import.meta.dir, '..'), env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), SENTINEL_DIR: join(dir, 'sentinel') } })
+    expect(r.status).toBe(0)
+  }
+  const accessFile = () => join(dir, 'home', '.claude', 'channels', 'discord-test-a', 'access.json')
+  const allowed = () => JSON.parse(readFileSync(accessFile(), 'utf8')).allowFrom
+  const record = () => join(dir, 'sentinel', '.owner')
+
+  test('replaces an owner changed while the daemon was down, and removes a cleared one', () => {
+    provision('41')
+    expect(allowed()).toEqual(['41'])
+    expect(readFileSync(record(), 'utf8')).toBe('41\n')
+    expect(mode(record())).toBe(0o600)
+    const access = JSON.parse(readFileSync(accessFile(), 'utf8'))
+    writeFileSync(accessFile(), JSON.stringify({ ...access, allowFrom: ['7', '41'] }))
+    provision('42')
+    expect(allowed()).toEqual(['7', '42'])
+    provision('')
+    expect(allowed()).toEqual(['7'])
+    expect(readFileSync(record(), 'utf8')).toBe('\n')
+  })
+
+  // A missing or emptied bots.json must not forget who was allowed.
+  test('keeps the record while there is no bot to apply it to', () => {
+    provision('41')
+    provision('', [])
+    expect(readFileSync(record(), 'utf8')).toBe('41\n')
+    provision('42')
+    expect(allowed()).toEqual(['42'])
+  })
+})
+
+describe('graceful shutdown', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-shutdown-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  // A daemon with no bots and no sync talks to nobody.
+  test('deletes status.json', async () => {
+    const status = join(dir, 'sentinel', 'status.json')
+    const daemon = Bun.spawn([process.execPath, join(import.meta.dir, 'sentinel.ts')], {
+      cwd: join(import.meta.dir, '..'),
+      env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), SENTINEL_DIR: join(dir, 'sentinel'), SENTINEL_DISABLE_AUTOSYNC: '1' },
+      stdout: 'ignore', stderr: 'ignore',
+    })
+    try {
+      for (let i = 0; i < 100 && !existsSync(status); i++) await new Promise(r => setTimeout(r, 100))
+      expect(existsSync(status)).toBe(true)
+      daemon.kill('SIGTERM')
+      expect(await daemon.exited).toBe(0)
+      expect(existsSync(status)).toBe(false)
+    } finally {
+      daemon.kill('SIGKILL')
+    }
   }, 30000)
 })
 

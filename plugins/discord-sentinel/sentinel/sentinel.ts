@@ -946,27 +946,29 @@ export function createStatusPublisher(
   }
 }
 
-/** Set by the running daemon; does nothing in an imported module. */
+/** Set by the running daemon; they do nothing in an imported module. */
 let publishStatus = () => {}
+let removeStatus = () => {}
 
 // ── Channel auto-provisioning ──────────────────────────────────────────────────
 /**
  * The allowFrom list of a bot's access.json with the owner in it, and the
- * previous owner out if the owner changed. Null when it can stay as it is.
+ * previous owner out if the owner changed or was cleared. Null when it can stay
+ * as it is.
  */
 export function updateAllowlist(allowFrom: unknown, owner: string, previousOwner: string): unknown[] | null {
-  if (!owner) return null
+  if (!owner && !previousOwner) return null
   const current: unknown[] = Array.isArray(allowFrom) ? allowFrom : []
   const next = current.filter(id => id === owner || !previousOwner || id !== previousOwner)
-  if (!next.includes(owner)) next.push(owner)
+  if (owner && !next.includes(owner)) next.push(owner)
   return next.length === current.length && next.every((id, i) => id === current[i]) ? null : next
 }
 
 /** Keep the owner on the allowlist of a channel that already has one. */
-function allowOwner(botName: string, accessFile: string, previousOwner: string) {
+function allowOwner(botName: string, accessFile: string, owner: string, previousOwner: string) {
   try {
     const access = JSON.parse(readFileSync(accessFile, 'utf8'))
-    const allowFrom = updateAllowlist(access.allowFrom, poolConfig.owner_id, previousOwner)
+    const allowFrom = updateAllowlist(access.allowFrom, owner, previousOwner)
     if (!allowFrom) return
     writePrivateFile(accessFile, JSON.stringify({ ...access, allowFrom }, null, 2))
     log(`[${botName}] Updated the owner in access.json`)
@@ -975,7 +977,22 @@ function allowOwner(botName: string, accessFile: string, previousOwner: string) 
   }
 }
 
-function provisionChannel(botName: string, config: BotConfig, previousOwner: string) {
+/**
+ * Write every bot's channel config. The owner applied here is remembered in
+ * .owner, so that a change made while the daemon was down is still a change.
+ */
+export function provisionChannels(registry: Record<string, BotConfig>, owner: string) {
+  const entries = Object.entries(registry)
+  // With no bot to apply it to, the previous owner must not be forgotten.
+  if (!entries.length) return
+  const record = join(SENTINEL_DIR, '.owner')
+  let previousOwner = ''
+  try { previousOwner = readFileSync(record, 'utf8').trim() } catch {}
+  for (const [name, config] of entries) provisionChannel(name, config, owner, previousOwner)
+  writePrivateFile(record, `${owner}\n`)
+}
+
+function provisionChannel(botName: string, config: BotConfig, owner: string, previousOwner: string) {
   const channelDir = join(CHANNELS_DIR, `discord-${botName}`)
   mkdirSync(channelDir, { recursive: true, mode: 0o700 })
 
@@ -984,11 +1001,11 @@ function provisionChannel(botName: string, config: BotConfig, previousOwner: str
 
   const accessFile = join(channelDir, 'access.json')
   if (existsSync(accessFile)) {
-    allowOwner(botName, accessFile, previousOwner)
-  } else if (poolConfig.owner_id) {
+    allowOwner(botName, accessFile, owner, previousOwner)
+  } else if (owner) {
     writePrivateFile(accessFile, JSON.stringify({
       dmPolicy: 'allowlist',
-      allowFrom: [poolConfig.owner_id],
+      allowFrom: [owner],
       groups: {},
       pending: {},
     }, null, 2))
@@ -2161,7 +2178,6 @@ async function syncBots() {
   // built from it.
   const { bots: registry, problems } = usableBots(loaded.bots)
   for (const problem of problems) log(problem)
-  const previousOwner = poolConfig.owner_id
   poolConfig = config
   if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
 
@@ -2181,9 +2197,9 @@ async function syncBots() {
     }
   }
 
-  for (const [name, config] of Object.entries(registry)) {
-    provisionChannel(name, config, previousOwner)
+  provisionChannels(registry, poolConfig.owner_id)
 
+  for (const [name, config] of Object.entries(registry)) {
     const existing = bots.get(name)
 
     if (existing) {
@@ -2192,7 +2208,6 @@ async function syncBots() {
         stopLockMonitor(existing)
         await disconnectBot(name, existing)
         existing.config = config
-        provisionChannel(name, config, previousOwner)
         await connectBot(name, existing)
         startLockMonitor(name, existing)
       } else {
@@ -2230,6 +2245,9 @@ function watchRegistry() {
 // ── Graceful shutdown ──────────────────────────────────────────────────────────
 async function shutdown() {
   log('Shutting down...')
+  // A stopped daemon must not be read as running while its file is still fresh.
+  publishStatus = () => {}
+  removeStatus()
   for (const [name, state] of bots) {
     stopLockMonitor(state)
     await disconnectBot(name, state)
@@ -2263,9 +2281,11 @@ if (import.meta.main) {
   // Read once: an update rewrites package.json before this process has exited.
   const version = readVersion(join(SENTINEL_DIR, 'package.json')) ?? 'unknown'
   const startedAt = Date.now()
-  publishStatus = createStatusPublisher(join(SENTINEL_DIR, 'status.json'), now => buildStatus({
+  const statusFile = join(SENTINEL_DIR, 'status.json')
+  publishStatus = createStatusPublisher(statusFile, now => buildStatus({
     version, pid: process.pid, startedAt, now, bots, defaultProject: poolConfig.default_project,
   }))
+  removeStatus = () => rmSync(statusFile, { force: true })
   // Before any bot can start a session: completes an upgrade made by an older
   // daemon, which copied only some of the files the sessions' hooks need.
   removeObsoleteFiles(SENTINEL_DIR)
@@ -2290,7 +2310,7 @@ if (import.meta.main) {
     syncState.restarted = false  // A DM arrived meanwhile: a later check restarts
   }
   watchRegistry()
-  setInterval(publishStatus, STATUS_CHECK_MS)
+  setInterval(() => publishStatus(), STATUS_CHECK_MS)
   log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'not set — DMs ignored'}`)
 
   // Notify owner on startup (useful for crash recovery detection via launchd KeepAlive)

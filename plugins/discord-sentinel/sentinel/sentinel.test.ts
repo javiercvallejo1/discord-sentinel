@@ -14,14 +14,22 @@ import {
   buildBotSettings,
   buildSpawnWrapper,
   buildWakePrompt,
+  captureScreen,
   chooseResume,
+  classifyScreen,
   claudeLaunchLine,
+  decideTick,
   FAILURE_TYPES,
   hasResumableSession,
   isOwnerDm,
   isValidBotName,
   launchInScreen,
+  listScreenIds,
+  markLaunched,
   matchScreenSessions,
+  MESSAGES,
+  monitorTick,
+  newBotState,
   normalizePermissionMode,
   parseRegistry,
   projectSessionsDir,
@@ -33,6 +41,7 @@ import {
   resolveClaudeBin,
   runDirFor,
   spawnSession,
+  type TickInput,
 } from './sentinel.ts'
 
 const CLAUDE = '/usr/local/bin/claude'
@@ -433,7 +442,8 @@ describe('buildBotSettings', () => {
         SessionStart: [{ matcher: '', hooks: hook("'/s/bot-hook.sh' session-start 'agent-1'") }],
         Stop: [{ hooks: hook("'/s/bot-hook.sh' stop 'agent-1'") }],
         StopFailure: ['rate_limit', 'authentication_failed', 'billing_error', 'model_not_found'].map(failure),
-        PreToolUse: [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: hook("'/s/discord-approve.sh'") }],
+        // Explicit: a hook that Claude Code cancels does not block the tool.
+        PreToolUse: [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: "'/s/discord-approve.sh'", timeout: 300 }] }],
       },
     })
   })
@@ -706,8 +716,9 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('hands the waking DM to claude byte for byte, without executing any of it', async () => {
     const marker = join(dir, 'marker')
     const content = 'run `$(touch ' + marker + ')` "now" \'please\'\nsecond line; $HOME'
-    pid = await spawnSession('test-wake', config(), wake(content))
-    expect(pid).not.toBeNull()
+    const launched = await spawnSession('test-wake', config(), wake(content))
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
     const args = await recordedArgs(dir)
     expect(args.at(-1)).toBe(buildWakePrompt(wake(content)))
     expect(args.at(-2)).toBe('--')
@@ -723,7 +734,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     chmodSync(run(), 0o755)
     for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
-    pid = await spawnSession('test-wake', config({ approval_channel: '99' }))
+    pid = (await spawnSession('test-wake', config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
@@ -740,8 +751,9 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     mkdirSync(run(), { recursive: true })
     const pin = JSON.stringify({ session_id: UUID, transcript_path: transcript, source: 'startup' })
     writeFileSync(join(run(), 'session.json'), pin)
-    pid = await spawnSession('test-wake', config())
-    expect(pid).not.toBeNull()
+    const launched = await spawnSession('test-wake', config())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('pinned')
     const args = await recordedArgs(dir)
     expect(args.slice(args.indexOf('--resume'))).toEqual(['--resume', UUID])
     expect(readFileSync(join(run(), 'session.json'), 'utf8')).toBe(pin)
@@ -778,9 +790,9 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     writeFileSync(join(dir, 'spawn.ts'), `
       import { hasResumableSession, spawnSession } from ${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}
       const project = ${JSON.stringify(project)}
-      const pid = await spawnSession('test-ladder', { token: 't', label: 'Test Ladder', project },
+      const launched = await spawnSession('test-ladder', { token: 't', label: 'Test Ladder', project },
         { chatId: '1', messageId: '2', author: 'owner', content: 'hi', attachmentCount: 0 })
-      console.log(JSON.stringify({ pid, resumable: hasResumableSession(project) }))
+      console.log(JSON.stringify({ ...launched, resumable: hasResumableSession(project) }))
       process.exit(0)
     `)
 
@@ -792,6 +804,7 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     const result = JSON.parse(child.stdout.toString())
     pid = result.pid
     expect(result.resumable).toBe(true)  // --continue would have had something to pick
+    expect(result.resume).toBe('fresh')
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--resume')
@@ -800,6 +813,464 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     const launches = (await waitForFile(join(dir, 'launches'))).match(/--channels/g)
     expect(launches).toHaveLength(2)
     expect(readFileSync(join(dir, 'launches'), 'utf8')).toContain(`--resume ${UUID}`)
+  }, 30000)
+})
+
+// ── Tick decisions ────────────────────────────────────────────────────────────
+const t0 = Date.parse('2026-12-01T00:00:00Z')
+const minute = 60_000
+/** A healthy, ready session that needs nothing. */
+const activeBase: TickInput = {
+  status: 'active', sessionActive: true, screenMisses: 0, screen: null, autoRecoverRateLimit: true,
+  now: t0 + 10 * minute, sessionStartedAt: t0, readyAt: t0 + 5000, notReadyNotified: false,
+  expectReady: true, launchedPinned: false, freshRetried: false,
+  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, failureHandledAt: 0,
+}
+const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
+const dead = { sessionActive: false, readyAt: undefined }
+
+describe('decideTick', () => {
+  test('1: hands the gateway to a session that appeared while idle', () => {
+    expect(tick({ status: 'idle' })).toEqual({ transition: 'handoff' })
+  })
+
+  test('2a: relaunches fresh when a pinned launch dies before it is ready, however late', () => {
+    expect(tick({ ...dead, launchedPinned: true })).toEqual({ transition: 'respawn-fresh' })
+    expect(tick({ ...dead, launchedPinned: true, now: t0 + 86_400_000 })).toEqual({ transition: 'respawn-fresh' })
+  })
+
+  test('2b: reports any other launch that dies before it is ready', () => {
+    const reported = { transition: 'reclaim' as const, notify: 'died_before_ready' }
+    expect(tick(dead)).toEqual(reported)
+    expect(tick({ ...dead, launchedPinned: true, freshRetried: true })).toEqual(reported)
+  })
+
+  test('2c: reclaims quietly after a session that was ready, or that this daemon did not launch', () => {
+    expect(tick({ sessionActive: false, launchedPinned: true })).toEqual({ transition: 'reclaim' })
+    expect(tick({ ...dead, expectReady: false })).toEqual({ transition: 'reclaim' })
+  })
+
+  test('3: ends a session whose screen is gone on two listings, not on one', () => {
+    expect(tick({ screenMisses: 2 })).toEqual({ kill: 'stale-screen' })
+    expect(tick({ screenMisses: 1 })).toEqual({})
+  })
+
+  test('4: honours a sleep request', () => {
+    expect(tick({ sleepRequested: true })).toEqual({ kill: 'sleep' })
+  })
+
+  test('5: ends a session stuck on the trust prompt and says so', () => {
+    expect(tick({ screen: 'trust-prompt' })).toEqual({ kill: 'trust-prompt', notify: 'trust_prompt' })
+  })
+
+  test('6: ends a session stuck on the usage-limit prompt, unless auto recovery is off', () => {
+    expect(tick({ screen: 'rate-limit' })).toEqual({ kill: 'rate-limit', notify: 'rate_limit_prompt' })
+    expect(tick({ screen: 'rate-limit', autoRecoverRateLimit: false })).toEqual({})
+  })
+
+  test('7: reports a failed turn once, and ends the session for an authentication failure', () => {
+    const failure = { type: 'billing_error', at: t0 + minute }
+    expect(tick({ failure })).toEqual({ notify: 'failure_billing_error' })
+    expect(tick({ failure, failureHandledAt: failure.at })).toEqual({})
+    expect(tick({ failure: { type: 'authentication_failed', at: t0 + minute } }))
+      .toEqual({ notify: 'failure_authentication_failed', kill: 'auth' })
+  })
+
+  test('8: ends a session older than its timeout', () => {
+    expect(tick({ timeoutHours: 1, now: t0 + 60 * minute })).toEqual({ kill: 'timeout' })
+    expect(tick({ timeoutHours: 1, now: t0 + 59 * minute })).toEqual({})
+  })
+
+  test('9: ends a session idle since its last turn', () => {
+    const idle = { idleTimeoutMinutes: 5, stoppedAt: t0 + minute, transcriptMtime: t0 + minute + 10_000 }
+    expect(tick({ ...idle, now: t0 + 6 * minute })).toEqual({ kill: 'idle' })
+    expect(tick({ ...idle, now: t0 + 6 * minute - 1 })).toEqual({})
+    expect(tick({ ...idle, transcriptMtime: undefined, now: t0 + 6 * minute })).toEqual({ kill: 'idle' })
+    expect(tick({ ...idle, stoppedAt: undefined, now: t0 + 60 * minute })).toEqual({})
+  })
+
+  test('9: a busy session is not idle: the transcript moved after the last Stop', () => {
+    expect(tick({ idleTimeoutMinutes: 5, stoppedAt: t0, transcriptMtime: t0 + minute, now: t0 + 60 * minute })).toEqual({})
+  })
+
+  test('10: reports once a launch that has not become ready after two minutes', () => {
+    const waiting = { readyAt: undefined, now: t0 + 2 * minute }
+    expect(tick(waiting)).toEqual({ notify: 'not_ready' })
+    expect(tick({ ...waiting, now: t0 + 2 * minute - 1 })).toEqual({})
+    expect(tick({ ...waiting, notReadyNotified: true })).toEqual({})
+  })
+
+  test('10: never reports a session that predates this daemon as not ready', () => {
+    expect(tick({ expectReady: false, readyAt: undefined, now: t0 + 86_400_000 })).toEqual({})
+  })
+
+  test('11: otherwise does nothing', () => {
+    expect(tick({})).toEqual({})
+    expect(tick({ status: 'idle', sessionActive: false })).toEqual({})
+    for (const status of ['spawning', 'connecting', 'disconnecting', 'errored'] as const) {
+      expect(tick({ status, sleepRequested: true })).toEqual({})
+      expect(tick({ status, ...dead })).toEqual({})
+    }
+  })
+
+  test('the first matching row wins', () => {
+    expect(tick({ screenMisses: 2, sleepRequested: true })).toEqual({ kill: 'stale-screen' })
+    expect(tick({ sleepRequested: true, screen: 'trust-prompt' })).toEqual({ kill: 'sleep' })
+    expect(tick({ sleepRequested: true, idleTimeoutMinutes: 1, stoppedAt: t0 })).toEqual({ kill: 'sleep' })
+  })
+})
+
+describe('classifyScreen', () => {
+  test('recognises the workspace-trust prompt', () => {
+    expect(classifyScreen('Quick safety check: Is this a project you created or one you trust?\n  Yes, I trust this folder')).toBe('trust-prompt')
+  })
+
+  test('recognises the usage-limit prompt, through ANSI colour codes', () => {
+    expect(classifyScreen("You've hit your limit\n /rate-limit-options")).toBe('rate-limit')
+    expect(classifyScreen("\x1b[31mYou've hit your limit\x1b[0m\n /rate-limit-options")).toBe('rate-limit')
+  })
+
+  test('needs both lines of a prompt, so a mention in a conversation is not one', () => {
+    expect(classifyScreen('❯ ')).toBeNull()
+    expect(classifyScreen("You've hit your limit")).toBeNull()
+    expect(classifyScreen('Yes, I trust this folder')).toBeNull()
+  })
+})
+
+describe('owner-facing copy', () => {
+  test('has a message for every key decideTick can return', () => {
+    for (const key of ['wake_ack', 'rate_limit_prompt', 'trust_prompt', 'not_ready', 'died_before_ready',
+      ...FAILURE_TYPES.map(t => `failure_${t}`)]) {
+      expect(MESSAGES[key]).toBeString()
+      expect(renderMessage(key, { label: 'A', bot: 'a', project: '/p', model: 'm' })).not.toContain('{')
+    }
+  })
+
+  test('names the folder to trust', () => {
+    expect(renderMessage('trust_prompt', { label: 'A', project: '/p' })).toContain('`/p`')
+  })
+})
+
+describe('listScreenIds', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-ls-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  const fake = (body: string) => {
+    writeFileSync(join(dir, 'screen'), `#!/bin/bash\n${body}\n`, { mode: 0o755 })
+    return join(dir, 'screen')
+  }
+  const listing = "printf 'There is a screen on:\\n\\t71703.claude-test-a\\t(Detached)\\n1 Socket in /x.\\n'"
+
+  test('lists session ids, even when screen exits non-zero', () => {
+    expect(listScreenIds(fake(listing))).toEqual(['71703.claude-test-a'])
+    expect(listScreenIds(fake(`${listing}; exit 1`))).toEqual(['71703.claude-test-a'])
+  })
+
+  test('is empty when screen says there are no sessions', () => {
+    expect(listScreenIds(fake("echo 'No Sockets found in /x.'; exit 1"))).toEqual([])
+  })
+
+  test('is null when the listing cannot be trusted', () => {
+    expect(listScreenIds(fake('exit 0'))).toBeNull()                         // empty
+    expect(listScreenIds(fake(`${listing}; exec sleep 5`), 300)).toBeNull()  // timed out, partial output
+    expect(listScreenIds(fake(`${listing}; kill -9 $$`))).toBeNull()         // killed
+    expect(listScreenIds(fake("echo 'Cannot open your terminal'; exit 1"))).toBeNull()
+    expect(listScreenIds(join(dir, 'missing'))).toBeNull()                   // cannot run
+  })
+})
+
+// ── The monitor tick (real files; Discord and the screen listing are stubbed) ─
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
+  const name = 'test-tick'
+  const hourAgo = Date.now() - 3_600_000
+  let dir: string
+  let sent: string[]
+  let connects: number
+  let listing: string[] | null
+  let screenText: string
+  let pids: number[]
+  const run = () => runDirFor(name)
+  const lock = () => join(process.env.SENTINEL_DIR!, 'locks', `${name}.lock`)
+  const io = {
+    listScreenIds: () => listing,
+    captureScreen: () => screenText,
+    notify: async (message: string) => { sent.push(message) },
+    connect: async (_: string, state: any) => { connects++; state.status = 'idle' },
+  }
+  const newState = (extra = {}) =>
+    newBotState({ token: 't', label: 'Test Tick', project: join(dir, 'project'), ...extra })
+  const wake = { chatId: '1', messageId: '2', author: 'owner', content: 'wake-secret', attachmentCount: 0 }
+  /** A state as it is right after this daemon launched a session. */
+  const launched = (resume: 'pinned' | 'continue' | 'fresh' = 'fresh', extra = {}) => {
+    const state = newState(extra)
+    markLaunched(state, Date.now() - 1000, resume, wake)
+    return state
+  }
+  /** A live process standing in for the session, recorded in the lock. */
+  const liveSession = () => {
+    const child = Bun.spawn(['sleep', '30'])
+    pids.push(child.pid)
+    writeFileSync(lock(), `${child.pid}\n`)
+    return child
+  }
+  const put = (file: string, content = '') => writeFileSync(join(run(), file), content)
+  const pinNow = (transcript = join(dir, 't.jsonl')) => {
+    writeFileSync(transcript, '{}\n')
+    put('session.json', JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+  }
+  const ticks = async (state: any, n = 1) => { for (let i = 0; i < n; i++) await monitorTick(name, state, io) }
+  const logged = () => {
+    const logs = join(process.env.SENTINEL_DIR!, 'logs')
+    return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('')
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-tick-'))
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(run(), { recursive: true })
+    sent = []; connects = 0; listing = null; screenText = ''; pids = []
+  })
+  afterEach(() => {
+    quitScreen(`claude-${name}`)
+    for (const pid of pids) { try { process.kill(pid, 'SIGKILL') } catch {} }
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(lock(), { force: true })
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  // Review Focus 4
+  test('never counts an untrustworthy listing as a missing screen', async () => {
+    const child = liveSession()
+    const state = launched()
+    await ticks(state, 20)
+    expect(state.screenMisses).toBe(0)
+    expect(alive(child.pid)).toBe(true)
+    expect(existsSync(lock())).toBe(true)
+  })
+
+  test('lists screens every fifth tick and resets the count when the screen is there', async () => {
+    liveSession()
+    const state = launched()
+    listing = []
+    await ticks(state, 4)
+    expect(state.screenMisses).toBe(0)
+    await ticks(state)
+    expect(state.screenMisses).toBe(1)
+    listing = null
+    await ticks(state, 5)
+    expect(state.screenMisses).toBe(1)
+    listing = [`123.claude-${name}0`, `124.claude-${name}`]
+    await ticks(state, 5)
+    expect(state.screenMisses).toBe(0)
+  })
+
+  test('ends a session whose screen is gone on two listings', async () => {
+    const child = liveSession()
+    const state = launched()
+    listing = [`123.claude-${name}0`]
+    await ticks(state, 10)
+    await child.exited
+    expect(existsSync(lock())).toBe(false)
+    expect(logged()).toContain(`[${name}] Ending session: stale-screen`)
+  })
+
+  test('on first readiness drops the wake message, once', async () => {
+    liveSession()
+    const state = launched()
+    put('wake.txt', 'x')
+    await ticks(state)
+    expect(state.readyAt).toBeUndefined()
+    expect(state.pendingWake).toEqual(wake)
+    pinNow()
+    await ticks(state)
+    expect(state.readyAt).toBeGreaterThan(0)
+    expect(state.pendingWake).toBeUndefined()
+    expect(existsSync(join(run(), 'wake.txt'))).toBe(false)
+    put('wake.txt', 'x')
+    await ticks(state)
+    expect(existsSync(join(run(), 'wake.txt'))).toBe(true)
+  })
+
+  test('a pin older than the launch does not make the session ready', async () => {
+    liveSession()
+    pinNow()
+    utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
+    const state = launched('pinned')
+    await ticks(state)
+    expect(state.readyAt).toBeUndefined()
+  })
+
+  test('/sleep ends the session, then reclaims without relaunching or complaining', async () => {
+    const child = liveSession()
+    const state = launched('pinned')
+    put('sleep')
+    await ticks(state)
+    await child.exited
+    expect(existsSync(join(run(), 'sleep'))).toBe(false)
+    expect(logged()).toContain(`[${name}] Ending session: sleep`)
+    await ticks(state)
+    expect(connects).toBe(1)
+    expect(sent).toEqual([])
+    expect(state.status).toBe('idle')
+    expect(state.pendingWake).toBeUndefined()
+  })
+
+  test('a trust prompt ends the session, keeps the pin and sends only that message', async () => {
+    liveSession()
+    put('session.json', 'the pin')
+    const state = launched('pinned')
+    listing = [`124.claude-${name}`]
+    screenText = 'Quick safety check\n Yes, I trust this folder'
+    await ticks(state, 6)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('workspace-trust')
+    expect(sent[0]).toContain(join(dir, 'project'))
+    expect(connects).toBe(1)
+    expect(readFileSync(join(run(), 'session.json'), 'utf8')).toBe('the pin')
+  })
+
+  test('ignores a trust prompt text on the screen of a session that is ready', async () => {
+    const child = liveSession()
+    const state = launched()
+    pinNow()
+    listing = [`124.claude-${name}`]
+    screenText = 'Quick safety check\n Yes, I trust this folder'
+    await ticks(state, 5)
+    expect(alive(child.pid)).toBe(true)
+    expect(sent).toEqual([])
+  })
+
+  test('reports a failed turn once per cooldown and ignores one from an earlier session', async () => {
+    const child = liveSession()
+    const state = launched()
+    pinNow()
+    put('failure.json', '{"error_type":"billing_error"}')
+    utimesSync(join(run(), 'failure.json'), new Date(hourAgo), new Date(hourAgo))
+    await ticks(state)
+    expect(sent).toEqual([])
+    put('failure.json', '{"error_type":"billing_error"}')
+    await ticks(state, 2)
+    expect(sent).toHaveLength(1)
+    utimesSync(join(run(), 'failure.json'), new Date(Date.now() + 1000), new Date(Date.now() + 1000))
+    await ticks(state)
+    expect(sent).toHaveLength(1)
+    expect(state.failureHandledAt).toBeGreaterThan(Date.now())
+    expect(alive(child.pid)).toBe(true)
+  })
+
+  test('ignores a failure file it does not understand', async () => {
+    liveSession()
+    const state = launched()
+    for (const text of ['nonsense', 'null', '{"error_type":"constructor"}']) {
+      put('failure.json', text)
+      await ticks(state)
+    }
+    expect(sent).toEqual([])
+  })
+
+  test('ends the session on an authentication failure', async () => {
+    const child = liveSession()
+    const state = launched()
+    put('failure.json', '{"error_type":"authentication_failed"}')
+    await ticks(state)
+    await child.exited
+    expect(sent).toEqual([renderMessage('failure_authentication_failed', { label: 'Test Tick' })])
+  })
+
+  test('applies an idle timeout written as text in bots.json', async () => {
+    const child = liveSession()
+    const state = newState({ idle_timeout_minutes: '1' })
+    markLaunched(state, hourAgo, 'fresh')
+    pinNow()
+    utimesSync(join(dir, 't.jsonl'), new Date(hourAgo + 1000), new Date(hourAgo + 1000))
+    put('stopped-at')
+    utimesSync(join(run(), 'stopped-at'), new Date(hourAgo + 1000), new Date(hourAgo + 1000))
+    await ticks(state)
+    await child.exited
+    expect(logged()).toContain(`[${name}] Ending session: idle`)
+  })
+
+  test('tells the owner when a launch dies before it is ready', async () => {
+    const state = launched('continue')
+    await ticks(state, 2)
+    expect(connects).toBe(1)
+    expect(sent).toEqual([renderMessage('died_before_ready', { label: 'Test Tick' })])
+    expect(logged()).not.toContain('wake-secret')
+  })
+
+  test('does not start a second tick while one is running', async () => {
+    const state = launched('continue')
+    await Promise.all([monitorTick(name, state, io), monitorTick(name, state, io)])
+    expect(connects).toBe(1)
+  })
+
+  // No stubbed listing or capture: what real `screen` prints has to be understood.
+  test('recognises a usage-limit prompt on a real screen and ends the session', async () => {
+    writeFileSync(join(dir, 'fake-claude'),
+      `#!/bin/bash\necho "You've hit your limit"\necho ' /rate-limit-options'\nexec sleep 30\n`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+    const state = newState()
+    const startedAt = Date.now()
+    const session = await spawnSession(name, state.config)
+    expect(session).not.toBeNull()
+    pids.push(session!.pid)
+    markLaunched(state, startedAt, session!.resume)
+    await new Promise(r => setTimeout(r, 500))  // let screen draw the output
+
+    const real = { ...io, listScreenIds: () => listScreenIds(), captureScreen }
+    for (let i = 0; i < 5; i++) await monitorTick(name, state, real)
+    expect(logged()).toContain(`[${name}] Ending session: rate-limit`)
+    expect(sent).toEqual([renderMessage('rate_limit_prompt', { label: 'Test Tick' })])
+    expect(existsSync(lock())).toBe(false)
+  }, 20000)
+
+  // The slow death the launch ladder cannot see: claude accepts the launch, then
+  // fails to resume a second or two later.
+  test('relaunches fresh, with the same DM, when a pinned session dies before it is ready', async () => {
+    const transcript = join(dir, 't.jsonl')
+    pinNow(transcript)
+    // Left by an earlier session. Written just now, its sub-millisecond mtime
+    // could still count as "since the launch".
+    utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
+    writeFileSync(join(dir, 'fake-claude'),
+      `#!/bin/bash\ncase " $* " in *" --resume "*) sleep 2; exit 1;; esac\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+    const state = newState()
+    const startedAt = Date.now()
+    const first = await spawnSession(name, state.config, wake)
+    expect(first?.resume).toBe('pinned')
+    markLaunched(state, startedAt, first!.resume, wake)
+    for (let i = 0; i < 100 && alive(first!.pid); i++) await new Promise(r => setTimeout(r, 100))
+
+    await ticks(state)
+    const args = await recordedArgs(dir)
+    pids.push(Number(readFileSync(lock(), 'utf8')))
+    expect(args).not.toContain('--resume')
+    expect(args).not.toContain('--continue')
+    expect(args.at(-1)).toBe(buildWakePrompt(wake))
+    expect(readFileSync(join(run(), 'session.json'), 'utf8').trim()).toBe('{}')
+    expect(state).toMatchObject({ status: 'active', expectReady: true, launchedPinned: false, freshRetried: true, pendingWake: wake })
+    expect(state.sessionStartedAt).toBeGreaterThan(startedAt)
+    expect(connects).toBe(0)
+    expect(sent).toEqual([])
+
+    // If that one dies too, there is no third launch.
+    process.kill(pids.at(-1)!, 'SIGKILL')
+    for (let i = 0; i < 100 && alive(pids.at(-1)!); i++) await new Promise(r => setTimeout(r, 100))
+    await ticks(state)
+    expect(connects).toBe(1)
+    expect(sent).toEqual([renderMessage('died_before_ready', { label: 'Test Tick' })])
+  }, 30000)
+
+  test('reclaims and reports when the fresh relaunch does not come up either', async () => {
+    writeFileSync(join(dir, 'fake-claude'), '#!/bin/bash\nexit 1\n', { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+    const state = launched('pinned')
+    await ticks(state)
+    expect(connects).toBe(1)
+    expect(state.status).toBe('idle')
+    expect(sent).toEqual([renderMessage('died_before_ready', { label: 'Test Tick' })])
   }, 30000)
 })
 

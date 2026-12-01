@@ -1679,3 +1679,121 @@ describe('script directory rules', () => {
     expect(call).toBeLessThan(text.search(/^mkdir /m))
   })
 })
+
+// ── the service belongs to the default directory ────────────────────────────
+
+// Functions are taken out of the scripts and run with stand-ins for the service
+// tools: uninstall may not be run here without the service switch.
+describe('service ownership', () => {
+  const scriptText = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8')
+  const fn = (script: string, name: string) =>
+    scriptText(script).match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))?.[0] ?? ''
+  const home = () => join(outer, 'h')
+  const defaultDir = () => join(home(), '.claude', 'discord-sentinel')
+  const bashRun = (code: string, env: Record<string, string> = {}) => {
+    const r = Bun.spawnSync(['/bin/bash', '-c', code], {
+      env: { PATH: process.env.PATH ?? '', HOME: home(), ...env }, cwd: outer,
+    })
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
+  }
+
+  test('install, uninstall and doctor resolve paths and ownership the same way', () => {
+    for (const [name, scripts] of [
+      ['resolve_path', ['install-daemon.sh', 'uninstall-daemon.sh', 'doctor.sh']],
+      ['service_is_ours', ['uninstall-daemon.sh', 'doctor.sh']],
+    ] as const) {
+      const bodies = scripts.map(s => fn(s, name))
+      expect([name, bodies[0] !== '', new Set(bodies).size]).toEqual([name, true, 1])
+    }
+  })
+
+  for (const [path, ours] of [
+    ['h/.claude/discord-sentinel', true], ['h/.claude/discord-sentinel/', true],
+    ['link/.claude/discord-sentinel', true], ['h/.claude/discord-sentinel-canary', false],
+    ['h/.claude', false], ['elsewhere', false],
+  ] as const) {
+    test(`the service ${ours ? 'manages' : 'does not manage'} ${path}`, () => {
+      mkdirSync(defaultDir(), { recursive: true })
+      symlinkSync(home(), join(outer, 'link'))
+      const r = bashRun(`${fn('doctor.sh', 'resolve_path')}\n${fn('doctor.sh', 'service_is_ours')}\n` +
+        `service_is_ours '${outer}/${path}'`)
+      expect(r.code).toBe(ours ? 0 : 1)
+    })
+  }
+
+  /** Run uninstall's service section against stand-ins that only record calls. */
+  const uninstallService = (sentinelDir: string, env: Record<string, string> = {}) => {
+    const text = scriptText('uninstall-daemon.sh')
+    const section = text.slice(text.indexOf('if [ "${SENTINEL_SKIP_SERVICE:-}" = "1" ]'),
+      text.indexOf('# Kill any running screen sessions'))
+    const calls = join(outer, 'calls')
+    const r = bashRun([
+      'set -euo pipefail',
+      `launchctl() { echo "launchctl $*" >>'${calls}'; }`,
+      `systemctl() { echo "systemctl $*" >>'${calls}'; }`,
+      `rm() { echo "rm $*" >>'${calls}'; }`,
+      fn('uninstall-daemon.sh', 'resolve_path'),
+      fn('uninstall-daemon.sh', 'service_is_ours'),
+      `SENTINEL_DIR='${sentinelDir}'`,
+      'OS=Darwin',
+      section,
+    ].join('\n'), env)
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    return { stdout: r.stdout, calls: existsSync(calls) ? readFileSync(calls, 'utf8') : '' }
+  }
+
+  test('uninstall leaves the service alone outside the default directory', () => {
+    const r = uninstallService(join(outer, 'second'))
+    expect(r.calls).toBe('')
+    expect(r.stdout).toContain('leaving the service alone')
+    expect(r.stdout).toContain(join(outer, 'second'))
+  })
+
+  test('uninstall removes the service of the default directory', () => {
+    const r = uninstallService(defaultDir())
+    expect(r.calls).toContain('launchctl unload')
+    expect(r.calls).toContain('com.claude.discord-sentinel.plist')
+  })
+
+  test('uninstall leaves even the default service alone when told to', () => {
+    expect(uninstallService(defaultDir(), { SENTINEL_SKIP_SERVICE: '1' }).calls).toBe('')
+  })
+
+  /** doctor's service check and state, with a service that reports it is running. */
+  const doctorService = (sentinelDir: string, env: Record<string, string> = {}) => {
+    const calls = join(outer, 'calls')
+    const names = ['skip_service', 'resolve_path', 'service_is_ours', 'service_state', 'check_service']
+    const r = bashRun([
+      `launchctl() { echo launchctl >>'${calls}'; echo '"PID" = 1;'; }`,
+      `systemctl() { echo systemctl >>'${calls}'; }`,
+      'uname() { echo Darwin; }',
+      'report() { echo "$1 $2 — $3"; }',
+      'LAUNCHD_LABEL=x',
+      'SYSTEMD_UNIT=x',
+      `SENTINEL_DIR='${sentinelDir}'`,
+      ...names.map(n => fn('doctor.sh', n)),
+      'check_service',
+      'service_state',
+    ].join('\n'), env)
+    return { lines: r.stdout.trim().split('\n'), called: existsSync(calls) }
+  }
+
+  test('doctor does not describe the live service from another directory', () => {
+    expect(doctorService(join(outer, 'second'))).toEqual({
+      lines: ['WARN service — this directory is not the one the service manages', 'unknown'],
+      called: false,
+    })
+  })
+
+  test('doctor reports the service from the default directory', () => {
+    expect(doctorService(defaultDir())).toEqual({
+      lines: ['PASS service — the daemon service is running', 'running'],
+      called: true,
+    })
+  })
+
+  test('doctor says skipped under the service switch', () => {
+    expect(doctorService(join(outer, 'second'), { SENTINEL_SKIP_SERVICE: '1' }))
+      .toEqual({ lines: ['WARN service — skipped', 'unknown'], called: false })
+  })
+})

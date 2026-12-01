@@ -94,10 +94,42 @@ live_lock_pid() {
   printf '%s' "$pid"
 }
 
+# Print $1 as an absolute path with symlinks, "." and ".." resolved. Parts that
+# do not exist yet are kept as written.
+resolve_path() {
+  local path="$1" out="" part
+  local -a parts
+  case "$path" in
+    /*) ;;
+    *) path="${PWD}/${path}" ;;
+  esac
+  IFS=/ read -r -a parts <<<"$path"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *)
+        out="${out}/${part}"
+        if [ -d "$out" ]; then
+          out="$(cd -P "$out" && pwd -P)"
+          out="${out%/}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# The launchd and systemd units always run the default directory, so only that
+# one owns the service. A second instance must not touch it or report on it.
+service_is_ours() {
+  [ "$(resolve_path "$1")" = "$(resolve_path "${HOME}/.claude/discord-sentinel")" ]
+}
+
 # running, stopped or unknown.
 service_state() {
   local listing
-  if skip_service; then
+  if skip_service || ! service_is_ours "$SENTINEL_DIR"; then
     echo unknown
     return
   fi
@@ -275,6 +307,10 @@ check_deps() {
 check_service() {
   if skip_service; then
     report WARN service "skipped"
+    return
+  fi
+  if ! service_is_ours "$SENTINEL_DIR"; then
+    report WARN service "this directory is not the one the service manages"
     return
   fi
   case "$(service_state)" in

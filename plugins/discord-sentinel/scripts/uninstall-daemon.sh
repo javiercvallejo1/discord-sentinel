@@ -37,12 +37,46 @@ quit_screen() {
     | while read -r id; do screen -S "$id" -X quit 2>/dev/null || true; done
 }
 
+# Print $1 as an absolute path with symlinks, "." and ".." resolved. Parts that
+# do not exist yet are kept as written.
+resolve_path() {
+  local path="$1" out="" part
+  local -a parts
+  case "$path" in
+    /*) ;;
+    *) path="${PWD}/${path}" ;;
+  esac
+  IFS=/ read -r -a parts <<<"$path"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *)
+        out="${out}/${part}"
+        if [ -d "$out" ]; then
+          out="$(cd -P "$out" && pwd -P)"
+          out="${out%/}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# The launchd and systemd units always run the default directory, so only that
+# one owns the service. A second instance must not touch it or report on it.
+service_is_ours() {
+  [ "$(resolve_path "$1")" = "$(resolve_path "${HOME}/.claude/discord-sentinel")" ]
+}
+
 echo "Uninstalling Discord Sentinel daemon..."
 
-# SENTINEL_SKIP_SERVICE=1 leaves launchd/systemd alone: only the sessions that
-# belong to SENTINEL_DIR are ended. Used by the tests and for a second instance.
+# SENTINEL_SKIP_SERVICE=1, or a directory other than the default, leaves
+# launchd/systemd alone: only the sessions that belong to SENTINEL_DIR are ended.
 if [ "${SENTINEL_SKIP_SERVICE:-}" = "1" ]; then
   echo "SENTINEL_SKIP_SERVICE=1 — leaving the service alone."
+elif ! service_is_ours "$SENTINEL_DIR"; then
+  echo "${SENTINEL_DIR} is not the directory the service manages — leaving the service alone."
 else
 case "${OS}" in
   Darwin)

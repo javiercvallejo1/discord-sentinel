@@ -16,15 +16,15 @@ Before asking anything, run exactly this:
 ```bash
 ~/.claude/discord-sentinel/doctor --status
 ```
-If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, the sentinel is not set up: point to `/install` and stop.
+If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, stop: if the command reported that `bots.json` is not valid JSON, point to `/doctor`; otherwise the sentinel is not set up, so point to `/install`.
 
-Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. An empty or null `owner_id` means every DM is ignored.
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. An `owner_id` that is empty, null or not a quoted string means every DM is ignored.
 
 ## Choose what to change
 
 Ask what they want to change:
 
-1. **Owner ID** — update `_config.owner_id` in bots.json
+1. **Owner ID** — update `_config.owner_id` in bots.json. It must be a quoted string (the template below writes one); an unquoted number counts as not set. The daemon updates each bot's allowlist to match
 2. **Default project** — update `_config.default_project` in bots.json
 3. **Bot personality** — edit a bot's personality file at `~/.claude/discord-sentinel/personalities/<name>.md`
 4. **Approval hook** — enable or disable it per bot by setting or removing `approval_channel` (the ID of the DM channel with the bot) on the bot's entry in bots.json; it applies from the bot's next session
@@ -36,6 +36,7 @@ Ask what they want to change:
    - `idle_timeout_minutes`: ends the session after that many minutes with no activity, and the next DM resumes the same conversation; 0 or absent disables it.
 
    `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project` and `approval_channel`) apply from the bot's next session. No daemon restart is needed.
+7. **Bot token** — replace a token that was reset in the Discord Developer Portal: follow "Replace a bot token" below
 
 For personality changes, read the current personality file, ask what to change, and rewrite it.
 
@@ -57,6 +58,28 @@ cd ~/.claude/discord-sentinel
 ( umask 077; jq --arg value "<value>" '._config.owner_id = $value' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
 ```
 
+## Replace a bot token
+
+**Never put the token in a shell command**: command lines can be read by other users of the machine. Hand it over in a file.
+
+1. Clear any token file left by an earlier attempt:
+```bash
+rm -f ~/.claude/discord-sentinel/run/.token-<name>
+```
+2. With the **Write** tool, create `.claude/discord-sentinel/run/.token-<name>` under the user's home directory (absolute path), holding the new token and nothing else.
+3. Store it:
+```bash
+cd ~/.claude/discord-sentinel
+( umask 077; jq --arg name "<name>" --rawfile raw run/.token-<name> '(($raw | split("\n")[0]) // "" | gsub("^\\s+|\\s+$"; "")) as $token
+  | if $token == "" then error("the token is empty") elif has($name) | not then error("no such bot") else .[$name].token = $token end' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
+```
+4. Whether or not step 3 succeeded, delete the token file (and any temp file it left):
+```bash
+rm -f ~/.claude/discord-sentinel/run/.token-<name> ~/.claude/discord-sentinel/bots.json.tmp
+```
+
+The daemon reconnects the bot with the new token. Never print or repeat the token.
+
 ## Confirm the change
 
-After each edit, run `~/.claude/discord-sentinel/doctor --status` again and show the new value of what changed. If it is not what was intended, say so. A personality edit does not appear there: show the saved file's changes instead.
+After each edit, run `~/.claude/discord-sentinel/doctor --status` again and show the new value of what changed. If it is not what was intended, say so. Personality and token changes do not appear there: show the saved personality file's changes, and for a token report only whether the command succeeded.

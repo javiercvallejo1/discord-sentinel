@@ -2,18 +2,18 @@
 name: add-bot
 description: Register a new Discord bot with the sentinel — sets up personality and optional approval hook
 allowed-tools: Read(~/.claude/discord-sentinel/personalities/**), Bash(~/.claude/discord-sentinel/doctor:*)
-argument-hint: "[name] [token]"
+argument-hint: "[name]"
 ---
 
 # Add Bot to Sentinel Pool
 
 Register a new Discord bot with personality and optional approval hook.
 
-`bots.json` holds the bot tokens. Never open it with Read or `cat`, and never print a token.
+`bots.json` holds the bot tokens. Never open it with Read or `cat`, and never print or repeat a token.
 
 ## Step 1: Get bot details
 
-If name and token weren't provided as arguments, ask for them:
+Ask for the name, if it wasn't provided as an argument, and for the token (if the user already gave the token, use it; don't ask again):
 - **Bot name**: short identifier (e.g., "data-bot", "assistant"). Used for screen sessions, files, and commands.
 - **Bot token**: from the Discord Developer Portal (Applications → Bot → Token)
 
@@ -74,50 +74,25 @@ The sentinel exports the approval variables to the bot's next session.
 
 ## Step 5: Register
 
-Register the bot using the CLI script:
+**Never put the token in a shell command**: command lines can be read by other users of the machine. Hand it over in a file that `add-bot` reads and deletes.
+
+1. Clear any token file left by an earlier attempt:
+```bash
+rm -f ~/.claude/discord-sentinel/run/.token-<name>
+```
+2. With the **Write** tool, create `.claude/discord-sentinel/run/.token-<name>` under the user's home directory (give Write the absolute path, not `~`). The file holds the token and nothing else. Its directory is private to the user.
+3. Register the bot:
 ```bash
 # Without model override (inherits from settings.json):
-~/.claude/discord-sentinel/add-bot "<name>" "<token>" "<project-dir>"
+~/.claude/discord-sentinel/add-bot "<name>" --token-file ~/.claude/discord-sentinel/run/.token-<name> "<project-dir>"
 
-# With model override:
-~/.claude/discord-sentinel/add-bot "<name>" "<token>" "<project-dir>" "<model>"
+# With model override (pass "" as the project directory to use the default project):
+~/.claude/discord-sentinel/add-bot "<name>" --token-file ~/.claude/discord-sentinel/run/.token-<name> "<project-dir>" "<model>"
 ```
 
-The project directory will be created automatically if it doesn't exist.
+The project directory is created if it doesn't exist. `add-bot` deletes the token file when it reads it. If it refuses the command before that (for example a bad name), fix the problem and run it again, or delete the file with the command in item 1. Never leave it behind.
 
-**If the add-bot script is missing**, write the entry directly to bots.json using jq. The schema for each bot entry is:
-
-```json
-{
-  "<bot-name>": {
-    "token": "<discord-bot-token>",
-    "project": "<absolute-path-to-project-dir>",
-    "label": "<display-name>",
-    "model": "<optional-model-override>"
-  }
-}
-```
-
-Required fields:
-- `token` (string) — Discord bot token
-- `label` (string) — display name for the bot (usually same as the bot name)
-
-Optional fields:
-- `project` (string) — absolute path to project directory. If omitted, uses `_config.default_project`
-- `model` (string) — Claude model to use for this bot's sessions. Accepts tier aliases (`sonnet`, `opus`, `haiku`, `opusplan`) or full model IDs (`claude-fable-5`, `claude-opus-4-8`, etc.), including a context-window suffix such as `claude-fable-5-1[1m]` — the sentinel shell-quotes the value. If omitted, inherits from `~/.claude/settings.json`.
-
-Example jq command to add directly:
-```bash
-cd ~/.claude/discord-sentinel
-( umask 077; jq --arg name "<name>" --arg token "<token>" --arg project "<dir>" --arg label "<name>" \
-  '.[$name] = {token: $token, project: $project, label: $label}' \
-  bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
-
-# With model override:
-( umask 077; jq --arg name "<name>" --arg token "<token>" --arg project "<dir>" --arg label "<name>" --arg model "<model>" \
-  '.[$name] = {token: $token, project: $project, label: $label, model: $model}' \
-  bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
-```
+If the `add-bot` script is missing, the install is incomplete: delete the token file, point to `/install` or `/update`, and stop.
 
 For the other per-bot options (effort, permission mode, idle timeout), point to `/configure`.
 

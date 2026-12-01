@@ -22,7 +22,7 @@ If no name was provided, ask which to remove. Check that the bot is in the list.
 ## Step 2: Confirm
 
 Show the bot's details and ask for confirmation:
-> "Remove bot **<name>** (<label>)? This will disconnect it and kill any active session. Personality file and channel config will be preserved."
+> "Remove bot **<name>** (<label>)? This will disconnect it, kill any active session and delete its saved conversation state. Personality file and channel config will be preserved."
 
 ## Step 3: Remove
 

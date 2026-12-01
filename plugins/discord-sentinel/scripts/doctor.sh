@@ -383,7 +383,8 @@ check_registry() {
   REGISTRY_OK=true
 
   # An unquoted id loses digits as a JSON number, and the daemon ignores it.
-  if jq -e '._config | type == "object" and has("owner_id") and (.owner_id | type != "string")' \
+  # null counts as unset, as in the daemon; only another type is malformed.
+  if jq -e '._config | type == "object" and (.owner_id | . != null and type != "string")' \
     "$BOTS_FILE" >/dev/null 2>&1; then
     fails="${fails:+${fails}; }_config.owner_id must be a quoted string"
   # Without a bot this is only an install that is not configured yet.

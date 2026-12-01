@@ -411,6 +411,69 @@ describe('the turn-ended marker', () => {
     expect(readdirSync(runDir())).toEqual(['turn-ended'])
   })
 
+  test('stop-failure writes it only after the failure is recorded', () => {
+    // A touch that notes whether failure.json was there when turn-ended was made.
+    const bin = join(outer, 'touch-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'touch'), `#!/bin/bash
+case "$*" in
+  *turn-ended*) if [ -s '${join(runDir(), 'failure.json')}' ]; then echo recorded; else echo missing; fi >>'${join(outer, 'seen')}' ;;
+esac
+exec '${Bun.which('touch')}' "$@"
+`, { mode: 0o755 })
+    runHook(['stop-failure', BOT, 'rate_limit'], {}, { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toBe('recorded\n')
+  })
+
+  // The daemon tells a failed turn from a clean one by comparing the two mtimes:
+  // failure.json at least as new as turn-ended means the last turn failed.
+  const failureFile = () => join(runDir(), 'failure.json')
+  const mtimeNs = (p: string) => statSync(p, { bigint: true }).mtimeNs
+  const fail = (path?: string) => runHook(['stop-failure', BOT, 'rate_limit'], {}, { path })
+  const old = new Date('2020-01-01T00:00:00Z')
+
+  test('a failed turn leaves both files with exactly the same mtime', () => {
+    fail()
+    expect(mtimeNs(marker())).toBe(mtimeNs(failureFile()))
+    expect(mode(marker())).toBe(0o600)
+  })
+
+  test('a later clean stop is strictly newer than the failure', async () => {
+    fail()
+    const failed = mtimeNs(failureFile())
+    await Bun.sleep(20)
+    runHook(['stop', BOT], idle)
+    expect(mtimeNs(failureFile())).toBe(failed)
+    expect(mtimeNs(marker())).toBeGreaterThan(failed)
+  })
+
+  test('a second failed turn moves both together', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    fail()
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(mtimeNs(marker())).toBe(mtimeNs(failureFile()))
+  })
+
+  test('an unrecorded failure type gets the current time, not an earlier failure\'s', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    runHook(['stop-failure', BOT, 'Not A Type'], {})
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(statSync(failureFile()).mtimeMs).toBe(old.getTime())
+  })
+
+  test('a failure that cannot be written gets the current time too', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    const bin = join(outer, 'no-mktemp')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'mktemp'), '#!/bin/bash\nexit 1\n', { mode: 0o755 })
+    expect(fail(`${bin}:${process.env.PATH}`).code).toBe(0)
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(statSync(failureFile()).mtimeMs).toBe(old.getTime())
+  })
+
   test('stop writes it before jq reads the input', () => {
     const bin = join(outer, 'jq-spy')
     mkdirSync(bin)
@@ -1146,6 +1209,8 @@ describe('doctor.sh', () => {
       ['invalid JSON', () => put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`), 'JSON'],
       ['no owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: '' }),
         '_config.owner_id is not set, so every DM is ignored'],
+      ['a null owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: null }),
+        '_config.owner_id is not set, so every DM is ignored'],
       ['no owner_id and only an invalid bot', () => writeBots({ '../x': { token: TOKEN } }, {}), 'owner_id'],
       ['an invalid bot name', () => writeBots({ '../x': { token: TOKEN } }), '../x'],
       ['a token as a bot name', () => writeBots({ [SHAPED]: { token: TOKEN } }), '[redacted]'],
@@ -1162,7 +1227,7 @@ describe('doctor.sh', () => {
       })
     }
 
-    for (const [name, config] of [['empty', { owner_id: '' }], ['absent', {}]] as const) {
+    for (const [name, config] of [['empty', { owner_id: '' }], ['absent', {}], ['null', { owner_id: null }]] as const) {
       test(`registry only warns about an ${name} owner_id while no bot is registered`, () => {
         writeBots({}, config)
         const r = doctor()
@@ -1174,7 +1239,7 @@ describe('doctor.sh', () => {
 
     // A Discord id does not survive as a JSON number, and the daemon ignores one.
     for (const [name, owner] of [
-      ['an unquoted number', 123456789012345678], ['zero', 0], ['null', null], ['a boolean', true],
+      ['an unquoted number', 123456789012345678], ['zero', 0], ['a boolean', true], ['false', false],
       ['an array', ['1']], ['an object', { id: '1' }],
     ] as const) {
       for (const [registered, bots] of [

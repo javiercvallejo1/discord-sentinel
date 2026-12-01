@@ -155,8 +155,8 @@ INTERVIEW
   fi
 }
 
-# A turn finished, whatever is still pending. First in both stop events and
-# needing neither jq nor valid input: the daemon reads this file's mtime.
+# A turn finished, whatever is still pending. Needs neither jq nor valid input:
+# the daemon reads this file's mtime.
 turn_ended() {
   touch "${RUN_DIR}/turn-ended" 2>/dev/null
 }
@@ -179,9 +179,18 @@ stop() {
 stop_failure() {
   local LC_ALL=C
   local re='^[a-z_]{1,64}$'
-  turn_ended
-  [[ "$TYPE" =~ $re ]] || return 0
-  printf '{"error_type":"%s","at":"%s"}\n' "$TYPE" "$NOW" | write_atomic "${RUN_DIR}/failure.json"
+  if ! [[ "$TYPE" =~ $re ]]; then
+    turn_ended
+    return 0
+  fi
+  # The failure goes first: the daemon must never see the turn as ended without
+  # it. turn-ended then takes the same mtime, which marks this turn as the failed
+  # one; a later clean stop is newer than the failure.
+  if printf '{"error_type":"%s","at":"%s"}\n' "$TYPE" "$NOW" | write_atomic "${RUN_DIR}/failure.json"; then
+    touch -r "${RUN_DIR}/failure.json" "${RUN_DIR}/turn-ended" 2>/dev/null
+  else
+    turn_ended
+  fi
   touch "${RUN_DIR}/stopped-at" 2>/dev/null
   hooklog "type=${TYPE} action=record"
 }

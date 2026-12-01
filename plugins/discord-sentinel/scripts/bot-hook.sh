@@ -6,8 +6,10 @@
 #   session-start  marks the session ready (run/<bot>/ready), records the session
 #                  id, prints identity and instructions, and
 #                  delivers the DM that woke the bot (run/<bot>/wake.txt), once
-#   stop           marks the end of a turn
-#   stop-failure   records why a turn failed ([type], e.g. rate_limit)
+#   stop           marks the end of a turn (turn-ended), and (stopped-at) that
+#                  nothing is left pending
+#   stop-failure   marks the end of a turn and records why it failed ([type],
+#                  e.g. rate_limit)
 #
 # The daemon wires these into each bot session through run/<bot>/settings.json.
 # This script is deployed into the sentinel directory, so it takes that
@@ -153,9 +155,16 @@ INTERVIEW
   fi
 }
 
+# A turn finished, whatever is still pending. First in both stop events and
+# needing neither jq nor valid input: the daemon reads this file's mtime.
+turn_ended() {
+  touch "${RUN_DIR}/turn-ended" 2>/dev/null
+}
+
 # stopped-at arms the daemon's idle timeout, so it exists only when the input
 # positively shows nothing is still pending. Otherwise it is removed.
 stop() {
+  turn_ended
   if printf '%s' "$INPUT" | jq -es '
       length == 1 and (.[0] | type == "object"
         and ((.background_tasks // []) | length) == 0
@@ -170,6 +179,7 @@ stop() {
 stop_failure() {
   local LC_ALL=C
   local re='^[a-z_]{1,64}$'
+  turn_ended
   [[ "$TYPE" =~ $re ]] || return 0
   printf '{"error_type":"%s","at":"%s"}\n' "$TYPE" "$NOW" | write_atomic "${RUN_DIR}/failure.json"
   touch "${RUN_DIR}/stopped-at" 2>/dev/null

@@ -112,6 +112,8 @@ export interface BotState {
   pendingWake?: WakeMessage  // The waking DM, kept until the session is ready
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
+  sessionPid?: number  // For status.json
+  sessionId?: string  // From this session's pin, for status.json
 }
 
 export function newBotState(config: BotConfig): BotState {
@@ -129,6 +131,8 @@ function resetSessionState(state: BotState) {
   state.pendingWake = undefined
   state.screenMisses = 0
   state.tickCount = 0
+  state.sessionPid = undefined
+  state.sessionId = undefined
 }
 
 /**
@@ -238,7 +242,8 @@ export const MESSAGES: Record<string, string> = {
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   died_before_ready: '⚠️ **{label}** started but exited before it was ready, so your message was not handled. Run /doctor, then DM the bot again.',
-  sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}; still running the previous version. Run /doctor.',
+  sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}. Run /doctor.',
+  sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */
@@ -754,7 +759,7 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
   reconcileRuntimeFiles(source, o.destDir, files.filter(f => f.dst === 'sentinel.ts'))
   writeFileSync(join(o.destDir, '.synced-version'), `${version}\n`, { mode: 0o600 })
   log(`Auto-sync: v${version} deployed. Restarting...`)
-  await o.notify(`🔄 **Discord Sentinel auto-synced** to v${version}. Restarting daemon to pick up new code.`)
+  await o.notify(renderMessage('sync_done', { version }))
   restart()
 }
 
@@ -783,6 +788,84 @@ function installDependencies(cwd: string): Promise<void> {
       err => err ? reject(err) : resolve())
   })
 }
+
+// ── status.json ────────────────────────────────────────────────────────────────
+// What the daemon knows, for `doctor --status` and the commands built on it.
+const STATUS_REFRESH_MS = 30_000  // Readers distrust a file older than 120 s
+const STATUS_CHECK_MS = 5000
+
+export interface StatusFile {
+  version: string
+  pid: number
+  started_at: string
+  updated_at: string
+  bots: Record<string, {
+    label: string
+    status: BotState['status']
+    project: string
+    model: string | null
+    effort: string | null
+    permission_mode: ReturnType<typeof normalizePermissionMode>
+    session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
+  }>
+}
+
+export function buildStatus(i: {
+  version: string
+  pid: number
+  startedAt: number
+  now: number
+  bots: Map<string, BotState>
+  defaultProject: string
+}): StatusFile {
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const entries: StatusFile['bots'] = {}
+  for (const [name, state] of i.bots) {
+    // Field by field: the config holds the token.
+    const { config, sessionPid, sessionStartedAt } = state
+    entries[name] = {
+      label: config.label,
+      status: state.status,
+      project: config.project || i.defaultProject,
+      model: config.model || null,
+      effort: config.effort || null,
+      permission_mode: normalizePermissionMode(config.permission_mode),
+      session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
+        ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
+        : null,
+    }
+  }
+  return { version: i.version, pid: i.pid, started_at: iso(i.startedAt), updated_at: iso(i.now), bots: entries }
+}
+
+/**
+ * Returns a function to call whenever state may have changed: it rewrites the
+ * file if anything did, or if the last write is old.
+ */
+export function createStatusPublisher(
+  path: string,
+  build: (now: number) => StatusFile,
+  clock: () => number = Date.now,
+): () => void {
+  let lastBody = ''
+  let lastAt = -Infinity
+  return () => {
+    const now = clock()
+    try {
+      const status = build(now)
+      const body = JSON.stringify({ ...status, updated_at: undefined })
+      if (body === lastBody && now - lastAt < STATUS_REFRESH_MS) return
+      writePrivateFile(path, JSON.stringify(status, null, 2) + '\n')
+      lastBody = body
+      lastAt = now
+    } catch (err: any) {
+      log(`Could not write status.json: ${err.message}`)
+    }
+  }
+}
+
+/** Set by the running daemon; does nothing in an imported module. */
+let publishStatus = () => {}
 
 // ── Channel auto-provisioning ──────────────────────────────────────────────────
 function provisionChannel(botName: string, config: BotConfig) {
@@ -1208,11 +1291,16 @@ export function resolveClaudeBin(): string {
   return claudePaths.find(p => existsSync(p)) ?? 'claude'
 }
 
-/** (Re)write a file only the owner can read. A `mode` option alone only applies to new files. */
+/**
+ * (Re)write a file only the owner can read, in one step. A `mode` option alone
+ * only applies to new files.
+ */
 function writePrivateFile(path: string, content: string) {
-  rmSync(path, { force: true })
-  writeFileSync(path, content, { mode: 0o600 })
-  chmodSync(path, 0o600)
+  const temp = `${path}.tmp-${process.pid}`
+  rmSync(temp, { force: true })
+  writeFileSync(temp, content, { mode: 0o600 })
+  chmodSync(temp, 0o600)
+  renameSync(temp, path)
 }
 
 /**
@@ -1376,6 +1464,7 @@ function createClient(botName: string, config: BotConfig): Client {
     spawnCooldown.set(botName, now)
 
     state.status = 'spawning'
+    publishStatus()
 
     try {
       // Fetch the full message: it is handed to the session, which was not
@@ -1422,6 +1511,8 @@ function createClient(botName: string, config: BotConfig): Client {
       const launched = await spawnSession(botName, state.config, wake)
       if (launched) {
         markLaunched(state, startedAt, launched.resume, wake)
+        state.sessionPid = launched.pid
+        publishStatus()
         return
       }
     } catch (err: any) {
@@ -1575,6 +1666,11 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   const runDir = runDirFor(botName)
   const pin = readSessionPin(runDir)
 
+  if (sessionActive && state.status === 'active') {
+    state.sessionPid = readPid(getLockPath(botName)) ?? undefined
+    if (pin && pin.at >= (state.sessionStartedAt ?? 0)) state.sessionId = pin.sessionId
+  }
+
   // A signal left over from an earlier session is no signal.
   const during = (name: string) => {
     const at = mtimeOf(join(runDir, name))
@@ -1678,6 +1774,7 @@ async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
 
   if (launched) {
     markLaunched(state, startedAt, launched.resume, wake, true)
+    state.sessionPid = launched.pid
     return
   }
   await reclaimBot(botName, state, io, 'died_before_ready')
@@ -1741,7 +1838,9 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
 
 function startLockMonitor(botName: string, state: BotState) {
   state.lockCheckTimer = setInterval(() => {
-    monitorTick(botName, state).catch(err => log(`[${botName}] Monitor error: ${err.message}`))
+    monitorTick(botName, state)
+      .catch(err => log(`[${botName}] Monitor error: ${err.message}`))
+      .finally(() => publishStatus())
   }, MONITOR_INTERVAL_MS)
 }
 
@@ -1841,6 +1940,7 @@ async function syncBots() {
       startLockMonitor(name, state)
     }
   }
+  publishStatus()
 }
 
 // ── Watch bots.json for changes ────────────────────────────────────────────────
@@ -1884,6 +1984,15 @@ if (import.meta.main) {
   try { chmodSync(SENTINEL_DIR, 0o700) } catch {}  // tokens live here: bots.json and the spawn wrappers
   pruneOldLogs()
   setInterval(pruneOldLogs, DAY_MS)
+  if (process.env.CLAUDECODE) {
+    log('Started from inside a Claude Code session; its session markers are removed from the sessions this daemon starts')
+  }
+  // Read once: an update rewrites package.json before this process has exited.
+  const version = readVersion(join(SENTINEL_DIR, 'package.json')) ?? 'unknown'
+  const startedAt = Date.now()
+  publishStatus = createStatusPublisher(join(SENTINEL_DIR, 'status.json'), now => buildStatus({
+    version, pid: process.pid, startedAt, now, bots, defaultProject: poolConfig.default_project,
+  }))
   // Before any bot can start a session: completes an upgrade made by an older
   // daemon, which copied only some of the files the sessions' hooks need.
   removeObsoleteFiles(SENTINEL_DIR)
@@ -1904,6 +2013,7 @@ if (import.meta.main) {
   for (const message of bootMessages) await notifyOwner(message)
   if (restartAfterBoot) process.exit(0)  // KeepAlive starts the new code
   watchRegistry()
+  setInterval(publishStatus, STATUS_CHECK_MS)
   log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'not set — DMs ignored'}`)
 
   // Notify owner on startup (useful for crash recovery detection via launchd KeepAlive)

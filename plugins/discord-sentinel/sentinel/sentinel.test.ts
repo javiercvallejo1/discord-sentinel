@@ -12,6 +12,8 @@ import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
   adoptionVerdict,
+  buildStatus,
+  createStatusPublisher,
   buildBotSettings,
   buildSpawnWrapper,
   buildWakePrompt,
@@ -962,6 +964,13 @@ describe('owner-facing copy', () => {
     }
   })
 
+  test('words the sync results', () => {
+    expect(renderMessage('sync_failed', { version: '2.0.0' }))
+      .toBe('⚠️ Discord Sentinel could not install dependencies for v2.0.0. Run /doctor.')
+    expect(renderMessage('sync_done', { version: '2.0.0' }))
+      .toBe('🔄 Discord Sentinel updated to v2.0.0. Restarting to load it.')
+  })
+
   test('names the folder to trust', () => {
     expect(renderMessage('trust_prompt', { label: 'A', project: '/p' })).toContain('`/p`')
   })
@@ -1194,6 +1203,22 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       expect(existsSync(lock())).toBe(true)
       expect(state.screenMisses).toBe(0)
     })
+  })
+
+  test('notes the session PID and id for status.json, and forgets them when it ends', async () => {
+    const child = liveSession()
+    const state = launched()
+    pinNow()
+    utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
+    await ticks(state)
+    expect(state.sessionPid).toBe(child.pid)
+    expect(state.sessionId).toBeUndefined()  // that pin is an earlier session's
+    pinNow()
+    await ticks(state)
+    expect(state.sessionId).toBe(UUID)
+    rmSync(lock())
+    await ticks(state)
+    expect([state.sessionPid, state.sessionId]).toEqual([undefined, undefined])
   })
 
   test('on first readiness drops the wake message, once', async () => {
@@ -1637,7 +1662,7 @@ describe('runPluginSync', () => {
     expect(read('sentinel.ts')).toContain('2.0.0')
     expect(read('doctor')).toContain('2.0.0')
     expect(read('.synced-version')).toBe('2.0.0\n')
-    expect(sent).toHaveLength(1)
+    expect(sent).toEqual([renderMessage('sync_done', { version: '2.0.0' })])
     expect(restarts).toBe(1)
     await sync()  // nothing more until the process has restarted
     expect(installs).toBe(1)
@@ -1814,6 +1839,121 @@ describe('runPluginSync', () => {
     rmSync(join(root, 'installed_plugins.json'))
     await sync()
     expect(readdirSync(dest)).toEqual([])
+  })
+})
+
+// ── status.json ───────────────────────────────────────────────────────────────
+describe('buildStatus', () => {
+  const token = 'secret-token-value'
+  const startedAt = Date.parse('2026-12-01T10:00:00.000Z')
+  const build = (bots: Array<[string, ReturnType<typeof newBotState>]>, now = startedAt + 1000) =>
+    buildStatus({ version: '2.0.0', pid: 123, startedAt, now, bots: new Map(bots), defaultProject: '/home/u/Documents' })
+
+  test('describes an idle bot, with nulls for what is not set', () => {
+    expect(build([['agent-1', newBotState({ token, label: 'Agent 1' })]])).toEqual({
+      version: '2.0.0', pid: 123, started_at: '2026-12-01T10:00:00.000Z', updated_at: '2026-12-01T10:00:01.000Z',
+      bots: {
+        'agent-1': {
+          label: 'Agent 1', status: 'idle', project: '/home/u/Documents',
+          model: null, effort: null, permission_mode: 'bypass', session: null,
+        },
+      },
+    })
+  })
+
+  test('describes the session of an active bot', () => {
+    const state = newBotState({ token, label: 'A', project: '/p', model: 'opus', effort: 'high', permission_mode: 'atuo' })
+    markLaunched(state, startedAt, 'fresh', { chatId: '1', messageId: '2', author: 'o', content: 'wake-secret', attachmentCount: 0 })
+    Object.assign(state, { sessionPid: 456, sessionId: UUID, readyAt: startedAt + 500 })
+    const status = build([['a', state]])
+    expect(status.bots.a).toEqual({
+      label: 'A', status: 'active', project: '/p', model: 'opus', effort: 'high', permission_mode: 'manual',
+      session: { pid: 456, started_at: '2026-12-01T10:00:00.000Z', session_id: UUID, ready: true },
+    })
+    expect(JSON.stringify(status)).not.toContain(token)
+    expect(JSON.stringify(status)).not.toContain('wake-secret')
+  })
+
+  test('reports an unknown id and readiness, and no session without a PID or when not active', () => {
+    const state = newBotState({ token, label: 'A' })
+    markLaunched(state, startedAt, 'fresh')
+    expect(build([['a', state]]).bots.a.session).toBeNull()
+    state.sessionPid = 456
+    expect(build([['a', state]]).bots.a.session).toMatchObject({ session_id: null, ready: false })
+    state.status = 'spawning'
+    expect(build([['a', state]]).bots.a.session).toBeNull()
+  })
+})
+
+describe('createStatusPublisher', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-status-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('writes privately and atomically, on a change and otherwise every 30 seconds', () => {
+    const file = join(dir, 'status.json')
+    let now = 1_000_000
+    const state = newBotState({ token: 't', label: 'A' })
+    const publish = createStatusPublisher(file,
+      at => buildStatus({ version: '1', pid: 1, startedAt: 0, now: at, bots: new Map([['a', state]]), defaultProject: '/p' }),
+      () => now)
+    const written = () => JSON.parse(readFileSync(file, 'utf8'))
+    writeFileSync(file, 'old', { mode: 0o644 })
+    publish()
+    expect(mode(file)).toBe(0o600)
+    expect(readdirSync(dir)).toEqual(['status.json'])
+    const first = written().updated_at
+    now += 29_999
+    publish()
+    expect(written().updated_at).toBe(first)
+    now += 1
+    publish()
+    expect(written().updated_at).not.toBe(first)
+    now += 1
+    state.status = 'errored'
+    publish()
+    expect(written().bots.a.status).toBe('errored')
+  })
+
+  test('does not throw when the file cannot be written, and tries again', () => {
+    const file = join(dir, 'missing', 'status.json')
+    const publish = createStatusPublisher(file, at => buildStatus({ version: '1', pid: 1, startedAt: 0, now: at, bots: new Map(), defaultProject: '/p' }))
+    publish()
+    mkdirSync(join(dir, 'missing'))
+    publish()
+    expect(existsSync(file)).toBe(true)
+  })
+})
+
+// The command-line reader of status.json.
+describe.skipIf(!hasJq)('doctor --status', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('reads the state the daemon publishes, without the token', () => {
+    const token = 'secret-token-value'
+    const sentinelDir = join(dir, 'sentinel')
+    mkdirSync(sentinelDir)
+    writeFileSync(join(sentinelDir, 'bots.json'),
+      JSON.stringify({ _config: { owner_id: '42' }, 'test-status': { token, label: 'Test Status' } }))
+    const state = newBotState({ token, label: 'Test Status' })
+    markLaunched(state, Date.now(), 'fresh')
+    state.sessionPid = 456
+    createStatusPublisher(join(sentinelDir, 'status.json'), now => buildStatus({
+      version: '2.0.0', pid: 123, startedAt: now, now, bots: new Map([['test-status', state]]), defaultProject: '/p',
+    }))()
+
+    const r = spawnSync('bash', [join(import.meta.dir, '..', 'scripts', 'doctor.sh'), '--status'], {
+      env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), SENTINEL_DIR: sentinelDir, SENTINEL_SKIP_SERVICE: '1' },
+    })
+    expect(r.status).toBe(0)
+    const out = r.stdout.toString()
+    const report = JSON.parse(out)
+    expect(report.source).toBe('daemon')
+    expect(report.daemon).toMatchObject({ version: '2.0.0', pid: 123 })
+    expect(report.bots['test-status']).toMatchObject({ status: 'active', session: { pid: 456, ready: false } })
+    expect(out + r.stderr.toString()).not.toContain(token)
   })
 })
 

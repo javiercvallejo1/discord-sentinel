@@ -9,6 +9,8 @@ argument-hint: "[name] [token]"
 
 Register a new Discord bot with personality and optional approval hook.
 
+`bots.json` holds the bot tokens. Never open it with Read or `cat`, and never print a token.
+
 ## Step 1: Get bot details
 
 If name and token weren't provided as arguments, ask for them:
@@ -16,14 +18,16 @@ If name and token weren't provided as arguments, ask for them:
 - **Bot token**: from the Discord Developer Portal (Applications → Bot → Token)
 
 Validate:
-- Name must not start with underscore
-- Name must not already exist in `~/.claude/discord-sentinel/bots.json`
+- Name starts with a letter or digit, contains only letters, digits, `-` and `_`, and is at most 64 characters
+- Name is not already registered: it must not be a key of `bots` in the output of `~/.claude/discord-sentinel/doctor --status` (if that file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop)
 
 ## Step 2: Project directory
 
 Ask: "What project directory should this bot work in?"
 
 Suggest the current working directory as default. The bot will `cd` to this directory when a session starts.
+
+Claude Code must trust this folder, or its trust prompt blocks the bot's session. Recommend a folder inside one the user already uses with Claude Code (see Step 6).
 
 If the directory doesn't exist it will be created automatically — no action needed from the user.
 
@@ -53,7 +57,7 @@ Take the user's description and **refine it** into a well-structured identity do
 - Domain knowledge (technologies, projects, context)
 - Any behavioral guidelines
 
-Save to `~/.claude/discord-sentinel/personalities/<name>.md`
+Save to `~/.claude/discord-sentinel/personalities/<name>.md`. If that file already exists (the name was used before), read it and ask before replacing it.
 
 Show the user the generated personality and ask if they want to adjust it.
 
@@ -115,15 +119,28 @@ cd ~/.claude/discord-sentinel
   bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
 ```
 
+For the other per-bot options (effort, permission mode, idle timeout), point to `/configure`.
+
 The sentinel watches bots.json and will automatically:
 1. Provision channel config
 2. Connect the bot to Discord
 3. Set the bot to idle mode
 
+## Step 6: Trust the project folder
+
+Tell the user: a new subfolder of a folder Claude Code already trusts needs nothing. Otherwise, open a terminal, run `claude` in the project folder once and accept the trust prompt. If a bot does hit that prompt, the daemon ends the session and DMs the owner how to fix it.
+
+## Step 7: Run the doctor
+
+```bash
+~/.claude/discord-sentinel/doctor
+```
+Explain every `WARN` or `FAIL` line about the new bot or the install, `trust` in particular. If the file does not exist, the install is older than 2.0: point to `/update`.
+
 ## Done
 
 Tell the user:
-- Bot is online and in idle mode
+- Bot is registered and idle (if the doctor reported a problem, say what is left to fix)
 - DM the bot on Discord to start a session
 - Personality file at `~/.claude/discord-sentinel/personalities/<name>.md` — editable anytime
 - Run `/bots` to see all registered bots

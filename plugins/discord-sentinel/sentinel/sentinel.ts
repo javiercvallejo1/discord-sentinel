@@ -1070,7 +1070,7 @@ export interface LaunchOptions {
   effort?: string
   permissionMode?: string | null  // As written in bots.json; normalised here
   settingsPath?: string
-  wakePromptPath?: string  // File whose content becomes the initial prompt
+  wake?: boolean  // A DM woke the bot: start with WAKE_PROMPT
 }
 
 export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
@@ -1099,7 +1099,7 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   if (o.settingsPath) flags.push(`--settings '${sq(o.settingsPath)}'`)
   if (o.resume.kind === 'pinned') flags.push(`--resume '${sq(o.resume.sessionId)}'`)
   if (o.resume.kind === 'continue') flags.push('--continue')
-  if (o.wakePromptPath) flags.push(`-- "$(cat '${sq(o.wakePromptPath)}')"`)
+  if (o.wake) flags.push(`-- '${sq(WAKE_PROMPT)}'`)
   return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
 }
 
@@ -1207,24 +1207,24 @@ export interface WakeMessage {
 }
 
 /**
- * The initial prompt of a session started by a DM. No trailing newline: the
- * launch line passes it as "$(cat file)", which would strip one.
+ * The fixed initial prompt of a session started by a DM. The message itself
+ * reaches the session through its SessionStart hook: anything on a command line
+ * can be read by other local users with `ps`.
  */
-export function buildWakePrompt(m: WakeMessage): string {
+export const WAKE_PROMPT = '[discord-sentinel] A Discord DM woke you. It arrived before this session connected, so it will not come through the channel again. Its details are in your context between the "=== WAKE MESSAGE ===" markers. Handle it now and answer with the Discord reply tool, then call fetch_messages once for that chat_id to catch anything sent while you were starting.'
+
+/** The content of run/<bot>/wake.txt, which the hook prints once and deletes. */
+export function buildWakeFile(m: WakeMessage): string {
   const attachments = m.attachmentCount > 0
     ? `${m.attachmentCount} (use download_attachment with the ids above)`
     : '0'
   return [
-    '[discord-sentinel] You were just woken by a Discord DM. It arrived before this session connected, so it will not come through the channel again. Handle it now and answer with the Discord reply tool.',
-    '',
     `chat_id: ${m.chatId}`,
     `message_id: ${m.messageId}`,
     `from: ${m.author}`,
     `attachments: ${attachments}`,
     'message:',
     m.content,
-    '',
-    'After answering, call fetch_messages once for this chat_id to catch anything sent while you were starting.',
   ].join('\n')
 }
 
@@ -1239,7 +1239,7 @@ export interface SpawnWrapperOptions {
   lockPath: string
   resume: ResumeMode
   settingsPath?: string
-  wakePromptPath?: string
+  wake?: boolean
 }
 
 /**
@@ -1288,7 +1288,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
       effort: o.config.effort,
       permissionMode: o.config.permission_mode,
       settingsPath: o.settingsPath,
-      wakePromptPath: o.wakePromptPath,
+      wake: o.wake,
     }),
   )
   return lines.join('\n') + '\n'
@@ -1350,10 +1350,10 @@ function writePrivateFile(path: string, content: string, mode = 0o600) {
 }
 
 /**
- * Set up run/<bot>/ for a new session: drop what the last one left, write the
- * settings file and the wake prompt. session.json, the pin, stays.
+ * Set up run/<bot>/ for a new session: drop what the last one left and write the
+ * settings file. session.json, the pin, stays.
  */
-function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
+function prepareRunDir(botName: string, config: BotConfig) {
   const runDir = runDirFor(botName)
   ensurePrivateDir(RUN_DIR)
   ensurePrivateDir(runDir)
@@ -1366,13 +1366,7 @@ function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
   const settingsPath = join(runDir, 'settings.json')
   const settings = buildBotSettings({ sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
-
-  let wakePromptPath: string | undefined
-  if (wake) {
-    wakePromptPath = join(runDir, 'wake.txt')
-    writePrivateFile(wakePromptPath, buildWakePrompt(wake))
-  }
-  return { runDir, settingsPath, wakePromptPath }
+  return { runDir, settingsPath }
 }
 
 /**
@@ -1393,7 +1387,7 @@ export async function spawnSession(
   }
 
   try {
-    const { runDir, settingsPath, wakePromptPath } = prepareRunDir(botName, config, wake)
+    const { runDir, settingsPath } = prepareRunDir(botName, config)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
@@ -1401,6 +1395,8 @@ export async function spawnSession(
       log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
+      // Written for every launch: the hook of a failed one may have consumed it.
+      if (wake) writePrivateFile(join(runDir, 'wake.txt'), buildWakeFile(wake))
       ensurePrivateDir(LOCKS_DIR)
       writePrivateFile(wrapperScript, buildSpawnWrapper({
         botName,
@@ -1412,7 +1408,7 @@ export async function spawnSession(
         lockPath: getLockPath(botName),
         resume,
         settingsPath,
-        wakePromptPath,
+        wake: !!wake,
       }), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
@@ -1571,6 +1567,7 @@ function createClient(botName: string, config: BotConfig): Client {
     // Only while this bot is still registered: it may have been removed from
     // bots.json during the spawn, and a client for it would belong to nobody.
     state.status = 'idle'
+    discardWakeFile(botName)
     notifyBot(botName, state, 'died_before_ready', monitorIO)
     if (!state.client && bots.get(botName) === state) {
       log(`[${botName}] Spawn failed — reclaiming gateway`)
@@ -1731,7 +1728,6 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   ) {
     state.readyAt = readyAt
     state.pendingWake = undefined
-    rmSync(join(runDir, 'wake.txt'), { force: true })
     log(`[${botName}] Session ready`)
   }
 
@@ -1775,9 +1771,19 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   }
 }
 
+/** An undelivered DM must not reach a later session. */
+function discardWakeFile(botName: string) {
+  try {
+    rmSync(join(runDirFor(botName), 'wake.txt'), { force: true })
+  } catch (err: any) {
+    log(`[${botName}] Could not delete wake.txt: ${err.message}`)
+  }
+}
+
 /** The session is over: take the gateway back. */
 async function reclaimBot(botName: string, state: BotState, io: MonitorIO, notify?: string) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
+  discardWakeFile(botName)
   resetSessionState(state)
   state.status = 'idle'
   if (notify) notifyBot(botName, state, notify, io)

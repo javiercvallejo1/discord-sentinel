@@ -83,6 +83,7 @@ interface BotConfig {
   model?: string  // Optional: passed to claude --model. Omit to inherit from ~/.claude/settings.json. Examples: "sonnet", "opus", "opusplan", "claude-fable-5"
   effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
   permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
+  idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
 }
 
 interface PoolConfig {
@@ -90,18 +91,64 @@ interface PoolConfig {
   default_project: string
 }
 
-interface BotState {
+export interface BotState {
   config: BotConfig
   client: Client | null
   status: 'idle' | 'active' | 'errored' | 'disconnecting' | 'connecting' | 'spawning'
   retryCount: number
   retryTimer: ReturnType<typeof setTimeout> | null
   lockCheckTimer: ReturnType<typeof setInterval> | null
+  reclaimAttempts?: number  // Consecutive failed gateway reclaims; trips a crash-restart at MAX_RECLAIM_ATTEMPTS
+  tickRunning?: boolean  // The monitor tick is async; a new one waits for it
+  failureHandledAt?: number  // mtime of the last failure.json acted on
+  notifiedAt?: Record<string, number>  // Last notification per message key (cooldown)
+  // About the current session; cleared by resetSessionState.
   sessionStartedAt?: number  // For a session this daemon launched: just before the launch
   expectReady?: boolean  // This daemon launched the session with a settings file, so its hooks should report in
-  rateLimitTickCount?: number  // Internal counter for throttled rate-limit detection
-  reclaimAttempts?: number  // Consecutive failed gateway reclaims; trips a crash-restart at MAX_RECLAIM_ATTEMPTS
-  rateLimitLastNotifyAt?: number  // Last time we notified owner about a rate-limit (cooldown)
+  launchedPinned?: boolean  // That launch used --resume <pinned id>
+  freshRetried?: boolean  // A fresh relaunch was already made for this wake
+  readyAt?: number  // When the session first reported in
+  notReadyNotified?: boolean
+  pendingWake?: WakeMessage  // The waking DM, kept until the session is ready
+  screenMisses?: number  // Consecutive trustworthy screen listings without this session
+  tickCount?: number  // Throttles the screen checks
+}
+
+export function newBotState(config: BotConfig): BotState {
+  return { config, client: null, status: 'idle', retryCount: 0, retryTimer: null, lockCheckTimer: null }
+}
+
+/** Forget everything about the session that is over, or about to be replaced. */
+function resetSessionState(state: BotState) {
+  state.sessionStartedAt = undefined
+  state.expectReady = false
+  state.launchedPinned = false
+  state.freshRetried = false
+  state.readyAt = undefined
+  state.notReadyNotified = false
+  state.pendingWake = undefined
+  state.screenMisses = 0
+  state.tickCount = 0
+}
+
+/**
+ * Record a session this daemon has just launched. `startedAt` is from before the
+ * launch: the session is ready once it writes its pin after that moment.
+ */
+export function markLaunched(
+  state: BotState,
+  startedAt: number,
+  resume: ResumeMode['kind'],
+  wake?: WakeMessage,
+  freshRetried = false,
+) {
+  resetSessionState(state)
+  state.status = 'active'
+  state.sessionStartedAt = startedAt
+  state.expectReady = true
+  state.launchedPinned = resume === 'pinned'
+  state.freshRetried = freshRetried
+  state.pendingWake = wake
 }
 
 // ── State ──────────────────────────────────────────────────────────────────────
@@ -183,6 +230,14 @@ function pruneOldLogs() {
 // ── Owner-facing copy ──────────────────────────────────────────────────────────
 export const MESSAGES: Record<string, string> = {
   wake_ack: "Waking **{label}**… I'll answer your message as soon as I'm up.\n\nSend **/sleep** to end the session.",
+  rate_limit_prompt: "⚠️ **{label}** hit Claude's usage limit and the session was stuck on the limit prompt. I ended it and the bot is idle again. DM it once the limit resets and it resumes the same conversation.",
+  failure_rate_limit: "⚠️ **{label}**: a turn failed because of Claude's usage limit. The session is still up; DM again once the limit resets.",
+  failure_authentication_failed: '⚠️ **{label}**: Claude Code reported an authentication failure. I ended the session; DM the bot again to start one with fresh credentials. If it keeps failing, run `claude` in a terminal and log in.',
+  failure_billing_error: '⚠️ **{label}**: a turn failed with a billing error from Claude. Check your plan or API credits.',
+  failure_model_not_found: '⚠️ **{label}**: the configured model `{model}` was not found. Fix "model" in bots.json; it applies from the next session.',
+  trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
+  not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
+  died_before_ready: '⚠️ **{label}** started but exited before it was ready, so your message was not handled. Run /doctor, then DM the bot again.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */
@@ -259,22 +314,38 @@ export function quitScreen(screenName: string) {
   }
 }
 
-// ── Rate-limit detection + recovery ────────────────────────────────────────────
-// Claude Code's TUI prompts the user with a /rate-limit-options menu when the
-// usage cap is hit. The screen session stays alive but the agent loop is
-// blocked waiting for user input. `screen -X stuff` does not reach the TUI
-// (raw /dev/tty mode), so we can't programmatically dismiss the prompt — but
-// we CAN detect it from the screen's hardcopy output, notify the owner, and
-// kill the stuck session. The lock monitor's existing stale-lock cleanup +
-// gateway reclaim then brings the bot back to idle. The next DM respawns and
-// resumes the conversation from disk.
+/**
+ * Ids (<pid>.<name>) of every screen session, or null when the listing cannot be
+ * trusted: screen timed out, was killed, could not run, or printed no listing.
+ * Only a trusted listing may show that a session is gone.
+ */
+export function listScreenIds(command = 'screen', timeoutMs = 5000): string[] | null {
+  let listing: string
+  try {
+    listing = execFileSync(command, ['-ls'], { encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch (err: any) {
+    // A plain non-zero exit is normal for `screen -ls`; `code` or `signal` is not.
+    if (err.code || err.signal) return null
+    listing = err.stdout?.toString() ?? ''
+  }
+  // The closing line of a complete listing.
+  if (!/No Sockets found|\d+ Sockets? in /.test(listing)) return null
+  return Array.from(listing.matchAll(/^\s*(\d+\.\S+)/gm), m => m[1])
+}
 
-const RATE_LIMIT_PATTERNS: RegExp[] = [
-  /You've hit your limit/i,
-  /\/rate-limit-options/,
-]
-const RATE_LIMIT_TICK_INTERVAL = 5  // Check every N lock-monitor ticks (~15s at 3s tick)
-const RATE_LIMIT_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Don't notify same bot more than once per 30 min
+// ── Stuck prompts ──────────────────────────────────────────────────────────────
+// Two Claude Code prompts leave the screen session alive with the agent loop
+// blocked: the workspace-trust question at startup, and the /rate-limit-options
+// menu when the usage cap is hit. `screen -X stuff` does not reliably reach the
+// TUI, and neither is ours to answer, so the daemon detects them in the screen's
+// hardcopy, ends the session and tells the owner. The next DM resumes the
+// conversation from disk.
+
+export type ScreenState = 'rate-limit' | 'trust-prompt' | null
+
+// Every pattern of a prompt must be on screen: a conversation may quote one.
+const TRUST_PROMPT_PATTERNS: RegExp[] = [/Quick safety check/i, /Yes, I trust this folder/i]
+const RATE_LIMIT_PATTERNS: RegExp[] = [/You've hit your limit/i, /\/rate-limit-options/]
 
 /**
  * Strip common ANSI escape sequences from a terminal capture.
@@ -287,61 +358,102 @@ function stripAnsi(s: string): string {
     .replace(/\x1b\][^\x07]*\x07/g, '')
 }
 
+export function classifyScreen(text: string): ScreenState {
+  const cleaned = stripAnsi(text)
+  if (TRUST_PROMPT_PATTERNS.every(rx => rx.test(cleaned))) return 'trust-prompt'
+  if (RATE_LIMIT_PATTERNS.every(rx => rx.test(cleaned))) return 'rate-limit'
+  return null
+}
+
 /**
- * Capture the current screen of the bot's screen session and check for the
- * Claude rate-limit prompt. Uses `hardcopy` (without `-h`) so we only inspect
- * the visible screen, not the full scrollback. Returns false on any error
- * (screen not available, capture failed, regex no match).
+ * The visible screen of a session (`hardcopy` without `-h`, so no scrollback).
+ * Empty on any error.
  */
-function detectRateLimit(botName: string): boolean {
-  const [session] = screenSessions(screenNameFor(botName))
-  if (!session) return false
-  const captureFile = join(LOCKS_DIR, `rl-${botName}.txt`)
+export function captureScreen(sessionId: string): string {
+  const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`)
   try {
-    execFileSync('screen', ['-S', session, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
+    execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
+    return readFileSync(captureFile, 'utf8')
   } catch {
-    return false
-  }
-  let text: string
-  try {
-    text = readFileSync(captureFile, 'utf8')
-  } catch {
-    return false
+    return ''
   } finally {
     try { unlinkSync(captureFile) } catch {}
   }
-  const cleaned = stripAnsi(text)
-  return RATE_LIMIT_PATTERNS.every(rx => rx.test(cleaned))
 }
 
-/**
- * Recover from a stuck rate-limit prompt: notify owner via the affected bot's
- * own DM, then end the session. The lock-monitor's existing reclaim path brings
- * the bot back to idle gateway mode. The per-bot cooldown limits the
- * notification only: a session stuck on the prompt is always ended.
- */
-async function recoverFromRateLimit(botName: string, state: BotState) {
-  const now = Date.now()
-  const last = state.rateLimitLastNotifyAt ?? 0
-  log(`[${botName}] Rate-limit prompt detected — recovering`)
-  if (now - last >= RATE_LIMIT_NOTIFY_COOLDOWN_MS) {
-    state.rateLimitLastNotifyAt = now
-    await notifyOwnerOfRateLimit(botName, state)
-  }
-  killSession(botName)
+// ── Tick decisions ─────────────────────────────────────────────────────────────
+const NOT_READY_AFTER_MS = 2 * 60_000
+const IDLE_TRANSCRIPT_SLACK_MS = 10_000  // The transcript is still written just after a turn ends
+
+/** Everything one monitor tick knows about a bot. Times are epoch milliseconds. */
+export interface TickInput {
+  status: BotState['status']
+  sessionActive: boolean
+  screenMisses: number  // Consecutive trustworthy listings without this bot's screen
+  screen: ScreenState
+  autoRecoverRateLimit: boolean
+  now: number
+  sessionStartedAt?: number
+  readyAt?: number
+  notReadyNotified: boolean
+  expectReady: boolean  // True only for a session this daemon process launched with a settings file
+  launchedPinned: boolean
+  freshRetried: boolean
+  timeoutHours: number
+  idleTimeoutMinutes: number
+  stoppedAt?: number
+  transcriptMtime?: number
+  sleepRequested: boolean
+  failure?: { type: string; at: number }
+  failureHandledAt: number
 }
 
-async function notifyOwnerOfRateLimit(botName: string, state: BotState) {
-  const message =
-    `⚠️ **${state.config.label}** topó con el rate-limit de Claude y la sesión quedó plantada en el menú de opciones.\n\n` +
-    `Liberé el gateway: maté el proceso atascado, el bot vuelve a idle. Cuando el límite se libere y me mandes un DM, ` +
-    `\`--continue\` retoma el contexto previo desde el JSONL.`
+export type KillReason = 'stale-screen' | 'sleep' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
 
-  try {
-    await notifyOwner(message, state.config)
-  } catch (err: any) {
-    log(`[${botName}] Rate-limit notify failed: ${err.message}`)
+export interface TickDecision {
+  transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
+  kill?: KillReason
+  notify?: string  // A key of MESSAGES
+}
+
+/** What to do about a bot now. The first matching rule wins. */
+export function decideTick(i: TickInput): TickDecision {
+  if (i.sessionActive && i.status === 'idle') return { transition: 'handoff' }
+
+  if (!i.sessionActive && i.status === 'active') {
+    // Dying before it reported in is what a failed launch looks like, whenever it happens.
+    if (i.expectReady && !i.readyAt) {
+      if (i.launchedPinned && !i.freshRetried) return { transition: 'respawn-fresh' }
+      return { transition: 'reclaim', notify: 'died_before_ready' }
+    }
+    return { transition: 'reclaim' }
   }
+
+  if (!i.sessionActive || i.status !== 'active') return {}
+
+  if (i.screenMisses >= 2) return { kill: 'stale-screen' }
+  if (i.sleepRequested) return { kill: 'sleep' }
+  if (i.screen === 'trust-prompt') return { kill: 'trust-prompt', notify: 'trust_prompt' }
+  if (i.screen === 'rate-limit' && i.autoRecoverRateLimit) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
+
+  if (i.failure && i.failure.at > i.failureHandledAt) {
+    const notify = `failure_${i.failure.type}`
+    return i.failure.type === 'authentication_failed' ? { notify, kill: 'auth' } : { notify }
+  }
+
+  const { sessionStartedAt: started, stoppedAt } = i
+  if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3_600_000) return { kill: 'timeout' }
+
+  if (
+    i.idleTimeoutMinutes > 0 && stoppedAt &&
+    (i.transcriptMtime ?? 0) <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
+    i.now - stoppedAt >= i.idleTimeoutMinutes * 60_000
+  ) return { kill: 'idle' }
+
+  if (i.expectReady && !i.readyAt && started && i.now - started >= NOT_READY_AFTER_MS && !i.notReadyNotified) {
+    return { notify: 'not_ready' }
+  }
+  return {}
 }
 
 // ── Auto-sync from plugin cache ────────────────────────────────────────────────
@@ -753,7 +865,12 @@ export function buildBotSettings(i: { sentinelDir: string; botName: string; appr
     StopFailure: FAILURE_TYPES.map(type => ({ matcher: type, hooks: botHook('stop-failure', type) })),
   }
   if (i.approval) {
-    hooks.PreToolUse = [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: run(script('discord-approve.sh')) }]
+    // A hook that Claude Code cancels does not block the tool, so the timeout is
+    // explicit: the script answers well within it.
+    hooks.PreToolUse = [{
+      matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit',
+      hooks: [{ type: 'command', command: script('discord-approve.sh'), timeout: 300 }],
+    }]
   }
 
   // Byte for byte the command bot-hook.sh tells the model to run for /sleep, so
@@ -990,9 +1107,14 @@ function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
 /**
  * Start a session for a bot, handing it the DM that woke it. Resumes the bot's
  * pinned conversation when it can, and starts fresh if that launch does not come
- * up. Returns the session's PID, or null when none is running.
+ * up. Returns the session's PID and how it was launched, or null when none is
+ * running.
  */
-export async function spawnSession(botName: string, config: BotConfig, wake?: WakeMessage): Promise<number | null> {
+export async function spawnSession(
+  botName: string,
+  config: BotConfig,
+  wake?: WakeMessage,
+): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
   const project = config.project || poolConfig.default_project
   const permissionMode = normalizePermissionMode(config.permission_mode)
   if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
@@ -1032,17 +1154,19 @@ export async function spawnSession(botName: string, config: BotConfig, wake?: Wa
       projectHasSessions: hasResumableSession(project),
     })
 
-    let pid = await launch(resume)
+    let launched = resume
+    let pid = await launch(launched)
     if (!pid && resume.kind === 'pinned') {
       // Never --continue here: it would pick up some other conversation.
       log(`[${botName}] Pinned conversation did not come up — starting a fresh one`)
-      pid = await launch({ kind: 'fresh' })
+      launched = { kind: 'fresh' }
+      pid = await launch(launched)
     }
 
     log(pid
       ? `[${botName}] Session running in screen '${screenNameFor(botName)}' (PID ${pid})`
       : `[${botName}] No live session after spawn — it exited or never started`)
-    return pid
+    return pid ? { pid, resume: launched.kind } : null
   } catch (err: any) {
     log(`[${botName}] Spawn failed: ${err.message}`)
     return null
@@ -1115,8 +1239,6 @@ function createClient(botName: string, config: BotConfig): Client {
     spawnCooldown.set(botName, now)
 
     state.status = 'spawning'
-    let pid: number | null = null
-    let startedAt = 0
 
     try {
       // Fetch the full message: it is handed to the session, which was not
@@ -1159,17 +1281,14 @@ function createClient(botName: string, config: BotConfig): Client {
 
       // Taken before the launch: the session counts as ready once it writes its
       // pin after this moment, which can be before spawnSession returns.
-      startedAt = Date.now()
-      pid = await spawnSession(botName, state.config, wake)
+      const startedAt = Date.now()
+      const launched = await spawnSession(botName, state.config, wake)
+      if (launched) {
+        markLaunched(state, startedAt, launched.resume, wake)
+        return
+      }
     } catch (err: any) {
       log(`[${botName}] Spawn error: ${err.message}`)
-    }
-
-    if (pid) {
-      state.status = 'active'
-      state.sessionStartedAt = startedAt
-      state.expectReady = true
-      return
     }
 
     // No session came up. Leave 'spawning' first, or connectBot's guard returns
@@ -1177,6 +1296,7 @@ function createClient(botName: string, config: BotConfig): Client {
     // Only while this bot is still registered: it may have been removed from
     // bots.json during the spawn, and a client for it would belong to nobody.
     state.status = 'idle'
+    notifyBot(botName, state, 'died_before_ready', monitorIO)
     if (!state.client && bots.get(botName) === state) {
       log(`[${botName}] Spawn failed — reclaiming gateway`)
       await connectBot(botName, state)
@@ -1196,12 +1316,11 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
   if (isSessionActive(botName)) {
     log(`[${botName}] Active session detected — staying disconnected`)
     state.status = 'active'
-    state.expectReady = false
-    // The lock monitor's timeout and rate-limit checks need a start time; a
-    // session that predates this daemon gets its lock's.
-    if (!state.sessionStartedAt) {
-      try { state.sessionStartedAt = statSync(getLockPath(botName)).mtimeMs } catch { state.sessionStartedAt = Date.now() }
-    }
+    // The lock monitor needs a start time; a session that predates this daemon
+    // gets its lock's. It is never expected to report ready.
+    const startedAt = state.sessionStartedAt ?? mtimeOf(getLockPath(botName)) ?? Date.now()
+    resetSessionState(state)
+    state.sessionStartedAt = startedAt
     return
   }
 
@@ -1255,61 +1374,211 @@ async function disconnectBot(botName: string, state: BotState): Promise<void> {
 }
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
-function startLockMonitor(botName: string, state: BotState) {
-  state.lockCheckTimer = setInterval(async () => {
-    const active = isSessionActive(botName)
+const MONITOR_INTERVAL_MS = 3000
+const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
+const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
 
-    if (active && state.status === 'idle') {
+/** What a monitor tick does beyond files and processes. Tests replace it. */
+export interface MonitorIO {
+  listScreenIds: () => string[] | null
+  captureScreen: (sessionId: string) => string
+  notify: (message: string, viaBot: BotConfig) => Promise<void>
+  connect: (botName: string, state: BotState) => Promise<void>
+}
+
+const monitorIO: MonitorIO = {
+  listScreenIds: () => listScreenIds(),
+  captureScreen,
+  notify: notifyOwner,
+  connect: connectBot,
+}
+
+/** Tell the owner, at most once per cooldown. Not awaited: a slow request must not stall the monitor. */
+function notifyBot(botName: string, state: BotState, key: string, io: MonitorIO) {
+  const now = Date.now()
+  state.notifiedAt ??= {}
+  if (now - (state.notifiedAt[key] ?? 0) < NOTIFY_COOLDOWN_MS) return
+  state.notifiedAt[key] = now
+  const message = renderMessage(key, {
+    label: state.config.label,
+    bot: botName,
+    project: state.config.project || poolConfig.default_project,
+    model: state.config.model ?? '',
+  })
+  io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
+}
+
+function mtimeOf(path: string): number | undefined {
+  try { return statSync(path).mtimeMs } catch { return undefined }
+}
+
+/** The failure the session's StopFailure hook recorded, if it is one we know. */
+function readFailure(path: string, at: number): TickInput['failure'] {
+  try {
+    const type = JSON.parse(readFileSync(path, 'utf8'))?.error_type
+    return FAILURE_TYPES.includes(type) ? { type, at } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Collect what is known about a bot. Also latches readiness and counts missing
+ * screens, which build up over several ticks.
+ */
+function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput {
+  const sessionActive = isSessionActive(botName)
+  const runDir = runDirFor(botName)
+  const pin = readSessionPin(runDir)
+
+  if (
+    state.status === 'active' && state.readyAt === undefined &&
+    state.sessionStartedAt !== undefined && pin && pin.at >= state.sessionStartedAt
+  ) {
+    state.readyAt = pin.at
+    state.pendingWake = undefined
+    rmSync(join(runDir, 'wake.txt'), { force: true })
+    log(`[${botName}] Session ready`)
+  }
+
+  let screen: ScreenState = null
+  if (sessionActive && state.status === 'active') {
+    state.tickCount = (state.tickCount ?? 0) + 1
+    const ids = state.tickCount % SCREEN_CHECK_TICKS === 0 ? io.listScreenIds() : null
+    if (ids) {
+      const id = ids.find(id => id.slice(id.indexOf('.') + 1) === screenNameFor(botName))
+      state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
+      if (id) screen = classifyScreen(io.captureScreen(id))
+      // Hooks do not run while the trust prompt is up, so a ready session is
+      // past it and the words are part of its conversation.
+      if (screen === 'trust-prompt' && state.readyAt !== undefined) screen = null
+    }
+  }
+
+  // A signal left over from an earlier session is no signal.
+  const during = (name: string) => {
+    const at = mtimeOf(join(runDir, name))
+    return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
+  }
+  const failedAt = during('failure.json')
+
+  return {
+    status: state.status,
+    sessionActive,
+    screenMisses: state.screenMisses ?? 0,
+    screen,
+    autoRecoverRateLimit: state.config.auto_recover_rate_limit !== false,
+    now: Date.now(),
+    sessionStartedAt: state.sessionStartedAt,
+    readyAt: state.readyAt,
+    notReadyNotified: !!state.notReadyNotified,
+    expectReady: !!state.expectReady,
+    launchedPinned: !!state.launchedPinned,
+    freshRetried: !!state.freshRetried,
+    // bots.json is edited by hand: a number may arrive as text.
+    timeoutHours: Number(state.config.timeout_hours) || 0,
+    idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
+    stoppedAt: during('stopped-at'),
+    transcriptMtime: pin ? mtimeOf(pin.transcriptPath) : undefined,
+    sleepRequested: during('sleep') !== undefined,
+    failure: failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt),
+    failureHandledAt: state.failureHandledAt ?? 0,
+  }
+}
+
+/** The session is over: take the gateway back. */
+async function reclaimBot(botName: string, state: BotState, io: MonitorIO, notify?: string) {
+  log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
+  resetSessionState(state)
+  state.status = 'idle'
+  if (notify) notifyBot(botName, state, notify, io)
+  await io.connect(botName, state)
+
+  // Bounded retry: if reclaim keeps firing without ever transitioning to a
+  // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
+  // we're stuck in a tight loop. Exit so launchd/systemd restarts us clean.
+  // connectBot resets reclaimAttempts on successful login. The lock-monitor's
+  // hand-off branch also resets it. So this only counts true failures.
+  state.reclaimAttempts = (state.reclaimAttempts ?? 0) + 1
+  if (state.reclaimAttempts >= MAX_RECLAIM_ATTEMPTS) {
+    log(`[${botName}] Reclaim loop exhausted after ${state.reclaimAttempts} attempts — crash-restarting daemon`)
+    try {
+      await notifyOwner(`⚠️ Discord Sentinel: ${state.config.label} stuck in gateway-reclaim loop after ${state.reclaimAttempts} attempts. Crash-restarting daemon (KeepAlive will respawn).`)
+    } catch {}
+    setTimeout(() => process.exit(1), 1000)
+  }
+}
+
+/**
+ * The pinned conversation could not be resumed: drop the pin and launch again
+ * with the same waking DM. The gateway stays released.
+ */
+async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
+  log(`[${botName}] Pinned session ended before it was ready — launching a fresh one`)
+  const wake = state.pendingWake
+  state.status = 'spawning'
+  let launched: Awaited<ReturnType<typeof spawnSession>> = null
+  let startedAt = 0
+  try {
+    // The file has to stay: without it the next launch would use --continue.
+    const runDir = runDirFor(botName)
+    mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    writePrivateFile(join(runDir, 'session.json'), '{}\n')
+    startedAt = Date.now()
+    launched = await spawnSession(botName, state.config, wake)
+  } catch (err: any) {
+    log(`[${botName}] Fresh launch failed: ${err.message}`)
+  }
+
+  if (launched) {
+    markLaunched(state, startedAt, launched.resume, wake, true)
+    return
+  }
+  await reclaimBot(botName, state, io, 'died_before_ready')
+}
+
+/** One look at a bot, and whatever it calls for. Skipped while one is still running. */
+export async function monitorTick(botName: string, state: BotState, io: MonitorIO = monitorIO): Promise<void> {
+  if (state.tickRunning) return
+  state.tickRunning = true
+  try {
+    const input = gatherTick(botName, state, io)
+    const { transition, kill, notify } = decideTick(input)
+
+    if (transition === 'handoff') {
       log(`[${botName}] Session started — handing off gateway`)
       await disconnectBot(botName, state)
+      resetSessionState(state)
       state.status = 'active'
       state.sessionStartedAt = Date.now()
-      state.expectReady = false
       state.reclaimAttempts = 0
-    } else if (!active && state.status === 'active') {
-      log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
-      state.sessionStartedAt = undefined
-      state.expectReady = false
-      state.status = 'idle'
-      await connectBot(botName, state)
-
-      // Bounded retry: if reclaim keeps firing without ever transitioning to a
-      // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
-      // we're stuck in a tight loop. Exit so launchd/systemd restarts us clean.
-      // connectBot resets reclaimAttempts on successful login. The lock-monitor's
-      // hand-off branch also resets it. So this only counts true failures.
-      state.reclaimAttempts = (state.reclaimAttempts ?? 0) + 1
-      if (state.reclaimAttempts >= MAX_RECLAIM_ATTEMPTS) {
-        log(`[${botName}] Reclaim loop exhausted after ${state.reclaimAttempts} attempts — crash-restarting daemon`)
-        try {
-          await notifyOwner(`⚠️ Discord Sentinel: ${state.config.label} stuck in gateway-reclaim loop after ${state.reclaimAttempts} attempts. Crash-restarting daemon (KeepAlive will respawn).`)
-        } catch {}
-        setTimeout(() => process.exit(1), 1000)
+    } else if (transition === 'reclaim') {
+      await reclaimBot(botName, state, io, notify)
+    } else if (transition === 'respawn-fresh') {
+      await respawnFresh(botName, state, io)
+    } else {
+      if (input.failure && notify === `failure_${input.failure.type}`) state.failureHandledAt = input.failure.at
+      if (notify === 'not_ready') state.notReadyNotified = true
+      if (kill) {
+        log(`[${botName}] Ending session: ${kill}`)
+        // We ended it, so its death says nothing about the launch.
+        state.expectReady = false
+        state.pendingWake = undefined
+        state.screenMisses = 0
+        killSession(botName)
+        if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }
-    } else if (active && state.status === 'active' && state.sessionStartedAt) {
-      // Check session timeout (opt-in: set timeout_hours in bots.json, 0 = disabled)
-      const timeoutHours = state.config.timeout_hours ?? 0
-      if (timeoutHours > 0) {
-        const elapsed = (Date.now() - state.sessionStartedAt) / (1000 * 60 * 60)
-        if (elapsed >= timeoutHours) {
-          log(`[${botName}] Session timed out after ${timeoutHours}h — killing`)
-          killSession(botName)
-        }
-      }
-
-      // Rate-limit detection (default enabled; opt-out per bot via auto_recover_rate_limit=false)
-      const autoRecover = state.config.auto_recover_rate_limit !== false
-      if (autoRecover) {
-        state.rateLimitTickCount = (state.rateLimitTickCount ?? 0) + 1
-        if (state.rateLimitTickCount >= RATE_LIMIT_TICK_INTERVAL) {
-          state.rateLimitTickCount = 0
-          if (detectRateLimit(botName)) {
-            await recoverFromRateLimit(botName, state)
-          }
-        }
-      }
+      if (notify) notifyBot(botName, state, notify, io)
     }
-  }, 3000)
+  } finally {
+    state.tickRunning = false
+  }
+}
+
+function startLockMonitor(botName: string, state: BotState) {
+  state.lockCheckTimer = setInterval(() => {
+    monitorTick(botName, state).catch(err => log(`[${botName}] Monitor error: ${err.message}`))
+  }, MONITOR_INTERVAL_MS)
 }
 
 function stopLockMonitor(state: BotState) {
@@ -1402,14 +1671,7 @@ async function syncBots() {
         existing.config = config
       }
     } else {
-      const state: BotState = {
-        config,
-        client: null,
-        status: 'idle',
-        retryCount: 0,
-        retryTimer: null,
-        lockCheckTimer: null,
-      }
+      const state = newBotState(config)
       bots.set(name, state)
       await connectBot(name, state)
       startLockMonitor(name, state)

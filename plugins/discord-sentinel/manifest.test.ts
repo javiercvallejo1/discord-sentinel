@@ -70,6 +70,14 @@ describe('plugin manifests', () => {
     expect(readers).toEqual([])
   })
 
+  test('the plugin ships no global hooks', () => {
+    expect(existsSync(join(PLUGIN_ROOT, 'hooks'))).toBe(false)
+  })
+
+  test('the repository has a LICENSE', () => {
+    expect(existsSync(join(REPO_ROOT, 'LICENSE'))).toBe(true)
+  })
+
   test('plugin.json and package.json carry the same version', () => {
     const plugin = readJson(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'))
     const pkg = readJson(join(PLUGIN_ROOT, 'package.json'))

@@ -1,6 +1,6 @@
 ---
 name: install
-description: Set up the Discord Sentinel daemon, launchd service, and optionally install the remember plugin for bot memory
+description: Set up the Discord Sentinel daemon and its service, and optionally install the remember plugin for bot memory
 ---
 
 # Discord Sentinel — Setup Wizard

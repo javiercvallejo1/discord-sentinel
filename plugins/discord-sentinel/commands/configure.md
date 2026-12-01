@@ -16,9 +16,9 @@ Before asking anything, run exactly this:
 ```bash
 ~/.claude/discord-sentinel/doctor --status
 ```
-If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, the sentinel is not set up: point to `/install` and stop.
+If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, stop: if the command reported that `bots.json` is not valid JSON, point to `/doctor`; otherwise the sentinel is not set up, so point to `/install`.
 
-Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. An empty or null `owner_id` means every DM is ignored.
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. An `owner_id` that is empty, null or not a quoted string means every DM is ignored.
 
 ## Choose what to change
 

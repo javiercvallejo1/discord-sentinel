@@ -411,6 +411,20 @@ describe('the turn-ended marker', () => {
     expect(readdirSync(runDir())).toEqual(['turn-ended'])
   })
 
+  test('stop-failure writes it only after the failure is recorded', () => {
+    // A touch that notes whether failure.json was there when turn-ended was made.
+    const bin = join(outer, 'touch-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'touch'), `#!/bin/bash
+case "$*" in
+  *turn-ended*) if [ -s '${join(runDir(), 'failure.json')}' ]; then echo recorded; else echo missing; fi >>'${join(outer, 'seen')}' ;;
+esac
+exec '${Bun.which('touch')}' "$@"
+`, { mode: 0o755 })
+    runHook(['stop-failure', BOT, 'rate_limit'], {}, { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toBe('recorded\n')
+  })
+
   test('stop writes it before jq reads the input', () => {
     const bin = join(outer, 'jq-spy')
     mkdirSync(bin)

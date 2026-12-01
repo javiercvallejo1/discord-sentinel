@@ -9,8 +9,14 @@
 #   DISCORD_APPROVE_BOT_TOKEN  — Bot token for sending messages
 #   DISCORD_APPROVE_CHANNEL_ID — DM channel ID to send approval requests to
 #   DISCORD_APPROVE_USER_ID    — Your Discord user ID (for checking reactions)
-#   DISCORD_APPROVE_TIMEOUT    — Timeout in seconds (default: 120)
-#   DISCORD_APPROVE_POLL_INTERVAL — Seconds between reaction checks (default: 3)
+#   DISCORD_APPROVE_TIMEOUT    — Timeout in seconds (default: 120, at most 240)
+#   DISCORD_APPROVE_POLL_INTERVAL — Seconds between reaction checks (default: 3,
+#                                at most 10)
+#
+# The generated settings give this hook a 300-second timeout, and a hook that
+# Claude Code times out does not block. So the script must answer first: waiting
+# ends 240 s after it starts, and the last round of requests (10 s each at most)
+# finishes well within the remaining minute.
 #
 # Exit codes:
 #   0 = approved, or no approval needed (tool runs)
@@ -22,6 +28,11 @@
 
 set -euo pipefail
 
+# Bash counts seconds since start in SECONDS, unless the environment seeds it.
+SECONDS=0
+MAX_WAIT=240
+MAX_POLL_INTERVAL=10
+
 # ── Configuration ───────────────────────────────────────────────────────────
 BOT_TOKEN="${DISCORD_APPROVE_BOT_TOKEN:-}"
 CHANNEL_ID="${DISCORD_APPROVE_CHANNEL_ID:-}"
@@ -30,6 +41,10 @@ TIMEOUT="${DISCORD_APPROVE_TIMEOUT:-120}"
 POLL_INTERVAL="${DISCORD_APPROVE_POLL_INTERVAL:-3}"
 # Zero or junk would keep the elapsed time from ever reaching the timeout.
 [[ "$POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]] || POLL_INTERVAL=3
+# The length test comes first: [ -gt ] fails on numbers too big for the shell.
+if [ ${#POLL_INTERVAL} -gt 3 ] || [ "$POLL_INTERVAL" -gt "$MAX_POLL_INTERVAL" ]; then
+  POLL_INTERVAL=$MAX_POLL_INTERVAL
+fi
 
 if [ -z "$BOT_TOKEN" ] || [ -z "$CHANNEL_ID" ] || [ -z "$USER_ID" ]; then
   exit 0
@@ -63,6 +78,31 @@ input_string() {
 TOOL_NAME=$(input_string '.tool_name') || block "the hook input is not valid"
 [ -n "$TOOL_NAME" ] || block "the hook input is not valid"
 
+# ── The bot's own sleep command ─────────────────────────────────────────────
+# bot-hook.sh tells the model to run exactly one command to go to sleep. Its path
+# and bot name may contain a keyword below, so that exact string is exempt.
+
+# $1 as one single-quoted shell word. Keep identical to bot-hook.sh.
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# True only if $1, without surrounding whitespace, is this bot's sleep command.
+is_own_sleep_command() {
+  local LC_ALL=C
+  local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+  local dir expected command="$1"
+  [[ "$bot" =~ $name_re ]] || return 1
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
+  [ -n "$dir" ] || return 1
+  expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
+  # Trimming a very long string is slow, and it cannot be this command anyway.
+  [ ${#command} -le $((${#expected} + 256)) ] || return 1
+  command="${command#"${command%%[![:space:]]*}"}"
+  command="${command%"${command##*[![:space:]]}"}"
+  [ "$command" = "$expected" ]
+}
+
 # ── Define which tools need approval ────────────────────────────────────────
 # Matched with [[ =~ ]] rather than a pipe into grep -q: under pipefail an early
 # grep match on a long command reads as "no match".
@@ -75,6 +115,9 @@ FILE=""
 case "$TOOL_NAME" in
   Bash)
     CMD=$(input_string '.tool_input.command') || block "the Bash command could not be read"
+    if is_own_sleep_command "$CMD"; then
+      allow
+    fi
     shopt -s nocasematch
     if [[ "$CMD" =~ $DANGEROUS_COMMAND ]]; then
       NEEDS_APPROVAL=true
@@ -97,6 +140,9 @@ if [ "$NEEDS_APPROVAL" != "true" ]; then
 fi
 
 [[ "$TIMEOUT" =~ ^(0|[1-9][0-9]*)$ ]] || block "DISCORD_APPROVE_TIMEOUT is not a number"
+if [ ${#TIMEOUT} -gt 3 ] || [ "$TIMEOUT" -gt "$MAX_WAIT" ]; then
+  TIMEOUT=$MAX_WAIT
+fi
 
 # ── Format the approval message ─────────────────────────────────────────────
 case "$TOOL_NAME" in
@@ -162,6 +208,8 @@ done
 # the hook cannot run long enough for Claude Code to give up on it.
 ELAPSED=0
 DEADLINE=$((SECONDS + TIMEOUT))
+# Time already spent sending the request counts against the overall limit.
+[ "$DEADLINE" -le "$MAX_WAIT" ] || DEADLINE=$MAX_WAIT
 
 while [ "$ELAPSED" -lt "$TIMEOUT" ] && [ "$SECONDS" -le "$DEADLINE" ]; do
   sleep "$POLL_INTERVAL"

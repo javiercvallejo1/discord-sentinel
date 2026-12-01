@@ -307,8 +307,10 @@ exit 99
 `
 
 describe('discord-approve.sh', () => {
-  function runApprove(stdin: unknown, env: Record<string, string> = {}, opts: { path?: string } = {}) {
-    const script = join(dir, 'discord-approve.sh')
+  function runApprove(stdin: unknown, env: Record<string, string> = {},
+    opts: { path?: string; sentinelDir?: string } = {}) {
+    const sentinelDir = opts.sentinelDir ?? dir
+    const script = join(sentinelDir, 'discord-approve.sh')
     copyFileSync(join(import.meta.dir, 'discord-approve.sh'), script)
     chmodSync(script, 0o755)
     const fakeBin = join(outer, 'fake-bin')
@@ -431,6 +433,29 @@ describe('discord-approve.sh', () => {
     expect(r.calls.filter(c => c.includes('/reactions/') && !c.includes('-X PUT'))).toHaveLength(2)
   }, 20_000)
 
+  const autoRejects = (calls: string[]) => sent(calls)[0].match(/Auto-rejects in (\d+)s/)?.[1]
+
+  for (const [given, used] of [
+    ['9999', '240'], ['241', '240'], ['1000', '240'], ['99999999999999999999', '240'],
+    ['240', '240'], ['30', '30'],
+  ]) {
+    test(`a timeout of ${given} waits at most ${used}s`, () => {
+      const r = runApprove(PUSH, { DISCORD_APPROVE_TIMEOUT: given })
+      expect(r.code).toBe(0)
+      expect(autoRejects(r.calls)).toBe(used)
+    })
+  }
+
+  test('a long poll interval is capped, so one wait cannot outlast the hook', () => {
+    const slept = join(outer, 'sleep.log')
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>'${slept}'\n`, { mode: 0o755 })
+    const r = runApprove(PUSH, { DISCORD_APPROVE_POLL_INTERVAL: '1000' })
+    expect(r.code).toBe(0)
+    expect(readFileSync(slept, 'utf8')).toBe('10\n')
+  })
+
   test('a zero poll interval still ends', () => {
     const r = runApprove(PUSH, { FAKE_UP: '[]', DISCORD_APPROVE_POLL_INTERVAL: '0' })
     expect(r.code).toBe(2)
@@ -457,6 +482,55 @@ describe('discord-approve.sh', () => {
     expect(r.code).toBe(2)
     expect(r.stderr).toContain('jq')
     expect(r.calls).toEqual([])
+  })
+
+  describe("the bot's own sleep command", () => {
+    const SLEEPER = 'test-salesforce'
+    const asBot = { DISCORD_BOT_NAME: SLEEPER }
+    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/sleep'`
+
+    for (const [name, wrap] of [
+      ['exactly', (c: string) => c],
+      ['with surrounding whitespace', (c: string) => `  \t${c} \n\n`],
+    ] as const) {
+      test(`passes without a request when given ${name}`, () => {
+        const r = runApprove(bash(wrap(sleepCommand())), asBot)
+        expect(r.code).toBe(0)
+        expect(r.calls).toEqual([])
+      })
+    }
+
+    for (const [name, wrap] of [
+      ['a second command follows', (c: string) => `${c}; rm -rf /tmp/x`],
+      ['a second line follows', (c: string) => `${c}\ngit push`],
+      ['a command precedes', (c: string) => `rm -rf /tmp/x; ${c}`],
+      ['another file is added', (c: string) => `${c} /tmp/force`],
+      ['it targets another bot', (c: string) => c.replace(SLEEPER, 'test-force-other')],
+      ['padding hides a second command', (c: string) => `${c}${' '.repeat(5000)}; reboot`],
+    ] as const) {
+      test(`still requests approval when ${name}`, () => {
+        const r = runApprove(bash(wrap(sleepCommand())), asBot)
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
+
+    for (const [name, botName] of [['unset', ''], ['invalid', '../run/test-salesforce']]) {
+      test(`there is no exemption when DISCORD_BOT_NAME is ${name}`, () => {
+        const command = botName ? `touch '${dir}/run/${botName}/sleep'` : sleepCommand()
+        const r = runApprove(bash(command), { DISCORD_BOT_NAME: botName })
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
+
+    test('matches what bot-hook.sh prints, even with an apostrophe in the directory', () => {
+      const odd = join(outer, "o'brien force")
+      deployHook(odd)
+      const hook = runHook(['session-start', SLEEPER], startInput('resume'), { sentinelDir: odd })
+      const command = hook.stdout.match(/run exactly: (.*)$/m)![1]
+      const r = runApprove(bash(command), asBot, { sentinelDir: odd })
+      expect(r.code).toBe(0)
+      expect(r.calls).toEqual([])
+    })
   })
 
   for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {

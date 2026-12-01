@@ -28,7 +28,6 @@ import {
   decideTick,
   FAILURE_TYPES,
   handleWake,
-  isWaking,
   hasResumableSession,
   isOwnerDm,
   isValidBotName,
@@ -60,6 +59,7 @@ import {
   resolveSentinelDir,
   updateAllowlist,
   usableBots,
+  wakingBot,
   WAKE_PROMPT,
   wakeFromPayload,
 } from './sentinel.ts'
@@ -307,7 +307,17 @@ describe('parseRegistry', () => {
   // JSON.parse rounds an unquoted snowflake to some other id.
   test('accepts an owner_id and a default_project only as text', () => {
     const parsed = parseRegistry('{"_config":{"owner_id":123456789012345678,"default_project":7}}', DEFAULTS)!
-    expect(parsed.config).toEqual(DEFAULTS)
+    expect(parsed.config).toEqual({ ...DEFAULTS, owner_id_malformed: true })
+  })
+
+  test('tells a malformed owner_id from a cleared one', () => {
+    const config = (value: string) => parseRegistry(`{"_config":{"owner_id":${value}}}`, DEFAULTS)!.config
+    for (const cleared of ['""', 'null']) expect(config(cleared).owner_id_malformed).toBeUndefined()
+    expect(parseRegistry('{"_config":{}}', DEFAULTS)!.config.owner_id_malformed).toBeUndefined()
+    expect(parseRegistry('{}', DEFAULTS)!.config.owner_id_malformed).toBeUndefined()
+    for (const bad of ['42', '0', 'false', 'true', '["42"]', '{}']) {
+      expect(config(bad)).toMatchObject({ owner_id: '', owner_id_malformed: true })
+    }
   })
 })
 
@@ -1041,7 +1051,7 @@ describe('owner-facing copy', () => {
   test('has a message for every key decideTick can return', () => {
     const returned = FAILURE_TYPES.map(type => decideTick({ ...activeBase, failure: { type, at: t0 + minute } }).notify!)
     for (const key of ['wake_ack', 'wake_cooldown', 'wake_lost', 'rate_limit_prompt', 'trust_prompt', 'not_ready',
-      'sync_done', 'sync_failed', ...returned]) {
+      'sync_done', 'sync_failed', 'reconcile_failed', ...returned]) {
       expect(MESSAGES[key]).toBeString()
       expect(renderMessage(key, { label: 'A', bot: 'a', project: '/p', model: 'm', type: 'x', version: '1' })).not.toContain('{')
     }
@@ -1064,7 +1074,9 @@ describe('owner-facing copy', () => {
 
   test('words the sync results', () => {
     expect(renderMessage('sync_failed', { version: '2.0.0' }))
-      .toBe('⚠️ Discord Sentinel could not install dependencies for v2.0.0. Run /doctor.')
+      .toBe('⚠️ Discord Sentinel could not update to v2.0.0 and is still running the previous version. Run /doctor.')
+    expect(renderMessage('reconcile_failed', {}))
+      .toBe('⚠️ Discord Sentinel could not reinstall its dependencies. Run /doctor.')
     expect(renderMessage('sync_done', { version: '2.0.0' }))
       .toBe('🔄 Discord Sentinel updated to v2.0.0. Restarting to load it.')
   })
@@ -1996,6 +2008,10 @@ describe('runPluginSync', () => {
   let sent: string[]
   let restarts: number
   let waking: boolean
+  let hold: boolean
+  let installed: string[]
+  let reinstallError: Error | null
+  let onNotify: () => void
   let checks: Array<{ staged: string; code: string; doctor: string }>
   let checkError: Error | null
   let now: number
@@ -2010,11 +2026,14 @@ describe('runPluginSync', () => {
       installs++
       expect(cwd).toBe(dest)
       seenAtInstall = { pkg: read('package.json'), code: read('sentinel.ts') }
+      installed.push(read('package.json'))
       if (installError) throw installError
+      if (reinstallError && installs > 1) throw reinstallError
     },
-    notify: async message => { sent.push(message) },
+    notify: async message => { sent.push(message); onNotify() },
     restart: () => { restarts++ },
-    canRestart: () => !waking,
+    wakingBot: () => waking ? 'test-waking' : undefined,
+    holdRestart: hold,
     selfCheck: async (cwd, file) => {
       expect(cwd).toBe(dest)
       checks.push({ staged: readFileSync(file, 'utf8'), code: read('sentinel.ts'), doctor: read('doctor') })
@@ -2042,7 +2061,7 @@ describe('runPluginSync', () => {
     dest = join(root, 'dest')
     mkdirSync(dest)
     publish(source)
-    installs = 0; installError = null; sent = []; restarts = 0; waking = false; checks = []; checkError = null; now = Date.parse('2026-12-01T00:00:00Z')
+    installs = 0; installError = null; sent = []; restarts = 0; waking = false; hold = false; installed = []; reinstallError = null; onNotify = () => {}; checks = []; checkError = null; now = Date.parse('2026-12-01T00:00:00Z')
     state = createSyncState()
   })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -2115,18 +2134,76 @@ describe('runPluginSync', () => {
     expect(read('sentinel.ts')).toContain('2.0.0')
   })
 
-  test('puts off the restart while a bot is waking, and restarts once it is quiet', async () => {
+  const done = () => renderMessage('sync_done', { version: '2.0.0' })
+  const logged = (text: string) => {
+    const logs = join(process.env.SENTINEL_DIR!, 'logs')
+    return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('').split(text).length - 1
+  }
+
+  test('announces and asks for the restart only once no bot is waking, naming the bot it waits for', async () => {
     deploy('1.2.4')
     fakePlugin(source, '2.0.0')
+    const line = 'restart waiting for test-waking to finish waking'
+    const before = logged(line)
     waking = true
     await sync()
     await sync()
     expect(read('sentinel.ts')).toContain('2.0.0')
-    expect(restarts).toBe(0)
+    expect([restarts, sent.length]).toEqual([0, 0])
+    expect(logged(line) - before).toBe(1)
     waking = false
     await sync()
     await sync()
     expect([installs, restarts]).toEqual([1, 1])
+    expect(sent).toEqual([done()])
+  })
+
+  test('does not restart over a DM that arrives while the restart is announced', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    onNotify = () => { waking = true }
+    await sync()
+    expect(restarts).toBe(0)
+    onNotify = () => {}
+    waking = false
+    await sync()
+    expect(restarts).toBe(1)
+    expect(sent).toEqual([done()])  // announced once
+  })
+
+  // At start-up the owner and the bots are not loaded yet.
+  test('holds the restart and its announcement when asked to', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    hold = true
+    await sync()
+    expect([restarts, sent.length]).toEqual([0, 0])
+    hold = false
+    await sync()
+    expect(restarts).toBe(1)
+    expect(sent).toEqual([done()])
+  })
+
+  test('reinstalls the old dependencies after a failed self-check', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    checkError = new Error('SyntaxError')
+    await sync()
+    expect(installed).toHaveLength(2)
+    expect(installed[0]).toContain('2.0.0')
+    expect(installed[1]).toContain('1.2.4')
+    expect(sent).toEqual([renderMessage('sync_failed', { version: '2.0.0' })])
+  })
+
+  test('still reports a failed update when the reinstall fails too, and logs it', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    checkError = new Error('SyntaxError')
+    reinstallError = new Error('offline-again')
+    await sync()
+    expect(sent).toEqual([renderMessage('sync_failed', { version: '2.0.0' })])
+    expect(logged('offline-again')).toBeGreaterThan(0)
+    expect(read('package.json')).toContain('1.2.4')
   })
 
   test('restores the old files when the install fails, and waits an hour before trying that version again', async () => {
@@ -2241,7 +2318,7 @@ describe('runPluginSync', () => {
     await sync()
     expect(read('bot-hook.sh')).toContain('2.0.0')
     expect(existsSync(join(dest, 'bun.lock'))).toBe(false)  // still missing, so still to be done
-    expect(sent).toHaveLength(1)
+    expect(sent).toEqual([renderMessage('reconcile_failed', {})])
     await sync()
     expect(installs).toBe(1)  // not before the hour is up
     now += 60 * 60_000
@@ -2593,16 +2670,17 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
 })
 
 // ── Safe restarts ─────────────────────────────────────────────────────────────
-describe('isWaking', () => {
+describe('wakingBot', () => {
   const wake = { chatId: '1', messageId: '2', author: 'o', content: 'c', attachmentCount: 0 }
 
-  test('is true while any bot is spawning or has an unanswered DM', () => {
+  test('names a bot that is spawning or has an unanswered DM', () => {
     const idle = newBotState({ token: 't', label: 'a' })
-    expect(isWaking([])).toBe(false)
-    expect(isWaking([idle])).toBe(false)
-    expect(isWaking([idle, { ...idle, status: 'spawning' }])).toBe(true)
-    expect(isWaking([{ ...idle, status: 'active', pendingWake: wake }])).toBe(true)
-    expect(isWaking([{ ...idle, status: 'active' }])).toBe(false)
+    const named = (state: object) => wakingBot(new Map([['quiet', idle], ['busy', { ...idle, ...state }]]))
+    expect(wakingBot(new Map())).toBeUndefined()
+    expect(named({})).toBeUndefined()
+    expect(named({ status: 'active' })).toBeUndefined()
+    expect(named({ status: 'spawning' })).toBe('busy')
+    expect(named({ status: 'active', pendingWake: wake })).toBe('busy')
   })
 })
 
@@ -2643,7 +2721,7 @@ describe('provisionChannels', () => {
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
   // Each call is a separate process, as across a daemon restart.
-  const provision = (owner: string, names = ['test-a']) => {
+  const provision = (owner: string | null, names = ['test-a']) => {
     const bots = Object.fromEntries(names.map(name => [name, { token: 't', label: name }]))
     const r = spawnSync(process.execPath, ['-e', `
       const m = await import(${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))})
@@ -2670,6 +2748,17 @@ describe('provisionChannels', () => {
     expect(readFileSync(record(), 'utf8')).toBe('\n')
   })
 
+  test('leaves allowlists and the record alone while the owner is unreadable', () => {
+    provision(null)
+    expect(existsSync(accessFile())).toBe(false)
+    expect(existsSync(record())).toBe(false)
+    provision('41')
+    const before = readFileSync(accessFile(), 'utf8')
+    provision(null)
+    expect(readFileSync(accessFile(), 'utf8')).toBe(before)
+    expect(readFileSync(record(), 'utf8')).toBe('41\n')
+  })
+
   // A missing or emptied bots.json must not forget who was allowed.
   test('keeps the record while there is no bot to apply it to', () => {
     provision('41')
@@ -2686,6 +2775,27 @@ describe('graceful shutdown', () => {
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
   // A daemon with no bots and no sync talks to nobody.
+  test('says that an unquoted owner_id must be a string', async () => {
+    const sentinelDir = join(dir, 'sentinel')
+    mkdirSync(sentinelDir)
+    writeFileSync(join(sentinelDir, 'bots.json'), '{"_config":{"owner_id":123456789012345678}}')
+    const status = join(sentinelDir, 'status.json')
+    const daemon = Bun.spawn([process.execPath, join(import.meta.dir, 'sentinel.ts')], {
+      cwd: join(import.meta.dir, '..'),
+      env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), SENTINEL_DIR: sentinelDir, SENTINEL_DISABLE_AUTOSYNC: '1' },
+      stdout: 'ignore', stderr: 'ignore',
+    })
+    try {
+      for (let i = 0; i < 100 && !existsSync(status); i++) await new Promise(r => setTimeout(r, 100))
+      const logs = join(sentinelDir, 'logs')
+      const text = readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('')
+      expect(text).toContain('owner_id must be a quoted string')
+    } finally {
+      daemon.kill('SIGKILL')
+      await daemon.exited
+    }
+  }, 30000)
+
   test('deletes status.json', async () => {
     const status = join(dir, 'sentinel', 'status.json')
     const daemon = Bun.spawn([process.execPath, join(import.meta.dir, 'sentinel.ts')], {

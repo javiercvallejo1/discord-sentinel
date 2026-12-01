@@ -102,6 +102,7 @@ interface BotConfig {
 
 interface PoolConfig {
   owner_id: string
+  owner_id_malformed?: true  // Set in bots.json, but not as text
   default_project: string
 }
 
@@ -266,7 +267,8 @@ export const MESSAGES: Record<string, string> = {
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
   failure_account: '⚠️ **{label}**: Claude rejected the account ({type}). I ended the session. Check your Claude account, then DM the bot again.',
-  sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}. Run /doctor.',
+  sync_failed: '⚠️ Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.',
+  reconcile_failed: '⚠️ Discord Sentinel could not reinstall its dependencies. Run /doctor.',
   sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
 }
 
@@ -697,6 +699,7 @@ export interface SyncState {
   restarting: boolean  // A restart is due
   restarted: boolean  // ...and has been asked for
   postponed: boolean  // The wait for it has been logged
+  notice?: string  // To send when the restart happens
   failedAt: Map<string, number>  // Source version → time of its last failure
   loggedSkips: Set<string>
 }
@@ -713,14 +716,15 @@ export interface SyncOptions {
   install: (cwd: string) => Promise<void>
   notify: (message: string) => Promise<void>
   selfCheck: (cwd: string, file: string) => Promise<void>  // Rejects if the daemon in `file` cannot start
-  canRestart: () => boolean
+  wakingBot: () => string | undefined  // A bot a restart would cost a DM, if any
+  holdRestart?: boolean  // Leave a due restart for a later check
   restart: () => void
 }
 
 /**
  * Copy the source's package.json and bun.lock and install them. Returns the way
  * to give the new version up, which puts both files back, or null if the install
- * failed and it already has been.
+ * failed and it already has been. `failure` is the message that then goes out.
  *
  * .update-pending marks the work as unfinished. Once package.json names the new
  * version, only the marker shows that an interrupted sync still has files to
@@ -731,7 +735,8 @@ async function installSourceDependencies(
   source: string,
   files: RuntimeFile[],
   version: string,
-): Promise<((reason: string) => Promise<void>) | null> {
+  failure: 'sync_failed' | 'reconcile_failed',
+): Promise<((reason: string, reinstall?: boolean) => Promise<void>) | null> {
   const marker = join(o.destDir, '.update-pending')
   const resuming = existsSync(marker)
   const deps = files.filter(f => DEPENDENCY_FILES.includes(f.dst))
@@ -740,7 +745,7 @@ async function installSourceDependencies(
     try { return { path, content: readFileSync(path) } } catch { return { path, content: null } }
   })
 
-  const giveUp = async (reason: string) => {
+  const giveUp = async (reason: string, reinstall = false) => {
     log(`Auto-sync: v${version} not installed: ${reason}`)
     o.state.failedAt.set(version, o.now())
     for (const { path, content } of previous) {
@@ -749,7 +754,15 @@ async function installSourceDependencies(
     }
     // When resuming, the files restored above are already the new ones.
     if (!resuming) rmSync(marker, { force: true })
-    await o.notify(renderMessage('sync_failed', { version }))
+    // node_modules has to match the daemon that keeps running.
+    if (reinstall) {
+      try {
+        await o.install(o.destDir)
+      } catch (err: any) {
+        log(`Auto-sync: reinstalling the previous dependencies failed: ${err.message}`)
+      }
+    }
+    await o.notify(renderMessage(failure, { version }))
   }
 
   writeFileSync(marker, `${version}\n`, { mode: 0o600 })
@@ -763,15 +776,30 @@ async function installSourceDependencies(
   }
 }
 
-/** Ask for the restart that is due, unless a bot is in the middle of waking. */
-function restartWhenQuiet(o: SyncOptions) {
-  if (o.state.restarted) return
-  if (!o.canRestart()) {
-    if (!o.state.postponed) log('Auto-sync: a bot is waking — restarting once it has answered')
+/**
+ * Announce and ask for the restart that is due, unless a bot is in the middle of
+ * waking: then a later check does it.
+ */
+async function restartWhenQuiet(o: SyncOptions) {
+  if (o.state.restarted || o.holdRestart) return
+  const postpone = (bot: string) => {
+    if (!o.state.postponed) log(`Auto-sync: restart waiting for ${bot} to finish waking`)
     o.state.postponed = true
-    return
   }
+  const waking = o.wakingBot()
+  if (waking) return postpone(waking)
+
   o.state.restarted = true
+  const { notice } = o.state
+  if (notice) {
+    o.state.notice = undefined
+    await o.notify(notice).catch(err => log(`Auto-sync: notification failed: ${err.message}`))
+    const arrived = o.wakingBot()  // A DM may have come in meanwhile
+    if (arrived) {
+      o.state.restarted = false
+      return postpone(arrived)
+    }
+  }
   o.restart()
 }
 
@@ -791,19 +819,19 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
   if (packaged && readVersion(join(source, packaged.src)) !== version) {
     return skip(`plugin v${version} has a package.json with another version`)
   }
-  const restart = () => {
+  const restart = async () => {
     rmSync(marker, { force: true })
     o.state.restarting = true
-    restartWhenQuiet(o)
+    await restartWhenQuiet(o)
   }
 
   if (action === 'reconcile') {
     const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
     if (copied.length) log(`Auto-sync: restored ${copied.join(', ')} from plugin v${version}`)
     const stale = files.some(f => DEPENDENCY_FILES.includes(f.dst) && differs(join(source, f.src), join(o.destDir, f.dst)))
-    if (stale && await installSourceDependencies(o, source, files, version)) {
-      log(`Auto-sync: dependencies updated for v${version}. Restarting...`)
-      restart()
+    if (stale && await installSourceDependencies(o, source, files, version, 'reconcile_failed')) {
+      log(`Auto-sync: dependencies updated for v${version}. Restart due`)
+      await restart()
     }
     return
   }
@@ -816,7 +844,7 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
   if (missing) throw new Error(`${missing.src} is missing from ${source}`)
 
   log(`Plugin update detected: v${version}. Syncing from ${source}`)
-  const giveUp = await installSourceDependencies(o, source, files, version)
+  const giveUp = await installSourceDependencies(o, source, files, version, 'sync_failed')
   if (!giveUp) return
 
   // The new daemon has to load with the new dependencies before it replaces the
@@ -829,14 +857,14 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
     await o.selfCheck(o.destDir, staged)
   } catch (err: any) {
     rmSync(staged, { force: true })
-    return giveUp(`the new daemon failed its self-check: ${err.message}`)
+    return giveUp(`the new daemon failed its self-check: ${err.message}`, true)
   }
   reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
   renameSync(staged, join(o.destDir, 'sentinel.ts'))
   writePrivateFile(join(o.destDir, '.synced-version'), `${version}\n`)
-  log(`Auto-sync: v${version} deployed. Restarting...`)
-  await o.notify(renderMessage('sync_done', { version }))
-  restart()
+  log(`Auto-sync: v${version} deployed. Restart due`)
+  o.state.notice = renderMessage('sync_done', { version })
+  await restart()
 }
 
 /** One sync check. Once a restart is due, all that is left is to ask for it. */
@@ -981,9 +1009,10 @@ function allowOwner(botName: string, accessFile: string, owner: string, previous
 
 /**
  * Write every bot's channel config. The owner applied here is remembered in
- * .owner, so that a change made while the daemon was down is still a change.
+ * .owner, so that a change made while the daemon was down is still a change. A
+ * null owner is one that cannot be read: allowlists and the record stay as they are.
  */
-export function provisionChannels(registry: Record<string, BotConfig>, owner: string) {
+export function provisionChannels(registry: Record<string, BotConfig>, owner: string | null) {
   const entries = Object.entries(registry)
   // With no bot to apply it to, the previous owner must not be forgotten.
   if (!entries.length) return
@@ -991,10 +1020,10 @@ export function provisionChannels(registry: Record<string, BotConfig>, owner: st
   let previousOwner = ''
   try { previousOwner = readFileSync(record, 'utf8').trim() } catch {}
   for (const [name, config] of entries) provisionChannel(name, config, owner, previousOwner)
-  writePrivateFile(record, `${owner}\n`)
+  if (owner !== null) writePrivateFile(record, `${owner}\n`)
 }
 
-function provisionChannel(botName: string, config: BotConfig, owner: string, previousOwner: string) {
+function provisionChannel(botName: string, config: BotConfig, owner: string | null, previousOwner: string) {
   const channelDir = join(CHANNELS_DIR, `discord-${botName}`)
   mkdirSync(channelDir, { recursive: true, mode: 0o700 })
 
@@ -1003,7 +1032,7 @@ function provisionChannel(botName: string, config: BotConfig, owner: string, pre
 
   const accessFile = join(channelDir, 'access.json')
   if (existsSync(accessFile)) {
-    allowOwner(botName, accessFile, owner, previousOwner)
+    if (owner !== null) allowOwner(botName, accessFile, owner, previousOwner)
   } else if (owner) {
     writePrivateFile(accessFile, JSON.stringify({
       dmPolicy: 'allowlist',
@@ -1628,9 +1657,12 @@ export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegist
   spawn: typeof spawnSession
 }
 
-/** True while a restart would lose a DM: a session is starting, or has not answered. */
-export function isWaking(states: Iterable<BotState>): boolean {
-  return Array.from(states).some(s => s.status === 'spawning' || !!s.pendingWake)
+/** A bot a restart would cost a DM: its session is starting, or has not answered. */
+export function wakingBot(states: Map<string, BotState>): string | undefined {
+  for (const [name, s] of states) {
+    if (s.status === 'spawning' || s.pendingWake) return name
+  }
+  return undefined
 }
 
 /** The owner DMed an idle bot: start its session and hand it the message. */
@@ -2137,14 +2169,15 @@ export function parseRegistry(text: string, defaults: PoolConfig): Registry | nu
   try { raw = JSON.parse(text) } catch { return null }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const { _config, ...botEntries } = raw
-  return {
-    config: {
-      // Text only: JSON.parse rounds an unquoted Discord id to another number.
-      owner_id: typeof _config?.owner_id === 'string' ? _config.owner_id : '',
-      default_project: (typeof _config?.default_project === 'string' && _config.default_project) || defaults.default_project,
-    },
-    bots: botEntries,
+  const owner = _config?.owner_id
+  const config: PoolConfig = {
+    // Text only: JSON.parse rounds an unquoted Discord id to another number.
+    owner_id: typeof owner === 'string' ? owner : '',
+    default_project: (typeof _config?.default_project === 'string' && _config.default_project) || defaults.default_project,
   }
+  // Not the same as cleared, which is absent, null or "".
+  if (owner !== undefined && owner !== null && typeof owner !== 'string') config.owner_id_malformed = true
+  return { config, bots: botEntries }
 }
 
 function loadBots(): Registry | null {
@@ -2188,7 +2221,8 @@ async function syncBots() {
   const { bots: registry, problems } = usableBots(loaded.bots)
   for (const problem of problems) log(problem)
   poolConfig = config
-  if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
+  if (poolConfig.owner_id_malformed) log('owner_id must be a quoted string in bots.json — DMs are ignored until it is')
+  else if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
 
   // bots.json holds the bot tokens. Only tighten a mode that needs it: a chmod
   // is itself a change the registry watcher reacts to.
@@ -2206,7 +2240,7 @@ async function syncBots() {
     }
   }
 
-  provisionChannels(registry, poolConfig.owner_id)
+  provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id)
 
   for (const [name, config] of Object.entries(registry)) {
     const existing = bots.get(name)
@@ -2300,24 +2334,20 @@ if (import.meta.main) {
   removeObsoleteFiles(SENTINEL_DIR)
   const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== '1'
   const syncState = createSyncState()
-  const sync = (notify: SyncOptions['notify'], restart: SyncOptions['restart']) => runPluginSync({
+  const sync = (notify: SyncOptions['notify'], holdRestart = false) => runPluginSync({
     destDir: SENTINEL_DIR, pluginsDir: PLUGINS_DIR, state: syncState, now: Date.now,
-    install: installDependencies, notify, selfCheck: selfCheckDaemon,
-    canRestart: () => !isWaking(bots.values()), restart,
+    install: installDependencies, selfCheck: selfCheckDaemon, notify, holdRestart,
+    wakingBot: () => wakingBot(bots),
+    restart: () => process.exit(0),  // KeepAlive starts the new code
   })
-  // The owner and the tokens are not loaded yet: hold messages until they are.
+  // The owner and the tokens are not loaded yet: hold messages, and any restart,
+  // until they are.
   const bootMessages: string[] = []
-  let restartAfterBoot = false
-  if (autoSync) {
-    await sync(async message => { bootMessages.push(message) }, () => { restartAfterBoot = true })
-  }
+  if (autoSync) await sync(async message => { bootMessages.push(message) }, true)
 
   await syncBots()
   for (const message of bootMessages) await notifyOwner(message)
-  if (restartAfterBoot) {
-    if (!isWaking(bots.values())) process.exit(0)  // KeepAlive starts the new code
-    syncState.restarted = false  // A DM arrived meanwhile: a later check restarts
-  }
+  if (syncState.restarting) await sync(notifyOwner)
   watchRegistry()
   setInterval(() => publishStatus(), STATUS_CHECK_MS)
   log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'not set — DMs ignored'}`)
@@ -2325,12 +2355,5 @@ if (import.meta.main) {
   // Notify owner on startup (useful for crash recovery detection via launchd KeepAlive)
   notifyOwner(`Sentinel started — managing ${bots.size} bot(s)`).catch(() => {})
 
-  if (autoSync) {
-    // Give the notification a moment to flush, then exit. KeepAlive restarts us.
-    const exitSoon = () => setTimeout(() => {
-      if (!isWaking(bots.values())) process.exit(0)
-      syncState.restarted = false  // A DM arrived meanwhile: a later check restarts
-    }, 2000)
-    setInterval(() => sync(notifyOwner, exitSoon), PLUGIN_SYNC_INTERVAL_MS)
-  }
+  if (autoSync) setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS)
 }

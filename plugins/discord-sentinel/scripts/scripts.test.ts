@@ -1798,6 +1798,61 @@ describe('service ownership', () => {
     for (const line of unit.split('\n').filter(l => l.startsWith('#'))) expect(line).not.toMatch(/[$`\\]/)
   })
 
+  /** The installer's Linux branch, run against stand-ins that record their order. */
+  const linuxInstall = (active: boolean) => {
+    const text = scriptText('install-daemon.sh')
+    const start = text.indexOf('\n  Linux)\n') + '\n  Linux)\n'.length
+    const section = text.slice(start, text.indexOf('\n    ;;\n', start))
+    const calls = join(outer, 'calls')
+    const unit = join(home(), '.config', 'systemd', 'user', 'claude-discord-sentinel.service')
+    mkdirSync(join(unit, '..'), { recursive: true })
+    writeFileSync(unit, '[Service]\nType=simple\n') // an old unit, without KillMode
+    const r = bashRun([
+      'set -euo pipefail',
+      // Notes, at each call, whether the unit on disk already has the new setting.
+      'systemctl() {',
+      `  if grep -qx 'KillMode=process' '${unit}'; then echo "new: $*"; else echo "old: $*"; fi >>'${calls}'`,
+      `  case "$*" in *is-active*) return ${active ? 0 : 3} ;; esac`,
+      '}',
+      `loginctl() { echo "loginctl $*" >>'${calls}'; }`,
+      'BUN_PATH=/b/bun',
+      `SENTINEL_DIR='${defaultDir()}'`,
+      'USER=someone',
+      section,
+    ].join('\n'))
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    return readFileSync(calls, 'utf8').trim().split('\n').filter(c => !c.startsWith('loginctl'))
+  }
+  const SERVICE = 'claude-discord-sentinel'
+
+  test('the new unit is loaded before a running service is stopped', () => {
+    expect(linuxInstall(true)).toEqual([
+      'new: --user daemon-reload',
+      `new: --user is-active ${SERVICE}`,
+      `new: --user stop ${SERVICE}`,
+      `new: --user enable ${SERVICE}.service`,
+      `new: --user start ${SERVICE}.service`,
+    ])
+  })
+
+  test('a service that is not running is not stopped', () => {
+    expect(linuxInstall(false)).toEqual([
+      'new: --user daemon-reload',
+      `new: --user is-active ${SERVICE}`,
+      `new: --user enable ${SERVICE}.service`,
+      `new: --user start ${SERVICE}.service`,
+    ])
+  })
+
+  test('the installer decides about the service before reaching any of it', () => {
+    const text = scriptText('install-daemon.sh')
+    const linux = text.indexOf('\n  Linux)\n')
+    const skipExit = text.search(/^  echo "SENTINEL_SKIP_SERVICE=1 — files installed/m)
+    expect(skipExit).toBeGreaterThan(0)
+    expect(skipExit).toBeLessThan(linux)
+    expect(text.search(/^check_install_dir "/m)).toBeLessThan(skipExit)
+  })
+
   const STALE_UNIT =
     'WARN service — the service unit ends bot sessions whenever the daemon restarts; run /update to rewrite it'
   /** doctor's service check on Linux, against a unit file in the temporary HOME. */

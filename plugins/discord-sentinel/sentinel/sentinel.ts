@@ -403,28 +403,29 @@ const CAPTURE_WAIT_MS = 2000  // For screen to write the file; stalls over 600 m
 const CAPTURE_POLL_MS = 20
 const CAPTURE_ATTEMPTS = 3
 
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
 /**
- * The file `screen -X hardcopy` writes, once it has stopped growing: the command
- * can return before screen has written. Even a blank screen ends up non-empty.
- * What is there when the wait runs out is returned as it is, so it may be partial
- * or empty; the next check is 15 s away.
+ * The text of a file `screen -X hardcopy` is writing: the command can return
+ * before screen has. Even a blank screen ends up non-empty, so the file is
+ * complete once it is that and no longer grows. Null when the wait runs out.
  */
-function readWhenComplete(path: string): string {
-  let text = readFileSync(path, 'utf8')
-  for (let waited = 0; waited < CAPTURE_WAIT_MS; waited += CAPTURE_POLL_MS) {
-    Bun.sleepSync(CAPTURE_POLL_MS)
-    const next = readFileSync(path, 'utf8')
-    if (next && next.length === text.length) return next
-    text = next
+export async function readWhenComplete(path: string, waitMs = CAPTURE_WAIT_MS): Promise<string | null> {
+  let previous = readFileSync(path, 'utf8')
+  for (let waited = 0; waited < waitMs; waited += CAPTURE_POLL_MS) {
+    await pause(CAPTURE_POLL_MS)
+    const text = readFileSync(path, 'utf8')
+    if (text && text.length === previous.length) return text
+    previous = text
   }
-  return text
+  return null
 }
 
 /**
  * The visible screen of a session (`hardcopy` without `-h`, so no scrollback).
- * Empty on any error.
+ * Null when it could not be captured whole, which says nothing about the screen.
  */
-export function captureScreen(sessionId: string): string {
+export async function captureScreen(sessionId: string): Promise<string | null> {
   const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`)
   try {
     ensurePrivateDir(LOCKS_DIR)
@@ -436,13 +437,13 @@ export function captureScreen(sessionId: string): string {
       } catch (err: any) {
         // On a loaded machine screen now and then refuses a command. A timeout
         // is not retried: it has blocked long enough.
-        if (err.code || err.signal || attempt >= CAPTURE_ATTEMPTS) return ''
-        Bun.sleepSync(CAPTURE_POLL_MS)
+        if (err.code || err.signal || attempt >= CAPTURE_ATTEMPTS) return null
+        await pause(CAPTURE_POLL_MS)
       }
     }
-    return readWhenComplete(captureFile)
+    return await readWhenComplete(captureFile)
   } catch {
-    return ''
+    return null
   } finally {
     try { unlinkSync(captureFile) } catch {}
   }
@@ -1911,7 +1912,7 @@ const WAKE_PENDING_MS = 30 * 60 * 1000  // Past this, a DM no longer counts as u
 /** What a monitor tick does beyond files and processes. Tests replace it. */
 export interface MonitorIO {
   listScreenIds: () => string[] | null
-  captureScreen: (sessionId: string) => string
+  captureScreen: (sessionId: string) => string | null | Promise<string | null>
   notify: (message: string, viaBot: BotConfig) => Promise<void>
   connect: (botName: string, state: BotState) => Promise<void>
   isRegistered: (botName: string, state: BotState) => boolean  // False once removed from bots.json
@@ -1968,11 +1969,35 @@ function readFailure(path: string, at: number): TickInput['failure'] {
   }
 }
 
+/** What a screen check saw of this bot's screen. */
+interface ScreenSighting {
+  screen: ScreenState  // Null also when the screen is not there
+}
+
 /**
- * Collect what is known about a bot. Also latches readiness and counts missing
- * screens, which build up over several ticks.
+ * Every few ticks: list the screens, count this bot's as missing or not, and
+ * look at it. Undefined when this tick learned nothing about what is on screen:
+ * no check was due, or the listing or the capture could not be trusted.
  */
-function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput {
+async function checkScreen(botName: string, state: BotState, io: MonitorIO): Promise<ScreenSighting | undefined> {
+  if (!isSessionActive(botName) || state.status !== 'active') return
+  state.tickCount = (state.tickCount ?? 0) + 1
+  if (state.tickCount % SCREEN_CHECK_TICKS !== 0) return
+  const ids = io.listScreenIds()
+  if (!ids) return
+  state.skippedKills = 0
+  const id = ids.find(id => listsScreen([id], botName))
+  state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
+  if (!id) return { screen: null }
+  const text = await io.captureScreen(id)
+  return text === null ? undefined : { screen: classifyScreen(text) }
+}
+
+/**
+ * Collect what is known about a bot. Also latches readiness and what was seen on
+ * screen, which build up over several ticks.
+ */
+function gatherTick(botName: string, state: BotState, sighting: ScreenSighting | undefined): TickInput {
   const sessionActive = isSessionActive(botName)
   const runDir = runDirFor(botName)
   const pin = readSessionPin(runDir)
@@ -2012,32 +2037,25 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
 
   let screen: ScreenState = null
   let transcriptStill = false
-  if (sessionActive && state.status === 'active') {
-    state.tickCount = (state.tickCount ?? 0) + 1
-    const ids = state.tickCount % SCREEN_CHECK_TICKS === 0 ? io.listScreenIds() : null
-    if (ids) {
-      state.skippedKills = 0
-      const id = ids.find(id => listsScreen([id], botName))
-      state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
-      if (id) screen = classifyScreen(io.captureScreen(id))
-      // A prompt that is gone may come back: its notice is due again.
-      const sent = state.noticeSent?.key
-      if ((sent === 'trust_prompt' && screen !== 'trust-prompt') || (sent === 'rate_limit_prompt' && screen !== 'rate-limit')) {
-        state.noticeSent = undefined
-      }
-      // The usage-limit prompt counts from its second check in a row.
-      if (screen === 'rate-limit') {
-        const before = state.limitPrompt
-        if (!before) screen = null
-        transcriptStill = transcriptMtime !== undefined && before?.transcriptMtime === transcriptMtime
-        state.limitPrompt = { transcriptMtime }
-      } else {
-        state.limitPrompt = undefined
-      }
-      // Hooks do not run while the trust prompt is up, so a ready session is
-      // past it and the words are part of its conversation.
-      if (screen === 'trust-prompt' && state.readyAt !== undefined) screen = null
+  if (sighting && sessionActive && state.status === 'active') {
+    screen = sighting.screen
+    // A prompt that is gone may come back: its notice is due again.
+    const sent = state.noticeSent?.key
+    if ((sent === 'trust_prompt' && screen !== 'trust-prompt') || (sent === 'rate_limit_prompt' && screen !== 'rate-limit')) {
+      state.noticeSent = undefined
     }
+    // The usage-limit prompt counts from its second check in a row.
+    if (screen === 'rate-limit') {
+      const before = state.limitPrompt
+      if (!before) screen = null
+      transcriptStill = transcriptMtime !== undefined && before?.transcriptMtime === transcriptMtime
+      state.limitPrompt = { transcriptMtime }
+    } else {
+      state.limitPrompt = undefined
+    }
+    // Hooks do not run while the trust prompt is up, so a ready session is
+    // past it and the words are part of its conversation.
+    if (screen === 'trust-prompt' && state.readyAt !== undefined) screen = null
   }
 
   return {
@@ -2170,7 +2188,9 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
   state.tickRunning = true
   try {
     const hadWake = !!state.pendingWake
-    const input = gatherTick(botName, state, io)
+    // The one step that waits comes first, so that what follows is read after it.
+    const sighting = await checkScreen(botName, state, io)
+    const input = gatherTick(botName, state, sighting)
     const { transition, kill, notify } = decideTick(input)
 
     if (transition === 'handoff') {

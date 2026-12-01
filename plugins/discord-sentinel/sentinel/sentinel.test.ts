@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
@@ -48,6 +48,7 @@ import {
   pruneLogs,
   quitScreen,
   readSessionPin,
+  readWhenComplete,
   reconcileRuntimeFiles,
   removeObsoleteFiles,
   redactSecrets,
@@ -2029,7 +2030,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     // Wait until screen has drawn the output.
     for (let i = 0; i < 50; i++) {
       const id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
-      if (id && captureScreen(id).includes('/rate-limit-options')) break
+      if (id && (await captureScreen(id))?.includes('/rate-limit-options')) break
       await new Promise(r => setTimeout(r, 100))
     }
 
@@ -2043,17 +2044,70 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(existsSync(lock())).toBe(false)
   }, 20000)
 
-  // screen may still be writing when `-X hardcopy` returns.
-  test('captures the whole screen every time, into a file that already exists', async () => {
-    execFileSync('screen', ['-dmS', `claude-${name}`, 'bash', '-c', 'echo capture-me; exec sleep 30'])
+  // screen may still be writing when `-X hardcopy` returns, or may refuse it.
+  test('captures the whole screen or nothing, without blocking while it waits', async () => {
+    execFileSync('screen', ['-dmS', `claude-${name}`, 'bash', '-c', 'echo capture-me; exec sleep 60'])
     let id: string | undefined
-    for (let i = 0; i < 50 && !(id && captureScreen(id).includes('capture-me')); i++) {
+    for (let i = 0; i < 50 && !(id && (await captureScreen(id))?.includes('capture-me')); i++) {
       await new Promise(r => setTimeout(r, 100))
       id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
     }
-    const captures = Array.from({ length: 150 }, () => captureScreen(id!))
-    expect(captures.filter(text => !text.includes('capture-me'))).toEqual([])
+    let timerRan = false
+    setTimeout(() => { timerRan = true }, 1)
+    await captureScreen(id!)
+    expect(timerRan).toBe(true)
+
+    const captures: Array<string | null> = []
+    for (let i = 0; i < 200; i++) captures.push(await captureScreen(id!))
+    expect(captures.filter(text => text !== null && !text.includes('capture-me'))).toEqual([])  // never partial
+    expect(captures.filter(text => text === null).length).toBeLessThanOrEqual(3)
   }, 60000)
+
+  test('has no capture of a screen that is not there', async () => {
+    expect(await captureScreen(`999999.claude-${name}`)).toBeNull()
+  })
+
+  // A capture that says nothing is no evidence either way.
+  describe('an unusable capture', () => {
+    const prompt = "You've hit your limit\n /rate-limit-options"
+    /** Ticks through one screen check per entry, each capture being that entry. */
+    const checks = async (state: any, ...captures: Array<string | null>) => {
+      for (const text of captures) {
+        for (let i = 0; i < 5; i++) await monitorTick(name, state, { ...io, captureScreen: async () => text })
+      }
+    }
+    const start = () => {
+      liveSession()
+      const state = launched()
+      pinNow()
+      return state
+    }
+
+    test('does not count as the first sighting of the usage-limit prompt', async () => {
+      const state = start()
+      await checks(state, null, prompt)
+      expect(existsSync(lock())).toBe(true)
+    })
+
+    test('does not forget an earlier sighting', async () => {
+      const state = start()
+      await checks(state, prompt, null)
+      expect(existsSync(lock())).toBe(true)
+      await checks(state, prompt)
+      expect(existsSync(lock())).toBe(false)
+    })
+
+    test('leaves alone a notice already sent about a prompt, and the missing-screen count', async () => {
+      const state = start()
+      state.noticeSent = { key: 'trust_prompt' }
+      state.screenMisses = 1
+      await checks(state, null)
+      expect(state.noticeSent).toEqual({ key: 'trust_prompt' })
+      expect(state.screenMisses).toBe(0)  // the listing did show the screen
+      await checks(state, '')
+      expect(state.noticeSent).toBeUndefined()  // a blank screen is a real capture
+    })
+  })
 
   // The slow death the launch ladder cannot see: claude accepts the launch, then
   // fails to resume a second or two later.
@@ -3106,6 +3160,34 @@ describe.skipIf(!process.env.SENTINEL_DIR)('connectBot for a bot removed during 
     expect(monitors).toBe(1)
     await connectAndMonitor(name, state, { ...io, connect: async () => { registered = false } })
     expect(monitors).toBe(1)
+  })
+})
+
+describe('readWhenComplete', () => {
+  let dir: string
+  let file: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-read-')); file = join(dir, 'f') })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('returns a file once it has stopped growing', async () => {
+    writeFileSync(file, '')
+    setTimeout(() => writeFileSync(file, 'done'), 50)
+    expect(await readWhenComplete(file, 1000)).toBe('done')
+  })
+
+  test('is null for a file that stays empty', async () => {
+    writeFileSync(file, '')
+    expect(await readWhenComplete(file, 100)).toBeNull()
+  })
+
+  test('is null for a file still growing when the wait runs out', async () => {
+    writeFileSync(file, 'x')
+    const writer = setInterval(() => appendFileSync(file, 'x'), 5)
+    try {
+      expect(await readWhenComplete(file, 200)).toBeNull()
+    } finally {
+      clearInterval(writer)
+    }
   })
 })
 

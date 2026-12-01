@@ -130,8 +130,8 @@ done < <(manifest_entries)
 
 # ── Create sentinel directory ───────────────────────────────────────────────
 mkdir -p "${SENTINEL_DIR}"/{locks,logs,personalities,run}
-# bots.json and the spawn wrappers hold bot tokens: keep the directory private.
-chmod 700 "${SENTINEL_DIR}" "${SENTINEL_DIR}/logs" "${SENTINEL_DIR}/run"
+# bots.json and the spawn wrappers hold bot tokens: keep every directory private.
+chmod 700 "${SENTINEL_DIR}" "${SENTINEL_DIR}"/{locks,logs,personalities,run}
 for log_file in "${SENTINEL_DIR}"/logs/*.log; do
   if [ -f "$log_file" ]; then
     chmod 600 "$log_file"

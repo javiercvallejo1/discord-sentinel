@@ -28,7 +28,7 @@ Give a one-line verdict, then every `FAIL` followed by every `WARN`, each with w
 | `deps` | bun, jq, screen, curl, claude | Install the missing tool |
 | `service` | The launchd / systemd service is running; on Linux, that its unit leaves bot sessions running across daemon restarts | Stopped: `/sentinel start`, then `/sentinel logs`. Unit warning: `/update`. "Skipped" or "not the one the service manages" is expected for a second install directory |
 | `version` | Deployed daemon matches the installed plugin | `/update` |
-| `registry` | `bots.json`: valid, mode 0600, bot names, each bot has a token, `permission_mode` known, `_config.owner_id` a non-empty quoted string (an unquoted number counts as not set). A missing owner is a `WARN` until a bot is registered, then a `FAIL` | `/configure`, or `chmod 600` the file |
+| `registry` | `bots.json`: valid, mode 0600, bot names, each bot has a token, `permission_mode` known, `_config.owner_id`. An owner that is absent, `null` or `""` is not set: a `WARN` while no bot is registered, a `FAIL` once one is. A number, boolean, array or object is a `FAIL` ("must be a quoted string") with or without bots | `/configure`, or `chmod 600` the file |
 | `project` | The bot's project folder exists | Create it, or change it with `/configure` |
 | `trust` | Claude Code trusts the project folder | Run `claude` in that folder once and accept the prompt |
 | `personality` | The bot has a personality file | Nothing required: the next session asks for one. Or write it with `/configure` |

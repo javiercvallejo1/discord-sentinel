@@ -109,6 +109,7 @@ is_own_sleep_command() {
 DANGEROUS_COMMAND='(git push|git reset --hard|rm -rf|drop table|delete from|force|--no-verify|shutdown|reboot)'
 SENSITIVE_PATH='(\.env|credentials|settings\.json|\.ssh|\.gitignore)'
 NEEDS_APPROVAL=false
+MATCHED=""
 CMD=""
 FILE=""
 
@@ -121,6 +122,7 @@ case "$TOOL_NAME" in
     shopt -s nocasematch
     if [[ "$CMD" =~ $DANGEROUS_COMMAND ]]; then
       NEEDS_APPROVAL=true
+      MATCHED="${BASH_REMATCH[0]}"
     fi
     shopt -u nocasematch
     ;;
@@ -130,6 +132,7 @@ case "$TOOL_NAME" in
     shopt -s nocasematch
     if [[ "$FILE" =~ $SENSITIVE_PATH ]]; then
       NEEDS_APPROVAL=true
+      MATCHED="${BASH_REMATCH[0]}"
     fi
     shopt -u nocasematch
     ;;
@@ -147,13 +150,16 @@ fi
 # ── Format the approval message ─────────────────────────────────────────────
 case "$TOOL_NAME" in
   Bash)
+    # The keyword may sit past the cut, so it is named above the command.
+    CUT_NOTE=""
     if [ ${#CMD} -gt 500 ]; then
+      CUT_NOTE=$'\n'"(Cut: showing the first 500 of ${#CMD} characters.)"
       CMD="${CMD:0:500}..."
     fi
-    DISPLAY=$'**Tool:** `Bash`\n**Command:**\n```\n'"${CMD}"$'\n```'
+    DISPLAY=$'**Tool:** `Bash`\n**Matched:** `'"${MATCHED}"$'`\n**Command:**\n```\n'"${CMD}"$'\n```'"${CUT_NOTE}"
     ;;
   *)
-    DISPLAY=$'**Tool:** `'"${TOOL_NAME}"$'`\n**File:** `'"${FILE}"'`'
+    DISPLAY=$'**Tool:** `'"${TOOL_NAME}"$'`\n**Matched:** `'"${MATCHED}"$'`\n**File:** `'"${FILE}"'`'
     ;;
 esac
 
@@ -162,12 +168,17 @@ MESSAGE_BODY=$(jq -n --arg display "$DISPLAY" --arg timeout "$TIMEOUT" \
 
 # ── Send the approval request ───────────────────────────────────────────────
 API="https://discord.com/api/v10"
-AUTH="Authorization: Bot ${BOT_TOKEN}"
+
+# The token reaches curl in a config line on stdin, never on its command line.
+# The characters refused here could change the meaning of that line.
+TOKEN_RE='^[^[:space:]"\\]+$'
+[[ "$BOT_TOKEN" =~ $TOKEN_RE ]] || block "the bot token is malformed"
 
 # Every request is bounded: a hook that hangs until Claude Code gives up on it
 # does not block the tool.
 discord() {
-  curl -s --connect-timeout 5 --max-time 10 -H "$AUTH" "$@"
+  curl -s --connect-timeout 5 --max-time 10 --config - "$@" \
+    < <(printf 'header = "Authorization: Bot %s"\n' "$BOT_TOKEN")
 }
 
 # Rewrite the request message to show the outcome. Cosmetic: never changes it.

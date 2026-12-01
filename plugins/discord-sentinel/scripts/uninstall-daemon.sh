@@ -7,7 +7,26 @@
 
 set -euo pipefail
 
-SENTINEL_DIR="${SENTINEL_DIR:-${HOME}/.claude/discord-sentinel}"
+# The install to act on: $SENTINEL_DIR when non-empty, else this script's own
+# directory when it holds sentinel.ts (the deployed copy), else the default.
+# $1 is the script's directory. The same function is in add-bot, remove-bot,
+# uninstall and doctor.
+resolve_sentinel_dir() {
+  local dir="${SENTINEL_DIR:-}"
+  if [ -z "$dir" ]; then
+    if [ -f "$1/sentinel.ts" ]; then
+      dir="$1"
+    else
+      dir="${HOME}/.claude/discord-sentinel"
+    fi
+  fi
+  case "$dir" in
+    /*) ;;
+    *) dir="${PWD}/${dir}" ;;
+  esac
+  printf '%s\n' "$dir"
+}
+SENTINEL_DIR="$(resolve_sentinel_dir "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
 OS="$(uname -s)"
 
 # `screen -S <name>` matches by prefix, so quitting "claude-agent-1" can hit

@@ -9,7 +9,8 @@
 #   doctor --status     print the state of the install as one JSON object
 #
 # Environment:
-#   SENTINEL_DIR             install to inspect (default: this script's directory)
+#   SENTINEL_DIR             install to inspect (default: this script's directory
+#                            if it is deployed there, else ~/.claude/discord-sentinel)
 #   SENTINEL_SKIP_SERVICE=1  never query launchd/systemd, never run claude
 #
 # No flag makes this script print a bot token. bots.json is only read through jq,
@@ -33,9 +34,26 @@ for arg in "$@"; do
   esac
 done
 
-if [ -z "${SENTINEL_DIR:-}" ]; then
-  SENTINEL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-fi
+# The install to act on: $SENTINEL_DIR when non-empty, else this script's own
+# directory when it holds sentinel.ts (the deployed copy), else the default.
+# $1 is the script's directory. The same function is in add-bot, remove-bot,
+# uninstall and doctor.
+resolve_sentinel_dir() {
+  local dir="${SENTINEL_DIR:-}"
+  if [ -z "$dir" ]; then
+    if [ -f "$1/sentinel.ts" ]; then
+      dir="$1"
+    else
+      dir="${HOME}/.claude/discord-sentinel"
+    fi
+  fi
+  case "$dir" in
+    /*) ;;
+    *) dir="${PWD}/${dir}" ;;
+  esac
+  printf '%s\n' "$dir"
+}
+SENTINEL_DIR="$(resolve_sentinel_dir "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
 BOTS_FILE="${SENTINEL_DIR}/bots.json"
 STATUS_FILE="${SENTINEL_DIR}/status.json"
 LOGS_DIR="${SENTINEL_DIR}/logs"
@@ -312,8 +330,13 @@ check_registry() {
   fi
   REGISTRY_OK=true
 
+  # Without a bot this is only an install that is not configured yet.
   if ! jq -e '._config.owner_id | type == "string" and length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
-    fails="${fails:+${fails}; }_config.owner_id is not set, so every DM is ignored"
+    if jq -e 'del(._config) | length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
+      fails="${fails:+${fails}; }_config.owner_id is not set, so every DM is ignored"
+    else
+      warns="_config.owner_id is not set; set it before adding a bot (/configure)"
+    fi
   fi
   while IFS= read -r name; do
     fails="${fails:+${fails}; }invalid bot name ${name} (the daemon skips it)"
@@ -507,14 +530,16 @@ check_logs() {
 check_online() {
   local bot="$1" token code
   token="$(jq -r --arg b "$bot" '.[$b].token | strings' "$BOTS_FILE" 2>/dev/null)"
-  if [ -z "$token" ] || [[ "$token" =~ [[:space:]] ]]; then
+  # The characters refused here could change the meaning of the curl config line.
+  local token_re='^[^[:space:]"\\]+$'
+  if [[ ! "$token" =~ $token_re ]]; then
     report FAIL online "${bot}: the token is missing or malformed"
     return
   fi
   # The header goes through stdin so the token is not in the process list.
-  code="$(printf 'Authorization: Bot %s\n' "$token" |
-    curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 \
-      -H @- https://discord.com/api/v10/users/@me 2>/dev/null)" || code="000"
+  code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 \
+    --config - https://discord.com/api/v10/users/@me 2>/dev/null \
+    < <(printf 'header = "Authorization: Bot %s"\n' "$token"))" || code="000"
   case "$code" in
     200) report PASS online "${bot}: Discord accepts the token" ;;
     401) report FAIL online "${bot}: token rejected by Discord; reset it in the Developer Portal and update bots.json" ;;

@@ -1,0 +1,161 @@
+#!/bin/bash
+#
+# bot-hook.sh — Claude Code hooks for sentinel bot sessions only.
+#
+# Usage: bot-hook.sh <event> <bot> [type]
+#   session-start  records the session id, prints identity and instructions
+#   stop           marks the end of a turn
+#   stop-failure   records why a turn failed ([type], e.g. rate_limit)
+#
+# The daemon wires these into each bot session through run/<bot>/settings.json.
+# This script is deployed into the sentinel directory, so it takes that
+# directory from its own location. It always exits 0: a hook must never break
+# the session it runs in.
+
+umask 077
+
+EVENT="${1:-}"
+BOT="${2:-}"
+TYPE="${3:-}"
+
+# Hook JSON from Claude Code. Always drained so the writer never gets EPIPE.
+INPUT="$(cat 2>/dev/null)"
+
+valid_bot_name() {
+  local LC_ALL=C
+  local re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+  [[ "$1" =~ $re ]]
+}
+
+# Nothing may be written before both arguments are known to be good.
+case "$EVENT" in
+  session-start | stop | stop-failure) ;;
+  *) exit 0 ;;
+esac
+valid_bot_name "$BOT" || exit 0
+
+SENTINEL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+[ -n "$SENTINEL_DIR" ] || exit 0
+
+RUN_DIR="${SENTINEL_DIR}/run/${BOT}"
+PERSONALITY_FILE="${SENTINEL_DIR}/personalities/${BOT}.md"
+NOW="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+
+mkdir -p "$RUN_DIR" 2>/dev/null
+
+# One greppable line per call: <time> hook=<event> bot=<name> <details>
+hooklog() {
+  mkdir -p "${SENTINEL_DIR}/logs" 2>/dev/null
+  printf '%s hook=%s bot=%s %s\n' "$NOW" "$EVENT" "$BOT" "$1" \
+    2>/dev/null >>"${SENTINEL_DIR}/logs/hook.log"
+}
+
+# Replace $1 with the contents of stdin in one step; keeps $1 if stdin is empty.
+write_atomic() {
+  local tmp
+  tmp="$(mktemp "${1}.XXXXXX" 2>/dev/null)" || return 1
+  if cat >"$tmp" && [ -s "$tmp" ] && mv -f "$tmp" "$1"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# $1 as one single-quoted shell word.
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+session_start() {
+  local source_name="" pin=""
+
+  if command -v jq >/dev/null 2>&1; then
+    source_name="$(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null)"
+    pin="$(printf '%s' "$INPUT" | jq -c --arg at "$NOW" '
+      select((.session_id | type) == "string" and .session_id != "")
+      | {session_id, transcript_path: (.transcript_path // ""), source: (.source // ""), at: $at}
+    ' 2>/dev/null)"
+    if [ -n "$pin" ]; then
+      printf '%s\n' "$pin" | write_atomic "${RUN_DIR}/session.json"
+    fi
+  fi
+
+  # Only the values Claude Code documents; anything else stays out of the log.
+  case "$source_name" in
+    startup | resume | clear | compact) ;;
+    *) source_name="unknown" ;;
+  esac
+
+  if [ -f "$PERSONALITY_FILE" ]; then
+    hooklog "source=${source_name} action=inject"
+    echo "=== BOT IDENTITY ==="
+    echo ""
+    cat "$PERSONALITY_FILE"
+    echo ""
+    echo "=== END BOT IDENTITY ==="
+    echo ""
+  elif [ "$source_name" = "startup" ]; then
+    hooklog "source=${source_name} action=first-run"
+    cat <<INTERVIEW
+=== FIRST-RUN SETUP ===
+This is your FIRST session — you don't have a personality configured yet.
+
+Your first task: ask the user to describe who you should be. Ask something like:
+"Hey! I'm brand new and don't have a personality yet. Can you describe who I should be? Tell me about my role, expertise, tone, and any preferences."
+
+Once the user describes you, create a well-structured identity document and save it to:
+${PERSONALITY_FILE}
+
+The identity file should include:
+- Who you are (role, name, expertise)
+- Communication style (tone, verbosity, formality)
+- Domain knowledge (technologies, projects, context)
+- Behavioral guidelines (what to do and not do)
+
+After saving, confirm to the user and then continue the session in character.
+=== END FIRST-RUN SETUP ===
+
+INTERVIEW
+  else
+    hooklog "source=${source_name} action=instructions"
+  fi
+
+  cat <<INSTRUCTIONS
+=== SESSION INSTRUCTIONS ===
+You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.
+If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
+The sentinel ends the session a few seconds later. Do not run anything else after that.
+=== END SESSION INSTRUCTIONS ===
+INSTRUCTIONS
+}
+
+# stopped-at arms the daemon's idle timeout, so it exists only when the input
+# positively shows nothing is still pending. Otherwise it is removed.
+stop() {
+  if printf '%s' "$INPUT" | jq -es '
+      length == 1 and (.[0] | type == "object"
+        and ((.background_tasks // []) | length) == 0
+        and ((.session_crons // []) | length) == 0)
+    ' >/dev/null 2>&1; then
+    touch "${RUN_DIR}/stopped-at" 2>/dev/null
+  else
+    rm -f "${RUN_DIR}/stopped-at" 2>/dev/null
+  fi
+}
+
+stop_failure() {
+  local LC_ALL=C
+  local re='^[a-z_]{1,64}$'
+  [[ "$TYPE" =~ $re ]] || return 0
+  printf '{"error_type":"%s","at":"%s"}\n' "$TYPE" "$NOW" | write_atomic "${RUN_DIR}/failure.json"
+  touch "${RUN_DIR}/stopped-at" 2>/dev/null
+  hooklog "type=${TYPE} action=record"
+}
+
+case "$EVENT" in
+  session-start) session_start ;;
+  stop) stop ;;
+  stop-failure) stop_failure ;;
+esac
+
+exit 0

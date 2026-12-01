@@ -46,8 +46,7 @@ chmod 700 "${SENTINEL_DIR}"
 
 # ── Copy sentinel files ─────────────────────────────────────────────────────
 cp "${PLUGIN_ROOT}/sentinel/sentinel.ts" "${SENTINEL_DIR}/sentinel.ts"
-cp "${PLUGIN_ROOT}/sentinel/sentinel-lock.sh" "${SENTINEL_DIR}/sentinel-lock.sh"
-chmod +x "${SENTINEL_DIR}/sentinel-lock.sh"
+cp "${PLUGIN_ROOT}/sentinel/runtime-files.txt" "${SENTINEL_DIR}/runtime-files.txt"
 
 # Copy package.json and the lockfile for dependencies
 cp "${PLUGIN_ROOT}/package.json" "${SENTINEL_DIR}/package.json"
@@ -63,8 +62,8 @@ chmod +x "${SENTINEL_DIR}/discord-approve.sh"
 cp "${PLUGIN_ROOT}/scripts/add-bot.sh" "${SENTINEL_DIR}/add-bot"
 cp "${PLUGIN_ROOT}/scripts/remove-bot.sh" "${SENTINEL_DIR}/remove-bot"
 cp "${PLUGIN_ROOT}/scripts/uninstall-daemon.sh" "${SENTINEL_DIR}/uninstall"
-cp "${PLUGIN_ROOT}/scripts/session-start-hook.sh" "${SENTINEL_DIR}/session-start-hook.sh"
-chmod +x "${SENTINEL_DIR}/add-bot" "${SENTINEL_DIR}/remove-bot" "${SENTINEL_DIR}/uninstall" "${SENTINEL_DIR}/session-start-hook.sh"
+cp "${PLUGIN_ROOT}/scripts/bot-hook.sh" "${SENTINEL_DIR}/bot-hook.sh"
+chmod +x "${SENTINEL_DIR}/add-bot" "${SENTINEL_DIR}/remove-bot" "${SENTINEL_DIR}/uninstall" "${SENTINEL_DIR}/bot-hook.sh"
 
 # ── Initialize bots.json if it doesn't exist ────────────────────────────────
 if [ ! -f "${SENTINEL_DIR}/bots.json" ]; then

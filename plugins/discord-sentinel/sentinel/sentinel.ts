@@ -126,6 +126,7 @@ export interface BotState {
   pendingWake?: WakeMessage  // The waking DM, kept until the session is ready
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
+  skippedKills?: number  // Kills in a row put off because screens could not be listed
   sessionPid?: number  // For status.json
   sessionId?: string  // From this session's pin, for status.json
 }
@@ -145,6 +146,7 @@ function resetSessionState(state: BotState) {
   state.pendingWake = undefined
   state.screenMisses = 0
   state.tickCount = 0
+  state.skippedKills = 0
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -1662,6 +1664,7 @@ async function disconnectBot(botName: string, state: BotState): Promise<void> {
 // ── Lock monitoring ────────────────────────────────────────────────────────────
 const MONITOR_INTERVAL_MS = 3000
 const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
+const SKIPPED_KILL_LOG_EVERY = 100  // ~5 minutes of ticks
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
 const ALWAYS_SENT = ['died_before_ready', 'trust_prompt']  // They answer a wake the owner just sent
 
@@ -1744,6 +1747,7 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     state.tickCount = (state.tickCount ?? 0) + 1
     const ids = state.tickCount % SCREEN_CHECK_TICKS === 0 ? io.listScreenIds() : null
     if (ids) {
+      state.skippedKills = 0
       const id = ids.find(id => listsScreen([id], botName))
       state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
       if (id) screen = classifyScreen(io.captureScreen(id))
@@ -1867,11 +1871,17 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       if (kill) {
         const ids = io.listScreenIds()
         if (!ids) {
-          // Cannot tell, so touch nothing. A kill the screen called for needs
+          // A listing that keeps failing must not go unnoticed.
+          state.skippedKills = (state.skippedKills ?? 0) + 1
+          if (state.skippedKills === 1 || state.skippedKills % SKIPPED_KILL_LOG_EVERY === 0) {
+            log(`[${botName}] Cannot list screen sessions — not ending ${botName} (${kill}) yet`)
+          }
+          // Cannot tell, so otherwise touch nothing. A kill the screen called for needs
           // the screen read again, which the next tick then does.
           if (input.screen) state.tickCount = (state.tickCount ?? 1) - 1
           return
         }
+        state.skippedKills = 0
         screenIsGone = !listsScreen(ids, botName)
         if (kill === 'stale-screen' && !screenIsGone) {
           state.screenMisses = 0

@@ -1236,6 +1236,31 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       expect(state).toMatchObject({ expectReady: false, pendingWake: undefined })
     })
 
+    test('says it is waiting: at the first skip and every hundredth in a row', async () => {
+      const state = launched()
+      const line = `Cannot list screen sessions — not ending ${name} (sleep) yet`
+      const count = () => logged().split(line).length - 1
+      const before = count()  // the log is shared with earlier tests
+      put('sleep')
+      listing = null
+      await ticks(state)
+      expect(count() - before).toBe(1)
+      await ticks(state, 98)
+      expect(count() - before).toBe(1)
+      await ticks(state)
+      expect(count() - before).toBe(2)
+      await ticks(state, 100)
+      expect(count() - before).toBe(3)
+      // A listing that works ends the run: the next failure is a first one again.
+      rmSync(join(run(), 'sleep'))
+      listing = [`124.claude-${name}`]
+      await ticks(state, 5)
+      put('sleep')
+      listing = null
+      await ticks(state)
+      expect(count() - before).toBe(4)
+    })
+
     // The screen is only captured every fifth tick, so a skipped kill must not
     // wait for the next one.
     test('looks at the screen again at once after skipping a kill it called for', async () => {

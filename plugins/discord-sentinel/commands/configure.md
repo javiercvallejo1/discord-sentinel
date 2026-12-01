@@ -1,12 +1,28 @@
 ---
 name: configure
 description: Reconfigure Discord Sentinel settings — owner ID, default project, bot personalities, approval hook, or session options
-allowed-tools: Read
+allowed-tools: Read(~/.claude/discord-sentinel/personalities/**)
 ---
 
 # Configure Discord Sentinel
 
-Help the user reconfigure their sentinel setup. Ask what they want to change:
+Help the user reconfigure their sentinel setup.
+
+`bots.json` holds the bot tokens. Never open it with Read or `cat`.
+
+## Show the current values
+
+Before asking anything, run exactly this:
+```bash
+~/.claude/discord-sentinel/doctor --status
+```
+If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, the sentinel is not set up: point to `/install` and stop.
+
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. An empty or null `owner_id` means every DM is ignored.
+
+## Choose what to change
+
+Ask what they want to change:
 
 1. **Owner ID** — update `_config.owner_id` in bots.json
 2. **Default project** — update `_config.default_project` in bots.json
@@ -25,7 +41,7 @@ For personality changes, read the current personality file, ask what to change, 
 
 ## Editing bots.json
 
-`bots.json` holds the bot tokens. Never open it with Read or `cat`. To see the registered bots and their current model, effort, permission mode and project, run `~/.claude/discord-sentinel/doctor --status`; confirm the bot is listed before editing it, because a misspelled name would create a new entry.
+Confirm the bot is listed in `bots` before editing it, because a misspelled name would create a new entry.
 
 Edit with `jq` through a temp file beside it, written under `umask 077`; never through `/tmp`. The sentinel hot-reloads the file.
 
@@ -40,3 +56,7 @@ cd ~/.claude/discord-sentinel
 # Global settings (owner_id, default_project)
 ( umask 077; jq --arg value "<value>" '._config.owner_id = $value' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
 ```
+
+## Confirm the change
+
+After each edit, run `~/.claude/discord-sentinel/doctor --status` again and show the new value of what changed. If it is not what was intended, say so. A personality edit does not appear there: show the saved file's changes instead.

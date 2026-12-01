@@ -50,7 +50,17 @@ If the daemon reports a version **newer** than the target, say so and skip Step 
 
 ## Step 4: Reinstall if it did not sync
 
-Only if Step 3 ended without the target version and `fresh=true`. Tell the user, then run the installer, which stops the service, copies the files and starts it again:
+Only if Step 3 ended without the target version and `fresh=true`. First see why, from the daemon log:
+```bash
+find ~/.claude/discord-sentinel/logs -name 'sentinel-????-??-??.log' 2>/dev/null | sort | tail -n 2 |
+  while read -r f; do grep 'Auto-sync' "$f"; done | tail -n 5 |
+  sed -E 's/[A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/[redacted token]/g'
+```
+Judge by recent lines about the target version:
+- `not installed` (installing dependencies or the new daemon's self-check failed) or `Auto-sync failed`: **do not run the installer**, which would deploy that version without the check. The previous version keeps running and the daemon retries in an hour. Report the line, point to `/sentinel logs`, and go to Step 5.
+- `restart waiting for <bot> to finish waking`: the update is deployed and the restart is waiting for that bot to answer. Do not reinstall; tell the user to run `/update` again shortly, and go to Step 5.
+
+Otherwise (a daemon older than 2.0, a stopped daemon, or no explanation), tell the user, then run the installer, which copies the files and restarts the service:
 ```bash
 bash "<installPath>/scripts/install-daemon.sh" "<installPath>"
 ```
@@ -62,6 +72,8 @@ If it fails, show the error and continue to Step 5. Otherwise check the status f
 ~/.claude/discord-sentinel/doctor
 ```
 Explain any `WARN` or `FAIL` line. If the file does not exist, the 2.0 files were not deployed: say so.
+
+If the `service` line says the unit ends bot sessions whenever the daemon restarts (Linux), the daemon updated itself but the service unit is still the old one. Unless Step 4 told you not to run the installer, tell the user, run the installer command from Step 4 once to rewrite the unit, and run the doctor again.
 
 ## Report
 

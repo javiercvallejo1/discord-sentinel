@@ -12,6 +12,7 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [Updating](#updating)
 - [Upgrading from 1.x](#upgrading-from-1x)
 - [Uninstall](#uninstall)
+- [A second install](#a-second-install)
 
 ## Quickstart
 
@@ -65,10 +66,10 @@ To find your user ID: in Discord, enable **User Settings** > **Advanced** > **De
 ### 4. Add a bot and DM it
 
 ```
-/add-bot agent-1 <token>
+/add-bot agent-1
 ```
 
-You choose a [trusted project folder](#trusting-the-project-folder), describe the bot's personality, and optionally enable the approval hook. Then DM the bot. It wakes up and answers that message.
+You paste the bot's token when asked, choose a [trusted project folder](#trusting-the-project-folder), describe the bot's personality, and optionally enable the approval hook. Then DM the bot. It wakes up and answers that message.
 
 ## How a session lives
 
@@ -77,8 +78,8 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> Waking: owner DM
     Waking --> Active: session reports ready
-    Waking --> Idle: launch fails or trust prompt
-    Active --> Idle: /sleep, idle timeout, hard timeout, session exit, stuck prompt
+    Waking --> Idle: launch fails, session exits or trust prompt
+    Active --> Idle: /sleep, timeout, session exit, usage-limit prompt, authentication or account failure
 ```
 
 | State | What you see |
@@ -86,9 +87,11 @@ stateDiagram-v2
 | Idle | The bot shows an idle status, "Watching Idle — *project* — DM to start". |
 | Waking | The bot replies that it is waking, then connects as the Claude session. Your message is passed to the session, so don't retype it. |
 | Active | You chat with Claude in the DM. The first reply answers the message that woke it. |
-| Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds. The daemon also ends it on a timeout or a stuck prompt, and notices when it exits on its own. |
+| Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds. The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
 
-The next DM resumes the same conversation. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default) or cannot be resumed, the bot starts a fresh one.
+**A wake is not lost silently.** If the session exits before answering, the bot tells you. If you DM again within 15 seconds of the previous wake, it asks you to resend in a moment. Every failed turn is reported (repeats in quick succession are held back).
+
+The next DM resumes the same conversation. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too.
 
 The daemon also DMs you when it starts, when it updates itself, and when a session [needs attention](#messages-the-bot-sends-you).
 
@@ -107,7 +110,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `_config.owner_id` | string | empty | Your Discord user ID; while it is empty, every DM is ignored. |
+| `_config.owner_id` | string | empty | Your Discord user ID, in quotes; while it is empty or not a string, every DM is ignored. |
 | `_config.default_project` | string | `~/Documents` | Project folder for bots without their own `project`. |
 | `token` | string | required | The bot's Discord token. |
 | `label` | string | required | Display name used in the daemon's messages; `/add-bot` sets it to the bot name. |
@@ -115,12 +118,14 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `model` | string | your Claude Code default | Passed to `claude --model`. |
 | `effort` | string | your Claude Code default | Passed to `claude --effort`: `low`, `medium`, `high`, `xhigh` or `max`. |
 | `permission_mode` | string | `bypass` | `bypass`, `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan`; see [Permissions](#permissions-and-security). An unrecognised value is treated as `manual`. |
-| `idle_timeout_minutes` | number | `0` (off) | Ends the session after this many minutes with no activity. |
+| `idle_timeout_minutes` | number | `0` (off) | Ends the session this many minutes after a turn ends with nothing still running, if nothing else happens. |
 | `timeout_hours` | number | `0` (off) | Ends the session this many hours after it started, busy or not. |
 | `approval_channel` | string | unset (off) | ID of your DM channel with the bot; turns on the [approval hook](#approval-hook). |
-| `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. |
+| `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. See the limit below. |
 
-The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes.
+The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
+
+The usage-limit recovery acts only when the prompt shows on two consecutive screen checks with no activity in between. A session in one long, silent tool call whose screen happens to show the prompt's two phrases can still be ended; `auto_recover_rate_limit: false` turns the recovery off.
 
 ## Commands
 
@@ -129,23 +134,23 @@ Run these inside Claude Code.
 | Command | What it does |
 |---|---|
 | `/install` | Set up the daemon and your owner ID. |
-| `/add-bot [name] [token]` | Register a bot, its personality and approval hook. |
+| `/add-bot [name]` | Register a bot, its personality and approval hook. |
 | `/remove-bot <name>` | Unregister a bot and end its session. |
 | `/bots` | Table of bots: status, session and settings. |
-| `/configure` | Show and change settings and personalities. |
+| `/configure` | Show and change settings and personalities, or replace a bot's token. |
 | `/sentinel start\|stop\|status\|logs` | Manage the daemon. |
 | `/doctor [--online]` | Check the install and explain problems; `--online` also validates tokens with Discord. |
-| `/update` | Update the plugin and the daemon. |
+| `/update` | Update the plugin, the daemon and, if needed, the service unit. |
 
 `/sleep` is different: send it **to the bot in Discord** to end its session.
 
 ## Permissions and security
 
-- **Only you can wake a bot.** DMs from anyone other than `owner_id` are ignored, as are server channels and other bots. During a session, the Discord channel plugin's allowlist, created with only your ID, decides who can talk to it.
+- **Only you can wake a bot.** DMs from anyone other than `owner_id` are ignored, as are server channels and other bots. During a session, the Discord channel plugin's allowlist, which the daemon creates with your ID, decides who can talk to it.
 - **The default is full access.** `permission_mode` defaults to `bypass`, which runs Claude Code with `--dangerously-skip-permissions`: a bot can do anything your account can do, in that project and beyond it. Protect your Discord account accordingly.
 - **Other modes ask you.** With `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan`, the session runs in that Claude Code permission mode, and permission prompts reach your DM as **Allow / Deny** buttons through the official Discord channel plugin. This needs Claude Code 2.1.234 or later.
 - **Tokens** are stored in `bots.json` (mode 0600) and copied into each bot's channel `.env` and spawn script, readable only by you. The daemon redacts them from its logs.
-- **Nothing secret on command lines.** The daemon and the approval hook never put the text of your DMs or your bot tokens on a command line, where other users of the machine could read them.
+- **Nothing secret on command lines.** The text of your DMs and your bot tokens are never passed on a command line, where other users of the machine could read them (the `add-bot` script still accepts a token as an argument if you type it that way yourself). A token you paste into the chat is part of that conversation's transcript.
 - **No global hooks.** The plugin attaches hooks only to the sessions the daemon starts. It runs nothing in your other Claude Code sessions.
 
 ### Approval hook
@@ -171,14 +176,23 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 
 | The message says | What to do |
 |---|---|
-| Blocked by the workspace-trust prompt | [Trust the folder](#trusting-the-project-folder), then DM the bot again. |
-| Authentication failure (session ended) | DM again. If it repeats, run `claude` in a terminal and log in. |
+| Waking… I'll answer your message | Nothing; wait. |
+| Still settling from its last session | Send your message again in a few seconds. |
+| Exited before answering your message | Run `/doctor`, then DM the bot again. |
+| Blocked by the workspace-trust prompt (session ended) | [Trust the folder](#trusting-the-project-folder), then DM the bot again. |
+| Started 2 minutes ago but not ready | Look at the session; it may be waiting on a prompt. |
 | Stuck on the usage-limit prompt (session ended) | DM after the limit resets; the conversation resumes. |
 | A turn failed because of the usage limit (session still up) | DM again after the limit resets. |
+| Authentication failure (session ended) | DM again. If it repeats, run `claude` in a terminal and log in. |
+| Claude rejected the account (session ended) | Check your Claude account, then DM again. |
 | Billing error | Check your plan or API credits. |
 | Model not found | Fix `model` in `/configure`; it applies from the next session. |
-| Started 2 minutes ago but not ready | Look at the session; it may be waiting on a prompt. |
-| Could not install dependencies for an update | Run `/doctor`; the previous version keeps running. |
+| A turn failed, with the error type (session still up) | Send your message again. |
+| Sentinel started, managing N bots | Nothing: the daemon started or restarted. |
+| Updated to a version, restarting | Nothing. |
+| Could not update to a version | Run `/doctor`; the previous version keeps running. |
+| Could not reinstall its dependencies | Run `/doctor`. |
+| Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |
 
 ### Look at a session
 
@@ -218,9 +232,9 @@ If a bot hits the prompt anyway, the daemon ends the session and DMs you.
 /update
 ```
 
-It refreshes the plugin, waits for the daemon to update itself from it (about a minute), reinstalls the daemon only if that does not happen, and runs the doctor. Restart Claude Code afterwards to load new commands. Your bots and personalities are kept.
+It refreshes the plugin, waits for the daemon to update itself from it (about a minute), reinstalls the daemon if that does not happen (unless the new version was rejected), and runs the doctor, rewriting an old service unit if the doctor asks. Restart Claude Code afterwards to load new commands. Your bots and personalities are kept.
 
-The daemon also updates itself whenever it finds a newer installed version of the plugin.
+The daemon also updates itself whenever it finds a newer installed version of the plugin. It installs dependencies first and checks that the new daemon loads before replacing itself; if either fails, the previous version keeps running, you get a DM, and it retries in an hour. A restart waits while a bot is waking.
 
 ## Upgrading from 1.x
 
@@ -231,7 +245,9 @@ claude plugin marketplace update discord-sentinel
 claude plugin update discord-sentinel@discord-sentinel
 ```
 
-Run `/doctor` afterwards. If it reports a token in a log file, reset that bot's token in the Developer Portal, save the new one in `bots.json`, and delete the file.
+Run `/doctor` afterwards. If it reports a token in a log file, reset that bot's token in the Developer Portal, store the new one with `/configure`, and delete the file.
+
+On Linux, run `/update` even if the daemon has already updated itself: the 1.x service unit ends running bot sessions whenever the daemon restarts, and `/update` rewrites it.
 
 What changes:
 
@@ -240,6 +256,7 @@ What changes:
 - The plugin no longer installs global hooks.
 - `sentinel-lock.sh` and the SessionStart hook are gone. Starting a bot session by hand, outside the daemon, is no longer supported.
 - `/sleep` still works.
+- `owner_id` must be a quoted string in `bots.json`.
 - Daily daemon logs older than 30 days are deleted.
 
 See the [changelog](CHANGELOG.md) for everything else.
@@ -247,7 +264,7 @@ See the [changelog](CHANGELOG.md) for everything else.
 ## Uninstall
 
 ```bash
-~/.claude/discord-sentinel/uninstall                      # service, daemon and running sessions
+~/.claude/discord-sentinel/uninstall                      # service, daemon files and running sessions
 claude plugin uninstall discord-sentinel
 claude plugin marketplace remove discord-sentinel
 ```
@@ -258,6 +275,10 @@ Your bot data is kept. To delete it too, including stored tokens:
 rm -rf ~/.claude/discord-sentinel
 rm -rf ~/.claude/channels/discord-*
 ```
+
+## A second install
+
+To try a version beside your live one, set `SENTINEL_DIR` to another folder and `SENTINEL_SKIP_SERVICE=1` when running `scripts/install-daemon.sh`; a second folder cannot be installed as a service. You start that daemon yourself (add `SENTINEL_DISABLE_AUTOSYNC=1` to keep it on the version you installed), and its uninstall and doctor leave the service alone. Register each bot in only one install: channel folders and `screen` session names are shared by the whole machine.
 
 ## Contributing
 

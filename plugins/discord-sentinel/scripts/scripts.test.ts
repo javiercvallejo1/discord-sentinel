@@ -367,6 +367,66 @@ describe('the ready marker', () => {
   })
 })
 
+describe('the turn-ended marker', () => {
+  const marker = () => join(runDir(), 'turn-ended')
+  const idle = { background_tasks: [], session_crons: [] }
+  const events = [['stop', BOT], ['stop-failure', BOT, 'rate_limit']]
+
+  for (const args of events) {
+    test(`${args[0]} leaves an empty private file and moves its mtime on`, () => {
+      expect(runHook(args, idle).code).toBe(0)
+      expect(readFileSync(marker(), 'utf8')).toBe('')
+      expect(mode(marker())).toBe(0o600)
+      const old = new Date('2020-01-01T00:00:00Z')
+      utimesSync(marker(), old, old)
+      runHook(args, idle)
+      expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    })
+
+    for (const [name, input] of [['malformed', 'not json {'], ['empty', '']]) {
+      test(`${args[0]} writes it when stdin is ${name}`, () => {
+        runHook(args, input)
+        expect(existsSync(marker())).toBe(true)
+      })
+    }
+
+    test(`${args[0]} writes it without jq`, () => {
+      expect(runHook(args, idle, { path: pathWithoutJq() }).code).toBe(0)
+      expect(existsSync(marker())).toBe(true)
+    })
+  }
+
+  for (const [name, input] of [
+    ['background tasks', { ...idle, background_tasks: [{ id: 'b' }] }],
+    ['session crons', { ...idle, session_crons: [{ id: 'c' }] }],
+  ] as const) {
+    test(`stop with ${name} writes it and no stopped-at`, () => {
+      runHook(['stop', BOT], input)
+      expect(readdirSync(runDir())).toEqual(['turn-ended'])
+    })
+  }
+
+  test('stop-failure writes it even for a type it does not record', () => {
+    runHook(['stop-failure', BOT, 'Not A Type'], {})
+    expect(readdirSync(runDir())).toEqual(['turn-ended'])
+  })
+
+  test('stop writes it before jq reads the input', () => {
+    const bin = join(outer, 'jq-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'jq'),
+      `#!/bin/bash\n[ -e '${marker()}' ] && echo yes >>'${join(outer, 'seen')}' || echo no >>'${join(outer, 'seen')}'\nexit 1\n`,
+      { mode: 0o755 })
+    runHook(['stop', BOT], idle, { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toBe('yes\n')
+  })
+
+  test('session-start never writes it', () => {
+    runHook(['session-start', BOT], startInput('startup'))
+    expect(existsSync(marker())).toBe(false)
+  })
+})
+
 describe('bot-hook.sh stop-failure', () => {
   test('writes failure.json and touches stopped-at', () => {
     const r = runHook(['stop-failure', BOT, 'rate_limit'], { session_id: SESSION_ID })
@@ -379,7 +439,7 @@ describe('bot-hook.sh stop-failure', () => {
     expect(failure.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
     expect(mode(file)).toBe(0o600)
     expect(mode(join(runDir(), 'stopped-at'))).toBe(0o600)
-    expect(readdirSync(runDir()).sort()).toEqual(['failure.json', 'stopped-at'])
+    expect(readdirSync(runDir()).sort()).toEqual(['failure.json', 'stopped-at', 'turn-ended'])
     expect(hookLog()).toContain('hook=stop-failure bot=test-agent type=rate_limit action=record')
   })
 

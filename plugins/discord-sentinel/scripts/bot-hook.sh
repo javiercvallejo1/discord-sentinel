@@ -183,9 +183,14 @@ stop_failure() {
     turn_ended
     return 0
   fi
-  # The failure goes first: the daemon must never see the turn as ended without it.
-  printf '{"error_type":"%s","at":"%s"}\n' "$TYPE" "$NOW" | write_atomic "${RUN_DIR}/failure.json"
-  turn_ended
+  # The failure goes first: the daemon must never see the turn as ended without
+  # it. turn-ended then takes the same mtime, which marks this turn as the failed
+  # one; a later clean stop is newer than the failure.
+  if printf '{"error_type":"%s","at":"%s"}\n' "$TYPE" "$NOW" | write_atomic "${RUN_DIR}/failure.json"; then
+    touch -r "${RUN_DIR}/failure.json" "${RUN_DIR}/turn-ended" 2>/dev/null
+  else
+    turn_ended
+  fi
   touch "${RUN_DIR}/stopped-at" 2>/dev/null
   hooklog "type=${TYPE} action=record"
 }

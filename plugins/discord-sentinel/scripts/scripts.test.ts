@@ -425,6 +425,55 @@ exec '${Bun.which('touch')}' "$@"
     expect(readFileSync(join(outer, 'seen'), 'utf8')).toBe('recorded\n')
   })
 
+  // The daemon tells a failed turn from a clean one by comparing the two mtimes:
+  // failure.json at least as new as turn-ended means the last turn failed.
+  const failureFile = () => join(runDir(), 'failure.json')
+  const mtimeNs = (p: string) => statSync(p, { bigint: true }).mtimeNs
+  const fail = (path?: string) => runHook(['stop-failure', BOT, 'rate_limit'], {}, { path })
+  const old = new Date('2020-01-01T00:00:00Z')
+
+  test('a failed turn leaves both files with exactly the same mtime', () => {
+    fail()
+    expect(mtimeNs(marker())).toBe(mtimeNs(failureFile()))
+    expect(mode(marker())).toBe(0o600)
+  })
+
+  test('a later clean stop is strictly newer than the failure', async () => {
+    fail()
+    const failed = mtimeNs(failureFile())
+    await Bun.sleep(20)
+    runHook(['stop', BOT], idle)
+    expect(mtimeNs(failureFile())).toBe(failed)
+    expect(mtimeNs(marker())).toBeGreaterThan(failed)
+  })
+
+  test('a second failed turn moves both together', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    fail()
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(mtimeNs(marker())).toBe(mtimeNs(failureFile()))
+  })
+
+  test('an unrecorded failure type gets the current time, not an earlier failure\'s', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    runHook(['stop-failure', BOT, 'Not A Type'], {})
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(statSync(failureFile()).mtimeMs).toBe(old.getTime())
+  })
+
+  test('a failure that cannot be written gets the current time too', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    const bin = join(outer, 'no-mktemp')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'mktemp'), '#!/bin/bash\nexit 1\n', { mode: 0o755 })
+    expect(fail(`${bin}:${process.env.PATH}`).code).toBe(0)
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(statSync(failureFile()).mtimeMs).toBe(old.getTime())
+  })
+
   test('stop writes it before jq reads the input', () => {
     const bin = join(outer, 'jq-spy')
     mkdirSync(bin)

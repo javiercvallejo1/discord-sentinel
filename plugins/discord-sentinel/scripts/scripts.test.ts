@@ -182,6 +182,17 @@ describe('bot-hook.sh session-start', () => {
     })
   }
 
+  for (const [name, transcript] of [['missing', undefined], ['empty', ''], ['a number', 5], ['null', null]] as const) {
+    test(`a ${name} transcript_path leaves the previous pin alone`, () => {
+      runHook(['session-start', BOT], startInput('startup'))
+      const before = readFileSync(join(runDir(), 'session.json'), 'utf8')
+      const r = runHook(['session-start', BOT], { session_id: 'other', source: 'resume', transcript_path: transcript })
+      expect(r.code).toBe(0)
+      expect(readFileSync(join(runDir(), 'session.json'), 'utf8')).toBe(before)
+      expect(readdirSync(runDir())).toEqual(['session.json'])
+    })
+  }
+
   test('without jq it still prints identity and instructions', () => {
     writePersonality()
     const r = runHook(['session-start', BOT], startInput('resume'), { path: pathWithoutJq() })
@@ -297,6 +308,7 @@ const APPROVED = JSON.stringify([{ id: USER }])
 // Records every call and answers from the environment, by kind of request.
 const FAKE_CURL = `#!/bin/bash
 printf 'CALL %s\\n' "$*" >>"$FAKE_CURL_LOG"
+case "$*" in *"--config -"*) cat >>"$FAKE_CURL_LOG.stdin" ;; esac
 case "$*" in
   *"-X POST"*) printf '%s' "$FAKE_SEND"; exit "\${FAKE_SEND_EXIT:-0}" ;;
   *"-X PUT"* | *"-X PATCH"*) exit "\${FAKE_EDIT_EXIT:-0}" ;;
@@ -318,6 +330,7 @@ describe('discord-approve.sh', () => {
     writeFileSync(join(fakeBin, 'curl'), FAKE_CURL, { mode: 0o755 })
     const log = join(outer, 'curl.log')
     rmSync(log, { force: true })
+    rmSync(`${log}.stdin`, { force: true })
     const r = Bun.spawnSync([script], {
       stdin: Buffer.from(typeof stdin === 'string' ? stdin : JSON.stringify(stdin)),
       env: {
@@ -338,12 +351,60 @@ describe('discord-approve.sh', () => {
       timeout: 15_000, // a hang guard, well above the ~3 s the slowest case needs
     })
     const calls = existsSync(log) ? readFileSync(log, 'utf8').split(/^CALL /m).filter(Boolean) : []
-    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString(), calls }
+    const curlStdin = existsSync(`${log}.stdin`) ? readFileSync(`${log}.stdin`, 'utf8') : ''
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString(), calls, curlStdin }
   }
 
   const bash = (command: string) => ({ tool_name: 'Bash', tool_input: { command } })
   const sent = (calls: string[]) => calls.filter(c => c.includes('-X POST'))
   const PUSH = bash('git push origin main')
+
+  for (const [name, env] of [['approved', {}], ['timed out', { FAKE_UP: '[]' }]] as const) {
+    test(`every request carries the token on stdin, never as an argument (${name})`, () => {
+      const r = runApprove(PUSH, env)
+      // send, two reactions, at least one poll, final edit
+      expect(r.calls.length).toBeGreaterThanOrEqual(5)
+      for (const call of r.calls) {
+        expect(call).not.toContain('test-token')
+        expect(call).toContain('--config -')
+        expect(call).toContain('--max-time 10')
+      }
+      expect(r.curlStdin).toBe('header = "Authorization: Bot test-token"\n'.repeat(r.calls.length))
+    })
+  }
+
+  for (const token of ['a b', 'a"b', 'a\\b', 'a\nurl = "http://x"']) {
+    test(`blocks without a request on the malformed token ${JSON.stringify(token)}`, () => {
+      const r = runApprove(PUSH, { DISCORD_APPROVE_BOT_TOKEN: token })
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('token')
+      expect(r.calls).toEqual([])
+    })
+  }
+
+  test('the request names the keyword that matched', () => {
+    const body = sent(runApprove(bash('psql -c "Drop Table users"')).calls)[0]
+    expect(body).toContain('**Matched:** `Drop Table`')
+    expect(body).not.toContain('characters')
+  })
+
+  test('the request for a file names the keyword that matched', () => {
+    const body = sent(runApprove({ tool_name: 'Edit', tool_input: { file_path: '/p/.env' } }).calls)[0]
+    expect(body).toContain('**Matched:** `.env`')
+  })
+
+  test('a cut command says its full length and why it was flagged', () => {
+    const command = `echo ${'a'.repeat(600)}; git push`
+    const body = sent(runApprove(bash(command)).calls)[0]
+    expect(body).toContain('**Matched:** `git push`')
+    expect(body).toContain(`showing the first 500 of ${command.length} characters`)
+    expect(body).not.toContain('a'.repeat(501))
+  })
+
+  test('a command of exactly 500 characters is not reported as cut', () => {
+    const command = `git push ${'a'.repeat(491)}`
+    expect(sent(runApprove(bash(command)).calls)[0]).not.toContain('showing the first')
+  })
 
   test('blocks when the send returns no message id', () => {
     const r = runApprove(PUSH, { FAKE_SEND: '{}' })
@@ -817,6 +878,7 @@ describe('doctor.sh', () => {
     copyFileSync(join(import.meta.dir, 'doctor.sh'), inTarget('doctor'))
     chmodSync(inTarget('doctor'), 0o755)
     put(inTarget('package.json'), '{"version":"2.0.0"}')
+    put(inTarget('sentinel.ts'), '')
     for (const tool of ['claude', 'launchctl', 'systemctl']) {
       fake(tool, `echo "${tool} $*" >>'${sibling('tripped.log')}'`)
     }
@@ -1109,7 +1171,8 @@ describe('doctor.sh', () => {
         expect(args).toContain('--max-time 10')
         // The token travels on stdin, not on the command line.
         expect(args).not.toContain(TOKEN)
-        expect(readFileSync(sibling('curl.stdin'), 'utf8')).toBe(`Authorization: Bot ${TOKEN}\n`)
+        expect(args).toContain('--config -')
+        expect(readFileSync(sibling('curl.stdin'), 'utf8')).toBe(`header = "Authorization: Bot ${TOKEN}"\n`)
       })
     }
 
@@ -1291,6 +1354,86 @@ describe('add-bot.sh and remove-bot.sh', () => {
     })
   }
 
+  /** A jq that records its arguments and then does the real work. */
+  const spyJq = () => {
+    writeFileSync(join(fakes, 'jq'),
+      `#!/bin/bash\nprintf '%s\\n' "$*" >>'${join(outer, 'jq.args')}'\nexec '${Bun.which('jq')}' "$@"\n`, { mode: 0o755 })
+  }
+  const jqArgs = () => readFileSync(join(outer, 'jq.args'), 'utf8')
+  const tokenFile = (content: string) => {
+    const file = join(outer, 'token file')
+    writeFileSync(file, content, { mode: 0o600 })
+    return file
+  }
+
+  for (const [name, content] of [
+    ['a plain line', `${TOKEN}\n`], ['no final newline', TOKEN],
+    ['surrounding whitespace', `  \t${TOKEN} \r\nsecond line\n`],
+  ]) {
+    test(`add-bot --token-file reads ${name}, then deletes the file`, () => {
+      spyJq()
+      const file = tokenFile(content)
+      const project = join(outer, 'project')
+      const r = run('add-bot', ['test-agent', '--token-file', file, project, 'sonnet'])
+      expect(r.code).toBe(0)
+      expect(registry()['test-agent']).toEqual({ token: TOKEN, label: 'test-agent', project, model: 'sonnet' })
+      expect(existsSync(file)).toBe(false)
+      expect(jqArgs()).not.toContain(TOKEN)
+      expect(r.stdout + r.stderr).not.toContain(TOKEN)
+      expect(r.stdout + r.stderr).not.toContain('process list')
+      expect(mode(join(target, 'bots.json'))).toBe(0o600)
+    })
+  }
+
+  test('add-bot - reads the token from stdin', () => {
+    spyJq()
+    const r = run('add-bot', ['test-agent', '-', '', 'opus'], { stdin: `  ${TOKEN}  \n` })
+    expect(r.code).toBe(0)
+    expect(registry()['test-agent']).toEqual({ token: TOKEN, label: 'test-agent', model: 'opus' })
+    expect(jqArgs()).not.toContain(TOKEN)
+    expect(r.stdout + r.stderr).not.toContain('process list')
+  })
+
+  test('the positional token still works, with one note and nothing on jq\'s command line', () => {
+    spyJq()
+    const r = run('add-bot', ['test-agent', TOKEN])
+    expect(r.code).toBe(0)
+    expect(registry()['test-agent'].token).toBe(TOKEN)
+    const notes = (r.stdout + r.stderr).split('\n').filter(l => l.includes('process list'))
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toContain('--token-file')
+    expect(r.stdout + r.stderr).not.toContain(TOKEN)
+    expect(jqArgs()).not.toContain(TOKEN)
+  })
+
+  for (const [name, args, stdin] of [
+    ['an empty file', () => ['--token-file', tokenFile('')], ''],
+    ['a blank first line', () => ['--token-file', tokenFile(`  \n${TOKEN}\n`)], ''],
+    ['a missing file', () => ['--token-file', join(outer, 'nope')], ''],
+    ['no file name', () => ['--token-file'], ''],
+    ['empty stdin', () => ['-'], ''],
+    ['an empty argument', () => [''], ''],
+    ['an unknown option', () => ['--tokenfile', 'x'], ''],
+  ] as const) {
+    test(`add-bot refuses ${name}`, () => {
+      const r = run('add-bot', ['test-agent', ...args()], { stdin })
+      expect(r.code).not.toBe(0)
+      expect(registry()).toEqual({ _config: { owner_id: '1' } })
+    })
+  }
+
+  test('add-bot keeps the token file when the name is refused', () => {
+    const file = tokenFile(TOKEN)
+    expect(run('add-bot', ['../x', '--token-file', file]).code).not.toBe(0)
+    expect(existsSync(file)).toBe(true)
+  })
+
+  test('a relative SENTINEL_DIR is made absolute', () => {
+    const r = run('add-bot', ['test-agent', '-'], { stdin: TOKEN, env: { SENTINEL_DIR: 'install' } })
+    expect(r.code).toBe(0)
+    expect(registry()['test-agent'].token).toBe(TOKEN)
+  })
+
   const seed = () => {
     for (const bot of ['test-agent', 'test-agent-2']) {
       run('add-bot', [bot, TOKEN])
@@ -1341,5 +1484,88 @@ describe('add-bot.sh and remove-bot.sh', () => {
     expect(Object.keys(registry())).toEqual(['_config', 'test-agent'])
     expect(existsSync(join(target, 'keep'))).toBe(true)
     expect(existsSync(join(target, 'run', 'test-agent', 'session.json'))).toBe(true)
+  })
+})
+
+// ── which directory the scripts act on ──────────────────────────────────────
+
+// The functions are taken out of the scripts and called on their own: running the
+// scripts without SENTINEL_DIR or without the service switch is not allowed here.
+describe('script directory rules', () => {
+  const scriptText = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8')
+  const fn = (script: string, name: string) =>
+    scriptText(script).match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))?.[0] ?? ''
+  const bashRun = (code: string, args: string[], env: Record<string, string>) => {
+    const r = Bun.spawnSync(['/bin/bash', '-c', `set -euo pipefail\n${code}`, 'x', ...args],
+      { env: { PATH: process.env.PATH ?? '', ...env }, cwd: outer })
+    return { code: r.exitCode, stdout: r.stdout.toString().trimEnd(), stderr: r.stderr.toString() }
+  }
+
+  const SHARED = ['add-bot.sh', 'remove-bot.sh', 'uninstall-daemon.sh', 'doctor.sh']
+
+  test('the four scripts share one rule and use it', () => {
+    const bodies = SHARED.map(s => fn(s, 'resolve_sentinel_dir'))
+    expect(bodies[0]).not.toBe('')
+    expect(new Set(bodies).size).toBe(1)
+    for (const s of SHARED) {
+      expect(scriptText(s)).toMatch(/^ *SENTINEL_DIR="\$\(resolve_sentinel_dir /m)
+    }
+  })
+
+  for (const [name, envDir, deployed, wanted] of [
+    ['the environment wins', '/from/env', true, () => '/from/env'],
+    ['a relative value is made absolute', 'rel/dir', true, () => join(outer, 'rel/dir')],
+    ['a deployed copy uses its own directory', '', true, () => dir],
+    ['otherwise the default', '', false, () => join(outer, 'h/.claude/discord-sentinel')],
+  ] as const) {
+    test(`resolve_sentinel_dir: ${name}`, () => {
+      if (deployed) writeFileSync(join(dir, 'sentinel.ts'), '')
+      const env: Record<string, string> = { HOME: join(outer, 'h') }
+      if (envDir) env.SENTINEL_DIR = envDir
+      const r = bashRun(`${fn('doctor.sh', 'resolve_sentinel_dir')}\nresolve_sentinel_dir "$1"`, [dir], env)
+      expect(r.stdout).toBe(wanted())
+    })
+  }
+
+  const guard = (env: Record<string, string>) => bashRun(
+    `${fn('install-daemon.sh', 'resolve_path')}\n${fn('install-daemon.sh', 'check_install_dir')}\ncheck_install_dir "$1" "$2"`,
+    [env.TARGET, join(outer, 'h/.claude/discord-sentinel')], env)
+
+  test('install refuses a non-default directory while it would manage the service', () => {
+    const r = guard({ TARGET: join(outer, 'elsewhere') })
+    expect(r.code).not.toBe(0)
+    expect(r.stderr).toContain('set SENTINEL_SKIP_SERVICE=1 to install files only')
+  })
+
+  test('install allows any directory when the service is skipped', () => {
+    expect(guard({ TARGET: join(outer, 'elsewhere'), SENTINEL_SKIP_SERVICE: '1' }).code).toBe(0)
+  })
+
+  for (const spelling of [
+    'h/.claude/discord-sentinel', 'h/.claude/discord-sentinel/', 'h//.claude/./discord-sentinel',
+    'h/.claude/x/../discord-sentinel', 'link/.claude/discord-sentinel',
+  ]) {
+    for (const exists of [false, true]) {
+      test(`install accepts the default written as ${spelling} (${exists ? 'existing' : 'new'})`, () => {
+        mkdirSync(join(outer, exists ? 'h/.claude/discord-sentinel' : 'h'), { recursive: true })
+        if (exists) mkdirSync(join(outer, 'h/.claude/x'))
+        symlinkSync(join(outer, 'h'), join(outer, 'link'))
+        // String concatenation keeps the odd spelling as written.
+        expect(guard({ TARGET: `${outer}/${spelling}` })).toMatchObject({ code: 0 })
+      })
+    }
+  }
+
+  for (const other of ['h/.claude/discord-sentinel-canary', 'h/.claude', 'h/.claude/discord-sentinel/../x']) {
+    test(`install does not mistake ${other} for the default`, () => {
+      expect(guard({ TARGET: `${outer}/${other}` }).code).not.toBe(0)
+    })
+  }
+
+  test('the guard runs before anything is written', () => {
+    const text = scriptText('install-daemon.sh')
+    const call = text.search(/^check_install_dir "/m)
+    expect(call).toBeGreaterThan(0)
+    expect(call).toBeLessThan(text.search(/^mkdir /m))
   })
 })

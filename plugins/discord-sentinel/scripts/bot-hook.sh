@@ -72,8 +72,9 @@ session_start() {
   if command -v jq >/dev/null 2>&1; then
     source_name="$(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null)"
     pin="$(printf '%s' "$INPUT" | jq -c --arg at "$NOW" '
-      select((.session_id | type) == "string" and .session_id != "")
-      | {session_id, transcript_path: (.transcript_path // ""), source: (.source // ""), at: $at}
+      select((.session_id | type) == "string" and .session_id != ""
+        and (.transcript_path | type) == "string" and .transcript_path != "")
+      | {session_id, transcript_path, source: (.source // ""), at: $at}
     ' 2>/dev/null)"
     if [ -n "$pin" ]; then
       printf '%s\n' "$pin" | write_atomic "${RUN_DIR}/session.json"

@@ -3,21 +3,47 @@
 # add-bot — Register a new Discord bot in the sentinel pool.
 #
 # Usage:
-#   add-bot <name> <token> [project-dir] [model]
+#   add-bot <name> --token-file <path> [project-dir] [model]
+#   add-bot <name> - [project-dir] [model]          token on stdin
+#   add-bot <name> <token> [project-dir] [model]    token visible in `ps`
+#
+# --token-file reads the first line of the file and deletes the file.
 #
 # Adds the bot to bots.json (sentinel hot-reloads via file watcher).
 # Channel config is auto-provisioned by the sentinel.
 
 set -euo pipefail
 
-SENTINEL_DIR="${SENTINEL_DIR:-${HOME}/.claude/discord-sentinel}"
+# The install to act on: $SENTINEL_DIR when non-empty, else this script's own
+# directory when it holds sentinel.ts (the deployed copy), else the default.
+# $1 is the script's directory. The same function is in add-bot, remove-bot,
+# uninstall and doctor.
+resolve_sentinel_dir() {
+  local dir="${SENTINEL_DIR:-}"
+  if [ -z "$dir" ]; then
+    if [ -f "$1/sentinel.ts" ]; then
+      dir="$1"
+    else
+      dir="${HOME}/.claude/discord-sentinel"
+    fi
+  fi
+  case "$dir" in
+    /*) ;;
+    *) dir="${PWD}/${dir}" ;;
+  esac
+  printf '%s\n' "$dir"
+}
+SENTINEL_DIR="$(resolve_sentinel_dir "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
 BOTS_FILE="${SENTINEL_DIR}/bots.json"
 
-if [ $# -lt 2 ]; then
-  echo "Usage: add-bot <name> <token> [project-dir] [model]"
+usage() {
+  echo "Usage: add-bot <name> --token-file <path> [project-dir] [model]"
+  echo "       add-bot <name> - [project-dir] [model]"
+  echo "       add-bot <name> <token> [project-dir] [model]"
   echo ""
   echo "  name        Bot identifier (e.g., agent-3). Used for screen sessions and locks."
-  echo "  token       Discord bot token from Developer Portal."
+  echo "  token       Discord bot token from Developer Portal. Prefer --token-file"
+  echo "              (the file is deleted once read) or - (read from stdin)."
   echo "  project-dir Optional project directory. Falls back to _config.default_project."
   echo "  model       Optional Claude model (e.g. sonnet, opus, claude-fable-5)."
   echo "              Omit to inherit from ~/.claude/settings.json."
@@ -25,12 +51,35 @@ if [ $# -lt 2 ]; then
   echo "Current bots:"
   jq -r 'to_entries[] | select(.key != "_config") | "  \(.key) — \(.value.label)"' "$BOTS_FILE" 2>/dev/null || echo "  (none)"
   exit 1
-fi
+}
+
+[ $# -ge 2 ] || usage
 
 NAME="$1"
-TOKEN="$2"
-PROJECT="${3:-}"
-MODEL="${4:-}"
+shift
+TOKEN=""
+TOKEN_FILE=""
+case "$1" in
+  --token-file)
+    [ $# -ge 2 ] || usage
+    TOKEN_SOURCE=file
+    TOKEN_FILE="$2"
+    shift 2
+    ;;
+  -)
+    TOKEN_SOURCE=stdin
+    shift
+    ;;
+  --*) usage ;;
+  *)
+    TOKEN_SOURCE=argument
+    TOKEN="$1"
+    shift
+    echo "Note: the token was visible in the process list while this command ran; next time use --token-file <path>." >&2
+    ;;
+esac
+PROJECT="${1:-}"
+MODEL="${2:-}"
 LABEL="${NAME}"
 
 # The daemon, the hooks and doctor use the same rule. It also keeps "_config"
@@ -64,20 +113,43 @@ if [ -n "$PROJECT" ] && [ ! -d "$PROJECT" ]; then
   mkdir -p "$PROJECT" || { echo "Error: could not create $PROJECT" >&2; exit 1; }
 fi
 
-# Build the new bot entry
-ENTRY=$(jq -n \
-  --arg token "$TOKEN" \
-  --arg label "$LABEL" \
-  --arg project "$PROJECT" \
-  --arg model "$MODEL" \
-  '{token: $token, label: $label}
-   + (if $project != "" then {project: $project} else {} end)
-   + (if $model   != "" then {model: $model}     else {} end)')
+# Read the token last, so a refused command leaves the token file in place.
+case "$TOKEN_SOURCE" in
+  file)
+    if [ ! -f "$TOKEN_FILE" ] || [ ! -r "$TOKEN_FILE" ]; then
+      echo "Error: cannot read the token file ${TOKEN_FILE}" >&2
+      exit 1
+    fi
+    # read fails on a last line without a newline but still fills the variable.
+    IFS= read -r TOKEN <"$TOKEN_FILE" || true
+    rm -f "$TOKEN_FILE" || { echo "Error: could not delete ${TOKEN_FILE}" >&2; exit 1; }
+    ;;
+  stdin)
+    IFS= read -r TOKEN || true
+    ;;
+esac
+TOKEN="${TOKEN#"${TOKEN%%[![:space:]]*}"}"
+TOKEN="${TOKEN%"${TOKEN##*[![:space:]]}"}"
+if [ -z "$TOKEN" ]; then
+  echo "Error: the token is empty" >&2
+  exit 1
+fi
 
 # Add to bots.json (sentinel watches this file and hot-reloads)
-# The file holds bot tokens: the umask keeps the rewritten copy private.
-if ! ( umask 077; jq --arg name "$NAME" --argjson entry "$ENTRY" '.[$name] = $entry' "$BOTS_FILE" > "${BOTS_FILE}.tmp" ) ||
-  ! mv "${BOTS_FILE}.tmp" "$BOTS_FILE"; then
+# The file holds bot tokens: the umask keeps the rewritten copy private. jq gets
+# the token through its environment, so it never appears in the process list.
+if ! (
+  umask 077
+  SENTINEL_NEW_TOKEN="$TOKEN" jq \
+    --arg name "$NAME" \
+    --arg label "$LABEL" \
+    --arg project "$PROJECT" \
+    --arg model "$MODEL" \
+    '.[$name] = ({token: env.SENTINEL_NEW_TOKEN, label: $label}
+      + (if $project != "" then {project: $project} else {} end)
+      + (if $model   != "" then {model: $model}     else {} end))' \
+    "$BOTS_FILE" >"${BOTS_FILE}.tmp"
+) || ! mv "${BOTS_FILE}.tmp" "$BOTS_FILE"; then
   rm -f "${BOTS_FILE}.tmp"
   echo "Error: could not write ${BOTS_FILE}" >&2
   exit 1

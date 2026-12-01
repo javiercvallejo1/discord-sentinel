@@ -28,6 +28,7 @@ import {
   decideTick,
   FAILURE_TYPES,
   handleWake,
+  isWaking,
   hasResumableSession,
   isOwnerDm,
   isValidBotName,
@@ -53,6 +54,7 @@ import {
   resolveClaudeBin,
   runDirFor,
   runPluginSync,
+  selfCheckDaemon,
   spawnSession,
   type TickInput,
   resolveSentinelDir,
@@ -1919,6 +1921,9 @@ describe('runPluginSync', () => {
   let seenAtInstall: { pkg: string; code: string }
   let sent: string[]
   let restarts: number
+  let waking: boolean
+  let checks: Array<{ staged: string; code: string; doctor: string }>
+  let checkError: Error | null
   let now: number
   let state: ReturnType<typeof createSyncState>
 
@@ -1935,6 +1940,13 @@ describe('runPluginSync', () => {
     },
     notify: async message => { sent.push(message) },
     restart: () => { restarts++ },
+    canRestart: () => !waking,
+    selfCheck: async (cwd, file) => {
+      expect(cwd).toBe(dest)
+      checks.push({ staged: readFileSync(file, 'utf8'), code: read('sentinel.ts'), doctor: read('doctor') })
+      expect(file).toBe(join(dest, 'sentinel.next.ts'))
+      if (checkError) throw checkError
+    },
   })
   /** After the service manager restarts the daemon, the sync has nothing left to do. */
   const expectSettled = async () => {
@@ -1956,7 +1968,7 @@ describe('runPluginSync', () => {
     dest = join(root, 'dest')
     mkdirSync(dest)
     publish(source)
-    installs = 0; installError = null; sent = []; restarts = 0; now = Date.parse('2026-12-01T00:00:00Z')
+    installs = 0; installError = null; sent = []; restarts = 0; waking = false; checks = []; checkError = null; now = Date.parse('2026-12-01T00:00:00Z')
     state = createSyncState()
   })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -1976,6 +1988,71 @@ describe('runPluginSync', () => {
     await sync()  // nothing more until the process has restarted
     expect(installs).toBe(1)
     await expectSettled()
+  })
+
+  test('checks the new daemon beside the old one before anything replaces it', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    await sync()
+    expect(checks).toHaveLength(1)
+    expect(checks[0].staged).toContain('2.0.0')
+    expect(checks[0].code).toContain('1.2.4')
+    expect(checks[0].doctor).toContain('1.2.4')
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(existsSync(join(dest, 'sentinel.next.ts'))).toBe(false)
+  })
+
+  test('keeps the old version when the new daemon fails its self-check, and waits an hour', async () => {
+    deploy('1.2.4')
+    rmSync(join(dest, 'bun.lock'))
+    const before = read('package.json')
+    fakePlugin(source, '2.0.0')
+    checkError = new Error('SyntaxError')
+    await sync()
+    expect(read('package.json')).toBe(before)
+    expect(existsSync(join(dest, 'bun.lock'))).toBe(false)
+    expect(read('sentinel.ts')).toContain('1.2.4')
+    expect(read('doctor')).toContain('1.2.4')
+    expect(existsSync(join(dest, 'sentinel.next.ts'))).toBe(false)
+    expect(existsSync(join(dest, '.update-pending'))).toBe(false)
+    expect(sent).toEqual([renderMessage('sync_failed', { version: '2.0.0' })])
+    expect(restarts).toBe(0)
+    now += 59 * 60_000
+    await sync()
+    expect(checks).toHaveLength(1)
+    now += 60_000
+    checkError = null
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(restarts).toBe(1)
+  })
+
+  test('keeps an interrupted update pending when its self-check fails', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    copyFileSync(join(source, 'package.json'), join(dest, 'package.json'))
+    writeFileSync(join(dest, '.update-pending'), '2.0.0\n')
+    checkError = new Error('SyntaxError')
+    await sync()
+    expect(existsSync(join(dest, '.update-pending'))).toBe(true)
+    now += 60 * 60_000
+    checkError = null
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+  })
+
+  test('puts off the restart while a bot is waking, and restarts once it is quiet', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    waking = true
+    await sync()
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(restarts).toBe(0)
+    waking = false
+    await sync()
+    await sync()
+    expect([installs, restarts]).toEqual([1, 1])
   })
 
   test('restores the old files when the install fails, and waits an hour before trying that version again', async () => {
@@ -2434,5 +2511,45 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
     expect(state.status).not.toBe('active')
     expect([connects, sent.length]).toEqual([0, 0])
   })
+})
+
+// ── Safe restarts ─────────────────────────────────────────────────────────────
+describe('isWaking', () => {
+  const wake = { chatId: '1', messageId: '2', author: 'o', content: 'c', attachmentCount: 0 }
+
+  test('is true while any bot is spawning or has an unanswered DM', () => {
+    const idle = newBotState({ token: 't', label: 'a' })
+    expect(isWaking([])).toBe(false)
+    expect(isWaking([idle])).toBe(false)
+    expect(isWaking([idle, { ...idle, status: 'spawning' }])).toBe(true)
+    expect(isWaking([{ ...idle, status: 'active', pendingWake: wake }])).toBe(true)
+    expect(isWaking([{ ...idle, status: 'active' }])).toBe(false)
+  })
+})
+
+describe('--selfcheck', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-check-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  const root = join(import.meta.dir, '..')
+
+  test('prints the version and exits without starting or writing anything', () => {
+    const r = spawnSync(process.execPath, [join(import.meta.dir, 'sentinel.ts'), '--selfcheck'], {
+      cwd: root, timeout: 20000,
+      env: { PATH: process.env.PATH!, HOME: join(dir, 'home'), SENTINEL_DIR: join(dir, 'sentinel') },
+    })
+    expect(r.status).toBe(0)
+    expect(r.stdout.toString()).toBe(`${JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version}\n`)
+    expect(existsSync(join(dir, 'sentinel'))).toBe(false)
+    expect(existsSync(join(dir, 'home', '.claude'))).toBe(false)
+  }, 30000)
+
+  test('selfCheckDaemon accepts a daemon that loads and rejects one that does not', async () => {
+    await selfCheckDaemon(root, join(import.meta.dir, 'sentinel.ts'))
+    writeFileSync(join(dir, 'broken.ts'), 'const = nonsense\n')
+    await expect(selfCheckDaemon(dir, join(dir, 'broken.ts'))).rejects.toThrow()
+    writeFileSync(join(dir, 'missing-dep.ts'), "import 'no-such-package-here'\n")
+    await expect(selfCheckDaemon(dir, join(dir, 'missing-dep.ts'))).rejects.toThrow()
+  }, 30000)
 })
 

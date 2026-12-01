@@ -78,6 +78,7 @@ interface BotConfig {
   auto_recover_rate_limit?: boolean  // Auto-recover when Claude rate-limit prompt blocks the session (default: true)
   model?: string  // Optional: passed to claude --model. Omit to inherit from ~/.claude/settings.json. Examples: "sonnet", "opus", "opusplan", "claude-fable-5"
   effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
+  permission_mode?: string  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
 }
 
 interface PoolConfig {
@@ -667,17 +668,47 @@ export function hasResumableSession(projectDir: string, claudeDir?: string): boo
   }
 }
 
+/** Which conversation a new session picks up. */
+export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh' }
+
+export interface LaunchOptions {
+  claudeBin: string
+  resume: ResumeMode
+  model?: string
+  effort?: string
+  permissionMode?: string  // As written in bots.json; normalised here
+  settingsPath?: string
+  wakePromptPath?: string  // File whose content becomes the initial prompt
+}
+
+export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
+
+/**
+ * Only an absent value, "bypass" or "bypassPermissions" skips permission
+ * prompts. Anything unrecognised, such as a typo, falls back to "manual".
+ */
+export function normalizePermissionMode(mode: string | undefined): 'bypass' | typeof PERMISSION_MODES[number] {
+  if (mode === undefined || mode === 'bypass' || mode === 'bypassPermissions') return 'bypass'
+  return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
+}
+
 /**
  * The `exec` line of the spawn wrapper. `--model` and `--effort` are only passed
  * when the bot config sets them; otherwise claude inherits ~/.claude/settings.json.
+ * The prompt goes last, after `--`, because `--channels` takes a list.
  */
-export function claudeLaunchLine(claudeBin: string, resume: boolean, model?: string, effort?: string): string {
+export function claudeLaunchLine(o: LaunchOptions): string {
   const flags: string[] = []
-  if (model) flags.push(`--model '${sq(model)}'`)
-  if (effort) flags.push(`--effort '${sq(effort)}'`)
-  flags.push('--channels plugin:discord@claude-plugins-official', '--dangerously-skip-permissions')
-  if (resume) flags.push('--continue')
-  return `exec '${sq(claudeBin)}' ${flags.join(' ')}`
+  if (o.model) flags.push(`--model '${sq(o.model)}'`)
+  if (o.effort) flags.push(`--effort '${sq(o.effort)}'`)
+  flags.push('--channels plugin:discord@claude-plugins-official')
+  const mode = normalizePermissionMode(o.permissionMode)
+  flags.push(mode === 'bypass' ? '--dangerously-skip-permissions' : `--permission-mode '${mode}'`)
+  if (o.settingsPath) flags.push(`--settings '${sq(o.settingsPath)}'`)
+  if (o.resume.kind === 'pinned') flags.push(`--resume '${sq(o.resume.sessionId)}'`)
+  if (o.resume.kind === 'continue') flags.push('--continue')
+  if (o.wakePromptPath) flags.push(`-- "$(cat '${sq(o.wakePromptPath)}')"`)
+  return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
 }
 
 // ── Session spawning ───────────────────────────────────────────────────────────
@@ -689,7 +720,9 @@ export interface SpawnWrapperOptions {
   claudeBin: string
   ownerId: string
   lockPath: string
-  resume: boolean
+  resume: ResumeMode
+  settingsPath?: string
+  wakePromptPath?: string
 }
 
 /**
@@ -700,6 +733,8 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
   const lines = [
     '#!/bin/bash',
     'export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"',
+    // A daemon started from a Claude Code shell would otherwise pass on a child-session marker that turns transcript saving off, breaking resume.
+    'unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID',
     `export DISCORD_BOT_TOKEN='${sq(o.config.token)}'`,
     `export DISCORD_BOT_NAME='${sq(o.botName)}'`,
     `export DISCORD_STATE_DIR='${sq(o.channelDir)}'`,
@@ -728,7 +763,15 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
     `mkdir -p '${sq(o.project)}'`,
     `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
     `echo $$ > '${lock}.tmp' && mv '${lock}.tmp' '${lock}'`,
-    claudeLaunchLine(o.claudeBin, o.resume, o.config.model, o.config.effort),
+    claudeLaunchLine({
+      claudeBin: o.claudeBin,
+      resume: o.resume,
+      model: o.config.model,
+      effort: o.config.effort,
+      permissionMode: o.config.permission_mode,
+      settingsPath: o.settingsPath,
+      wakePromptPath: o.wakePromptPath,
+    }),
   )
   return lines.join('\n') + '\n'
 }
@@ -781,6 +824,10 @@ async function spawnSession(botName: string, config: BotConfig): Promise<number 
 
   // See "Session resume detection" above for why --continue is conditional.
   const resume = hasResumableSession(project)
+  const permissionMode = normalizePermissionMode(config.permission_mode)
+  if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
+    log(`[${botName}] Unrecognised permission_mode ${JSON.stringify(config.permission_mode)} — using "manual"`)
+  }
   log(`[${botName}] ${resume ? 'Resuming saved conversation (--continue)' : 'No saved conversation for this project — starting fresh'}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''}`)
 
   const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
@@ -792,7 +839,7 @@ async function spawnSession(botName: string, config: BotConfig): Promise<number 
     claudeBin,
     ownerId: poolConfig.owner_id,
     lockPath: getLockPath(botName),
-    resume,
+    resume: { kind: resume ? 'continue' : 'fresh' },
   }), { mode: 0o700 })
 
   try {

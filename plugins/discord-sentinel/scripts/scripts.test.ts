@@ -930,10 +930,11 @@ describe('install and uninstall', () => {
     }
   })
 
+  const STATE_DIRS = ['locks', 'logs', 'personalities', 'run']
+
   test('creates private directories and bots.json', () => {
     install()
-    for (const d of ['.', 'logs', 'run']) expect([d, mode(join(target, d))]).toEqual([d, 0o700])
-    for (const d of ['locks', 'personalities']) expect(existsSync(join(target, d))).toBe(true)
+    for (const d of ['.', ...STATE_DIRS]) expect([d, mode(join(target, d))]).toEqual([d, 0o700])
     expect(mode(join(target, 'bots.json'))).toBe(0o600)
     expect(JSON.parse(read('bots.json'))).toEqual({ _config: { owner_id: '', default_project: '' } })
   })
@@ -947,7 +948,10 @@ describe('install and uninstall', () => {
     put('logs/a.log', 'a\n')
     put('logs/b.log', 'b\n')
     put('sentinel.ts', 'old\n', 0o600)
-    chmodSync(join(target, 'logs'), 0o755)
+    for (const d of STATE_DIRS) {
+      mkdirSync(join(target, d), { recursive: true })
+      chmodSync(join(target, d), 0o755)
+    }
     chmodSync(target, 0o755)
 
     expect(install().code).toBe(0)
@@ -961,8 +965,7 @@ describe('install and uninstall', () => {
     expect(read('sentinel.ts')).not.toBe('old\n')
     expect(mode(join(target, 'sentinel.ts'))).toBe(0o644)
     for (const f of ['logs/a.log', 'logs/b.log']) expect(mode(join(target, f))).toBe(0o600)
-    expect(mode(join(target, 'logs'))).toBe(0o700)
-    expect(mode(target)).toBe(0o700)
+    for (const d of ['.', ...STATE_DIRS]) expect([d, mode(join(target, d))]).toEqual([d, 0o700])
   })
 
   test('copies what the manifest says, skipping comments and blank lines', () => {

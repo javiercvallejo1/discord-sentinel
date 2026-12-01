@@ -75,6 +75,10 @@ while IFS=$'\t' read -r src dst mode extra; do
   case "$dst" in
     */* | . | .. | bots.json | locks | logs | personalities | run) bad_entry "$entry" ;;
   esac
+  if [ ! -f "${PLUGIN_ROOT}/${src}" ]; then
+    echo "Error: ${src} is listed in runtime-files.txt but missing from ${PLUGIN_ROOT}." >&2
+    exit 1
+  fi
 done < <(manifest_entries)
 
 # ── Create sentinel directory ───────────────────────────────────────────────
@@ -89,10 +93,6 @@ done
 
 # ── Copy sentinel files ─────────────────────────────────────────────────────
 while IFS=$'\t' read -r src dst mode; do
-  if [ ! -f "${PLUGIN_ROOT}/${src}" ]; then
-    echo "Warning: ${src} is listed in runtime-files.txt but missing; not installed." >&2
-    continue
-  fi
   cp "${PLUGIN_ROOT}/${src}" "${SENTINEL_DIR}/${dst}"
   chmod "$mode" "${SENTINEL_DIR}/${dst}"
 done < <(manifest_entries)

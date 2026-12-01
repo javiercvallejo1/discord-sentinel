@@ -54,7 +54,7 @@ Run the install script:
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/install-daemon.sh" "${CLAUDE_PLUGIN_ROOT}"
 ```
 
-This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, generates a launchd plist, and starts the service.
+This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, registers the service (launchd on macOS, a systemd user unit on Linux), and starts it.
 
 ## Step 4: Configure owner
 

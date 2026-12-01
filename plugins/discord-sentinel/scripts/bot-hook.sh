@@ -76,7 +76,7 @@ deliver_wake_message() {
   # The "x" keeps $(...) from stripping the message's trailing newlines.
   content="$(cat "$file" 2>/dev/null && printf x)" || return 0
   rm -f "$file"
-  printf '=== WAKE MESSAGE ===\n%s\n=== END WAKE MESSAGE ===\n' "${content%x}"
+  printf '=== WAKE MESSAGE ===\n%s\n=== END WAKE MESSAGE ===\n\n' "${content%x}"
 }
 
 session_start() {
@@ -104,18 +104,32 @@ session_start() {
     *) source_name="unknown" ;;
   esac
 
+  # Claude Code may replace very long hook output with a preview of its
+  # beginning, so print in order of what must not be lost: the waking DM, the
+  # session instructions (short, fixed), then the long, variable part.
+  deliver_wake_message
+
+  cat <<INSTRUCTIONS
+=== SESSION INSTRUCTIONS ===
+You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.
+If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
+The sentinel ends the session a few seconds later. Do not run anything else after that.
+=== END SESSION INSTRUCTIONS ===
+INSTRUCTIONS
+
   if [ -f "$PERSONALITY_FILE" ]; then
     hooklog "source=${source_name} action=inject"
+    echo ""
     echo "=== BOT IDENTITY ==="
     echo ""
     cat "$PERSONALITY_FILE"
     echo ""
     echo "=== END BOT IDENTITY ==="
-    echo ""
   elif [ "$source_name" = "startup" ] || [ "$source_name" = "resume" ]; then
     # Every spawn is one of these two. compact and clear happen mid-session.
     hooklog "source=${source_name} action=first-run"
     cat <<INTERVIEW
+
 === FIRST-RUN SETUP ===
 You don't have a personality configured yet.
 
@@ -133,21 +147,10 @@ The identity file should include:
 
 After saving, confirm to the user and then continue the session in character.
 === END FIRST-RUN SETUP ===
-
 INTERVIEW
   else
     hooklog "source=${source_name} action=instructions"
   fi
-
-  cat <<INSTRUCTIONS
-=== SESSION INSTRUCTIONS ===
-You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.
-If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
-The sentinel ends the session a few seconds later. Do not run anything else after that.
-=== END SESSION INSTRUCTIONS ===
-INSTRUCTIONS
-
-  deliver_wake_message
 }
 
 # stopped-at arms the daemon's idle timeout, so it exists only when the input

@@ -92,7 +92,39 @@ describe('bot-hook.sh session-start', () => {
     expect(mode(file)).toBe(0o600)
     expect(mode(runDir())).toBe(0o700)
     // no temp file left behind
-    expect(readdirSync(runDir())).toEqual(['session.json'])
+    expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+  })
+
+  test('marks the session ready with an empty private file', () => {
+    expect(runHook(['session-start', BOT], startInput('startup')).code).toBe(0)
+    const ready = join(runDir(), 'ready')
+    expect(readFileSync(ready, 'utf8')).toBe('')
+    expect(mode(ready)).toBe(0o600)
+  })
+
+  for (const [name, input] of [
+    ['malformed', 'not json {'], ['empty', ''], ['lacking a transcript path', '{"session_id":"x"}'],
+  ]) {
+    test(`marks the session ready, without a pin, when stdin is ${name}`, () => {
+      expect(runHook(['session-start', BOT], input).code).toBe(0)
+      expect(readdirSync(runDir())).toEqual(['ready'])
+    })
+  }
+
+  test('marks the session ready without jq', () => {
+    expect(runHook(['session-start', BOT], startInput('startup'), { path: pathWithoutJq() }).code).toBe(0)
+    expect(readdirSync(runDir())).toEqual(['ready'])
+  })
+
+  test('marks the session ready before jq reads the input', () => {
+    // A jq that fails, and records whether the marker already existed.
+    const bin = join(outer, 'jq-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'jq'),
+      `#!/bin/bash\n[ -e '${join(runDir(), 'ready')}' ] && echo yes >>'${join(outer, 'seen')}' || echo no >>'${join(outer, 'seen')}'\nexit 1\n`,
+      { mode: 0o755 })
+    runHook(['session-start', BOT], startInput('startup'), { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toMatch(/^(yes\n)+$/)
   })
 
   test('rewrites session.json on a later start', () => {
@@ -178,7 +210,7 @@ describe('bot-hook.sh session-start', () => {
       expect(r.stdout).toContain(PERSONALITY)
       expect(r.stdout).toContain(sessionInstructions())
       expect(readFileSync(join(runDir(), 'session.json'), 'utf8')).toBe(before)
-      expect(readdirSync(runDir())).toEqual(['session.json'])
+      expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
     })
   }
 
@@ -189,7 +221,7 @@ describe('bot-hook.sh session-start', () => {
       const r = runHook(['session-start', BOT], { session_id: 'other', source: 'resume', transcript_path: transcript })
       expect(r.code).toBe(0)
       expect(readFileSync(join(runDir(), 'session.json'), 'utf8')).toBe(before)
-      expect(readdirSync(runDir())).toEqual(['session.json'])
+      expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
     })
   }
 
@@ -313,6 +345,14 @@ describe('bot-hook.sh stop', () => {
     const r = runHook(['stop', BOT], idle, { path: pathWithoutJq() })
     expect(r.code).toBe(0)
     expect(existsSync(stoppedAt())).toBe(false)
+  })
+})
+
+describe('the ready marker', () => {
+  test('is only written by session-start', () => {
+    runHook(['stop', BOT], { background_tasks: [], session_crons: [] })
+    runHook(['stop-failure', BOT, 'rate_limit'], {})
+    expect(existsSync(join(runDir(), 'ready'))).toBe(false)
   })
 })
 

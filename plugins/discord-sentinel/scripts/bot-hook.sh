@@ -3,7 +3,8 @@
 # bot-hook.sh — Claude Code hooks for sentinel bot sessions only.
 #
 # Usage: bot-hook.sh <event> <bot> [type]
-#   session-start  records the session id, prints identity and instructions, and
+#   session-start  marks the session ready (run/<bot>/ready), records the session
+#                  id, prints identity and instructions, and
 #                  delivers the DM that woke the bot (run/<bot>/wake.txt), once
 #   stop           marks the end of a turn
 #   stop-failure   records why a turn failed ([type], e.g. rate_limit)
@@ -80,6 +81,10 @@ deliver_wake_message() {
 
 session_start() {
   local source_name="" pin=""
+
+  # First, and needing neither jq nor valid input: the daemon reads this file's
+  # mtime to know that the session's hooks ran.
+  touch "${RUN_DIR}/ready" 2>/dev/null
 
   if command -v jq >/dev/null 2>&1; then
     source_name="$(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null)"

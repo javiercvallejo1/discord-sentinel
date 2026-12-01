@@ -1160,6 +1160,8 @@ describe('doctor.sh', () => {
       ['invalid JSON', () => put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`), 'JSON'],
       ['no owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: '' }),
         '_config.owner_id is not set, so every DM is ignored'],
+      ['a null owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: null }),
+        '_config.owner_id is not set, so every DM is ignored'],
       ['no owner_id and only an invalid bot', () => writeBots({ '../x': { token: TOKEN } }, {}), 'owner_id'],
       ['an invalid bot name', () => writeBots({ '../x': { token: TOKEN } }), '../x'],
       ['a token as a bot name', () => writeBots({ [SHAPED]: { token: TOKEN } }), '[redacted]'],
@@ -1176,7 +1178,7 @@ describe('doctor.sh', () => {
       })
     }
 
-    for (const [name, config] of [['empty', { owner_id: '' }], ['absent', {}]] as const) {
+    for (const [name, config] of [['empty', { owner_id: '' }], ['absent', {}], ['null', { owner_id: null }]] as const) {
       test(`registry only warns about an ${name} owner_id while no bot is registered`, () => {
         writeBots({}, config)
         const r = doctor()
@@ -1188,7 +1190,7 @@ describe('doctor.sh', () => {
 
     // A Discord id does not survive as a JSON number, and the daemon ignores one.
     for (const [name, owner] of [
-      ['an unquoted number', 123456789012345678], ['zero', 0], ['null', null], ['a boolean', true],
+      ['an unquoted number', 123456789012345678], ['zero', 0], ['a boolean', true], ['false', false],
       ['an array', ['1']], ['an object', { id: '1' }],
     ] as const) {
       for (const [registered, bots] of [

@@ -33,6 +33,9 @@ import {
   statSync,
   copyFileSync,
   chmodSync,
+  openSync,
+  closeSync,
+  fstatSync,
 } from 'fs'
 import { execFileSync } from 'child_process'
 import { homedir } from 'os'
@@ -78,7 +81,7 @@ interface BotConfig {
   auto_recover_rate_limit?: boolean  // Auto-recover when Claude rate-limit prompt blocks the session (default: true)
   model?: string  // Optional: passed to claude --model. Omit to inherit from ~/.claude/settings.json. Examples: "sonnet", "opus", "opusplan", "claude-fable-5"
   effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
-  permission_mode?: string  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
+  permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
 }
 
 interface PoolConfig {
@@ -676,7 +679,7 @@ export interface LaunchOptions {
   resume: ResumeMode
   model?: string
   effort?: string
-  permissionMode?: string  // As written in bots.json; normalised here
+  permissionMode?: string | null  // As written in bots.json; normalised here
   settingsPath?: string
   wakePromptPath?: string  // File whose content becomes the initial prompt
 }
@@ -684,11 +687,11 @@ export interface LaunchOptions {
 export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
 
 /**
- * Only an absent value, "bypass" or "bypassPermissions" skips permission
- * prompts. Anything unrecognised, such as a typo, falls back to "manual".
+ * Only an unset value (absent or null), "bypass" or "bypassPermissions" skips
+ * permission prompts. Anything unrecognised, such as a typo, falls back to "manual".
  */
-export function normalizePermissionMode(mode: string | undefined): 'bypass' | typeof PERMISSION_MODES[number] {
-  if (mode === undefined || mode === 'bypass' || mode === 'bypassPermissions') return 'bypass'
+export function normalizePermissionMode(mode: string | null | undefined): 'bypass' | typeof PERMISSION_MODES[number] {
+  if (mode === undefined || mode === null || mode === 'bypass' || mode === 'bypassPermissions') return 'bypass'
   return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
 }
 
@@ -709,6 +712,126 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   if (o.resume.kind === 'continue') flags.push('--continue')
   if (o.wakePromptPath) flags.push(`-- "$(cat '${sq(o.wakePromptPath)}')"`)
   return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
+}
+
+// ── Run directory ──────────────────────────────────────────────────────────────
+// Per-bot runtime state in run/<bot>/, shared by the daemon and the session's
+// hooks (scripts/bot-hook.sh).
+
+export function runDirFor(botName: string, sentinelDir = SENTINEL_DIR): string {
+  return join(sentinelDir, 'run', botName)
+}
+
+/** The turn failures a session reports through its StopFailure hook. */
+export const FAILURE_TYPES = ['rate_limit', 'authentication_failed', 'billing_error', 'model_not_found'] as const
+
+/** The settings file a bot session is started with (`claude --settings`). */
+export function buildBotSettings(i: { sentinelDir: string; botName: string; approval: boolean }): {
+  permissions: { allow: string[] }
+  hooks: Record<string, unknown[]>
+} {
+  const script = (name: string) => `'${sq(join(i.sentinelDir, name))}'`
+  const run = (command: string) => [{ type: 'command', command }]
+  const botHook = (event: string, type?: string) =>
+    run(`${script('bot-hook.sh')} ${event} '${sq(i.botName)}'${type ? ` ${type}` : ''}`)
+
+  const hooks: Record<string, unknown[]> = {
+    SessionStart: [{ matcher: '', hooks: botHook('session-start') }],
+    Stop: [{ hooks: botHook('stop') }],
+    StopFailure: FAILURE_TYPES.map(type => ({ matcher: type, hooks: botHook('stop-failure', type) })),
+  }
+  if (i.approval) {
+    hooks.PreToolUse = [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: run(script('discord-approve.sh')) }]
+  }
+
+  // Byte for byte the command bot-hook.sh tells the model to run for /sleep, so
+  // a bot that asks for permissions does not ask for this one.
+  const sleepFile = join(runDirFor(i.botName, i.sentinelDir), 'sleep')
+  return { permissions: { allow: [`Bash(touch '${sq(sleepFile)}')`] }, hooks }
+}
+
+/** The conversation a bot's last session reported through its SessionStart hook. */
+export interface SessionPin {
+  sessionId: string
+  transcriptPath: string
+  source: string
+  at: number  // mtime of session.json in epoch ms; the JSON's own "at" only has second resolution
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Null when there is no usable pin: no file, bad JSON, no UUID session_id or no transcript_path. */
+export function readSessionPin(runDir: string): SessionPin | null {
+  try {
+    // Read and stat one open file, so a replacement in between cannot pair the
+    // content of one session with the time of another.
+    const fd = openSync(join(runDir, 'session.json'), 'r')
+    try {
+      const raw = JSON.parse(readFileSync(fd, 'utf8'))
+      const { session_id: sessionId, transcript_path: transcriptPath, source } = raw ?? {}
+      // The id ends up on a command line.
+      if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) return null
+      if (typeof transcriptPath !== 'string' || !transcriptPath) return null
+      return {
+        sessionId,
+        transcriptPath,
+        source: typeof source === 'string' ? source : '',
+        at: fstatSync(fd).mtimeMs,
+      }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Which conversation the next session picks up. Once a bot has a pin file,
+ * --continue is never used again: it takes whatever conversation is newest in the
+ * project folder. It remains for a bot that has not been pinned yet.
+ */
+export function chooseResume(i: {
+  pinFileExists: boolean
+  pin: SessionPin | null
+  transcriptExists: boolean
+  projectHasSessions: boolean
+}): ResumeMode {
+  if (i.pinFileExists) {
+    return i.pin && i.transcriptExists ? { kind: 'pinned', sessionId: i.pin.sessionId } : { kind: 'fresh' }
+  }
+  return { kind: i.projectHasSessions ? 'continue' : 'fresh' }
+}
+
+/** The DM that woke a bot. */
+export interface WakeMessage {
+  chatId: string
+  messageId: string
+  author: string
+  content: string
+  attachmentCount: number
+}
+
+/**
+ * The initial prompt of a session started by a DM. No trailing newline: the
+ * launch line passes it as "$(cat file)", which would strip one.
+ */
+export function buildWakePrompt(m: WakeMessage): string {
+  const attachments = m.attachmentCount > 0
+    ? `${m.attachmentCount} (use download_attachment with the ids above)`
+    : '0'
+  return [
+    '[discord-sentinel] You were just woken by a Discord DM. It arrived before this session connected, so it will not come through the channel again. Handle it now and answer with the Discord reply tool.',
+    '',
+    `chat_id: ${m.chatId}`,
+    `message_id: ${m.messageId}`,
+    `from: ${m.author}`,
+    `attachments: ${attachments}`,
+    'message:',
+    m.content,
+    '',
+    'After answering, call fetch_messages once for this chat_id to catch anything sent while you were starting.',
+  ].join('\n')
 }
 
 // ── Session spawning ───────────────────────────────────────────────────────────

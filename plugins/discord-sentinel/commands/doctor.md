@@ -1,7 +1,7 @@
 ---
 name: doctor
 description: Diagnose the sentinel install and explain why a bot is silent
-allowed-tools: Read, Bash(~/.claude/discord-sentinel/doctor:*)
+allowed-tools: Bash(~/.claude/discord-sentinel/doctor:*)
 argument-hint: "[--online]"
 ---
 

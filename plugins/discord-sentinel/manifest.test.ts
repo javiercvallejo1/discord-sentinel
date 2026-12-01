@@ -49,6 +49,26 @@ describe('plugin manifests', () => {
     expect(stale).toEqual([])
   })
 
+  // bots.json holds the bot tokens: commands read state through `doctor --status`.
+  test('no command reads bots.json itself', () => {
+    const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
+
+    const readers = files.flatMap(f => {
+      const markdown = readFileSync(join(COMMANDS_DIR, f), 'utf8')
+      const shell = [...markdown.matchAll(/```bash\n([\s\S]*?)```/g)].map(m => m[1]).join('\n')
+      return shell
+        .replace(/\\\n/g, ' ')
+        .split('\n')
+        .filter(line => {
+          if (/\bcat\b.*bots\.json/.test(line)) return true
+          // An edit sends jq's output to the temp file, so it prints nothing.
+          return /\bjq\b.*bots\.json/.test(line) && !/>\s*bots\.json\.tmp\b/.test(line)
+        })
+        .map(line => `${f}: ${line.trim()}`)
+    })
+    expect(readers).toEqual([])
+  })
+
   test('plugin.json and package.json carry the same version', () => {
     const plugin = readJson(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'))
     const pkg = readJson(join(PLUGIN_ROOT, 'package.json'))

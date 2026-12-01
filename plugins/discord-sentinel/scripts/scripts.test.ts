@@ -120,22 +120,25 @@ describe('bot-hook.sh session-start', () => {
     })
   }
 
-  test('first startup without a personality runs the interview', () => {
-    const r = runHook(['session-start', BOT], startInput('startup'))
-    expect(r.code).toBe(0)
-    expect(r.stdout).toContain('=== FIRST-RUN SETUP ===')
-    expect(r.stdout).toContain(`${dir}/personalities/${BOT}.md`)
-    expect(r.stdout).toContain(sessionInstructions())
-    expect(r.stdout).not.toContain('ready message')
-    expect(r.stdout).not.toContain('kill $PPID')
-    expect(hookLog()).toContain('source=startup action=first-run')
-  })
+  for (const source of ['startup', 'resume']) {
+    test(`without a personality, ${source} runs the interview`, () => {
+      const r = runHook(['session-start', BOT], startInput(source))
+      expect(r.code).toBe(0)
+      expect(r.stdout).toContain('=== FIRST-RUN SETUP ===')
+      expect(r.stdout).toContain(`${dir}/personalities/${BOT}.md`)
+      expect(r.stdout).toContain(sessionInstructions())
+      expect(r.stdout).not.toContain('FIRST session')
+      expect(r.stdout).not.toContain('ready message')
+      expect(r.stdout).not.toContain('kill $PPID')
+      expect(hookLog()).toContain(`source=${source} action=first-run`)
+    })
+  }
 
-  for (const source of ['resume', 'compact', 'clear']) {
+  for (const source of ['compact', 'clear', 'something-else']) {
     test(`without a personality, ${source} prints only the session instructions`, () => {
       const r = runHook(['session-start', BOT], startInput(source))
       expect(r.stdout).toBe(sessionInstructions() + '\n')
-      expect(hookLog()).toContain(`source=${source} action=instructions`)
+      expect(hookLog()).toContain('action=instructions')
     })
   }
 

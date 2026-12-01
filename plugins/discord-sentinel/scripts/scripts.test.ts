@@ -300,8 +300,8 @@ printf 'CALL %s\\n' "$*" >>"$FAKE_CURL_LOG"
 case "$*" in
   *"-X POST"*) printf '%s' "$FAKE_SEND"; exit "\${FAKE_SEND_EXIT:-0}" ;;
   *"-X PUT"* | *"-X PATCH"*) exit "\${FAKE_EDIT_EXIT:-0}" ;;
-  *%F0%9F%91%8D*) sleep "\${FAKE_POLL_SLEEP:-0}"; printf '%s' "$FAKE_UP"; exit "\${FAKE_POLL_EXIT:-0}" ;;
-  *%F0%9F%91%8E*) sleep "\${FAKE_POLL_SLEEP:-0}"; printf '%s' "$FAKE_DOWN"; exit "\${FAKE_POLL_EXIT:-0}" ;;
+  *%F0%9F%91%8D*) [ -z "$FAKE_POLL_SLEEP" ] || sleep "$FAKE_POLL_SLEEP"; printf '%s' "$FAKE_UP"; exit "\${FAKE_POLL_EXIT:-0}" ;;
+  *%F0%9F%91%8E*) [ -z "$FAKE_POLL_SLEEP" ] || sleep "$FAKE_POLL_SLEEP"; printf '%s' "$FAKE_DOWN"; exit "\${FAKE_POLL_EXIT:-0}" ;;
 esac
 exit 99
 `
@@ -453,8 +453,7 @@ describe('discord-approve.sh', () => {
     writeFileSync(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>'${slept}'\n`, { mode: 0o755 })
     const r = runApprove(PUSH, { DISCORD_APPROVE_POLL_INTERVAL: '1000' })
     expect(r.code).toBe(0)
-    // The first sleep is the hook's wait; later ones come from the fake curl.
-    expect(readFileSync(slept, 'utf8').split('\n')[0]).toBe('10')
+    expect(readFileSync(slept, 'utf8')).toBe('10\n')
   })
 
   test('a zero poll interval still ends', () => {

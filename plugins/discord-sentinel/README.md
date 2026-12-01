@@ -9,8 +9,8 @@ claude plugin install discord-sentinel
 
 Then run `/install` and `/add-bot` inside Claude Code.
 
-> By default a bot runs with `--dangerously-skip-permissions`. Read [Permissions and security](../../README.md#permissions-and-security) before adding one.
+> By default a bot runs with `--dangerously-skip-permissions`. Read "Permissions and security" in the full documentation before adding one.
 
-**[Full documentation](../../README.md)**: [quickstart](../../README.md#quickstart) · [settings](../../README.md#settings-botsjson) · [commands](../../README.md#commands) · [when a bot is silent](../../README.md#when-a-bot-is-silent) · [upgrading from 1.x](../../README.md#upgrading-from-1x)
+**[Full documentation](https://github.com/javiercvallejo1/discord-sentinel#readme)**: quickstart, settings, commands, security, troubleshooting and upgrading from 1.x.
 
-License: [MIT](../../LICENSE)
+License: MIT

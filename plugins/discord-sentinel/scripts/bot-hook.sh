@@ -3,7 +3,9 @@
 # bot-hook.sh — Claude Code hooks for sentinel bot sessions only.
 #
 # Usage: bot-hook.sh <event> <bot> [type]
-#   session-start  records the session id, prints identity and instructions
+#   session-start  marks the session ready (run/<bot>/ready), records the session
+#                  id, prints identity and instructions, and
+#                  delivers the DM that woke the bot (run/<bot>/wake.txt), once
 #   stop           marks the end of a turn
 #   stop-failure   records why a turn failed ([type], e.g. rate_limit)
 #
@@ -66,14 +68,30 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# Print the DM that woke this session and delete it, so that a later compact or
+# clear cannot replay it. The text is data: it is only ever passed to printf '%s'.
+deliver_wake_message() {
+  local file="${RUN_DIR}/wake.txt" content
+  [ -f "$file" ] || return 0
+  # The "x" keeps $(...) from stripping the message's trailing newlines.
+  content="$(cat "$file" 2>/dev/null && printf x)" || return 0
+  rm -f "$file"
+  printf '=== WAKE MESSAGE ===\n%s\n=== END WAKE MESSAGE ===\n' "${content%x}"
+}
+
 session_start() {
   local source_name="" pin=""
+
+  # First, and needing neither jq nor valid input: the daemon reads this file's
+  # mtime to know that the session's hooks ran.
+  touch "${RUN_DIR}/ready" 2>/dev/null
 
   if command -v jq >/dev/null 2>&1; then
     source_name="$(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null)"
     pin="$(printf '%s' "$INPUT" | jq -c --arg at "$NOW" '
-      select((.session_id | type) == "string" and .session_id != "")
-      | {session_id, transcript_path: (.transcript_path // ""), source: (.source // ""), at: $at}
+      select((.session_id | type) == "string" and .session_id != ""
+        and (.transcript_path | type) == "string" and .transcript_path != "")
+      | {session_id, transcript_path, source: (.source // ""), at: $at}
     ' 2>/dev/null)"
     if [ -n "$pin" ]; then
       printf '%s\n' "$pin" | write_atomic "${RUN_DIR}/session.json"
@@ -128,6 +146,8 @@ If the user sends '/sleep' or asks you to go to sleep: reply with a short goodby
 The sentinel ends the session a few seconds later. Do not run anything else after that.
 === END SESSION INSTRUCTIONS ===
 INSTRUCTIONS
+
+  deliver_wake_message
 }
 
 # stopped-at arms the daemon's idle timeout, so it exists only when the input

@@ -10,8 +10,55 @@
 set -euo pipefail
 
 PLUGIN_ROOT="${1:-.}"
-SENTINEL_DIR="${SENTINEL_DIR:-${HOME}/.claude/discord-sentinel}"
+DEFAULT_SENTINEL_DIR="${HOME}/.claude/discord-sentinel"
+SENTINEL_DIR="${SENTINEL_DIR:-${DEFAULT_SENTINEL_DIR}}"
 OS="$(uname -s)"
+
+# Print $1 as an absolute path with symlinks, "." and ".." resolved. Parts that
+# do not exist yet are kept as written.
+resolve_path() {
+  local path="$1" out="" part
+  local -a parts
+  case "$path" in
+    /*) ;;
+    *) path="${PWD}/${path}" ;;
+  esac
+  IFS=/ read -r -a parts <<<"$path"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *)
+        out="${out}/${part}"
+        if [ -d "$out" ]; then
+          out="$(cd -P "$out" && pwd -P)"
+          out="${out%/}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# The service units do not pass SENTINEL_DIR, so a service registered for another
+# directory would run its sentinel.ts against the default one and replace the
+# live daemon.
+check_install_dir() {
+  [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ] || return 0
+  if [ "$(resolve_path "$1")" != "$(resolve_path "$2")" ]; then
+    echo "Error: SENTINEL_DIR=$1 is not the default $2, and the service always manages the default directory." >&2
+    echo "Unset SENTINEL_DIR, or set SENTINEL_SKIP_SERVICE=1 to install files only." >&2
+    return 1
+  fi
+}
+
+check_install_dir "$SENTINEL_DIR" "$DEFAULT_SENTINEL_DIR" || exit 1
+if [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ]; then
+  # However it was spelled, the service gets the plain default path.
+  SENTINEL_DIR="$DEFAULT_SENTINEL_DIR"
+else
+  SENTINEL_DIR="$(resolve_path "$SENTINEL_DIR")"
+fi
 
 echo "Installing Discord Sentinel daemon..."
 echo "Detected OS: ${OS}"
@@ -119,14 +166,7 @@ if [ "${SENTINEL_SKIP_DEPS:-}" = "1" ]; then
   echo "SENTINEL_SKIP_DEPS=1 — not installing dependencies."
 else
   echo "Installing dependencies..."
-  (
-    cd "${SENTINEL_DIR}"
-    if [ -f bun.lock ]; then
-      bun install --silent --frozen-lockfile
-    else
-      bun install --silent
-    fi
-  )
+  (cd "${SENTINEL_DIR}" && bun install --silent --frozen-lockfile)
 fi
 
 # SENTINEL_SKIP_SERVICE=1 stops here: files only. Nothing below runs, so the

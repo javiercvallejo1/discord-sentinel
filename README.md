@@ -125,7 +125,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 
 The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
 
-The usage-limit recovery acts only when the prompt shows on two consecutive screen checks with no activity in between. A session in one long, silent tool call whose screen happens to show the prompt's two phrases can still be ended; `auto_recover_rate_limit: false` turns the recovery off.
+The usage-limit recovery needs the prompt on screen at two consecutive checks. A session waiting for input is then ended only if its last turn failed on the usage limit, never after a clean turn. A session in the middle of a turn is ended only if nothing was written to its transcript between the two checks; there, one long, silent tool call that happens to show the prompt's two phrases can still be ended. `auto_recover_rate_limit: false` turns the recovery off.
 
 ## Commands
 
@@ -188,6 +188,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | Billing error | Check your plan or API credits. |
 | Model not found | Fix `model` in `/configure`; it applies from the next session. |
 | A turn failed, with the error type (session still up) | Send your message again. |
+| A turn failed, with the error type, and the session has ended | DM the bot again. |
 | Sentinel started, managing N bots | Nothing: the daemon started or restarted. |
 | Updated to a version, restarting | Nothing. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |

@@ -37,8 +37,9 @@ import {
   closeSync,
   fstatSync,
   rmSync,
+  renameSync,
 } from 'fs'
-import { execFileSync } from 'child_process'
+import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
 import { join } from 'path'
 
@@ -49,8 +50,7 @@ const LOCKS_DIR = join(SENTINEL_DIR, 'locks')
 const LOGS_DIR = join(SENTINEL_DIR, 'logs')
 const PERSONALITIES_DIR = join(SENTINEL_DIR, 'personalities')
 const CHANNELS_DIR = join(homedir(), '.claude', 'channels')
-const PLUGIN_CACHE_DIR = join(homedir(), '.claude', 'plugins', 'cache', 'discord-sentinel', 'discord-sentinel')
-const SYNCED_VERSION_FILE = join(SENTINEL_DIR, '.synced-version')
+const PLUGINS_DIR = join(homedir(), '.claude', 'plugins')
 
 // Bounded retry on gateway reclaim. The lock monitor ticks every 3s; 10 attempts
 // = 30s of churn before we crash-restart. Long enough to ride out transient
@@ -133,7 +133,7 @@ function resetSessionState(state: BotState) {
 
 /**
  * Record a session this daemon has just launched. `startedAt` is from before the
- * launch: the session is ready once it writes its pin after that moment.
+ * launch: the session is ready once its hook touches run/<bot>/ready after that.
  */
 export function markLaunched(
   state: BotState,
@@ -238,6 +238,7 @@ export const MESSAGES: Record<string, string> = {
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   died_before_ready: '⚠️ **{label}** started but exited before it was ready, so your message was not handled. Run /doctor, then DM the bot again.',
+  sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}; still running the previous version. Run /doctor.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */
@@ -382,7 +383,7 @@ export function captureScreen(sessionId: string): string {
 }
 
 // ── Tick decisions ─────────────────────────────────────────────────────────────
-const NOT_READY_AFTER_MS = 2 * 60_000
+const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
 const IDLE_TRANSCRIPT_SLACK_MS = 10_000  // The transcript is still written just after a turn ends
 
 /** Everything one monitor tick knows about a bot. Times are epoch milliseconds. */
@@ -421,8 +422,9 @@ export function decideTick(i: TickInput): TickDecision {
   if (i.sessionActive && i.status === 'idle') return { transition: 'handoff' }
 
   if (!i.sessionActive && i.status === 'active') {
-    // Dying before it reported in is what a failed launch looks like, whenever it happens.
-    if (i.expectReady && !i.readyAt) {
+    // Dying soon, before it reported in, is what a failed launch looks like.
+    const justLaunched = i.sessionStartedAt !== undefined && i.now - i.sessionStartedAt < NOT_READY_AFTER_MS
+    if (i.expectReady && !i.readyAt && justLaunched) {
       if (i.launchedPinned && !i.freshRetried) return { transition: 'respawn-fresh' }
       return { transition: 'reclaim', notify: 'died_before_ready' }
     }
@@ -456,39 +458,74 @@ export function decideTick(i: TickInput): TickDecision {
   return {}
 }
 
-// ── Auto-sync from plugin cache ────────────────────────────────────────────────
-// When the marketplace plugin updates (user pushes to the discord-sentinel repo →
-// Claude Code refreshes the plugin cache), sync the runtime files from the new
-// version into the deployed location and restart the daemon. Without this, the
-// cache stays current but the long-running daemon still runs old code, and the
-// hook scripts/configs drift out of sync — that's how bugs like
-// 'session-start-hook.sh missing first-run setup' or
-// 'plugin.json in wrong location' silently pile up.
-//
-// The check runs every 60s. The daemon stores the last-synced version hash in
-// `.synced-version` (under SENTINEL_DIR). On change, copy files + exit cleanly;
-// launchd/systemd's KeepAlive restarts us with the new code.
+// ── Auto-sync from the installed plugin ────────────────────────────────────────
+// Updating the plugin changes Claude Code's copy of it, not the files this daemon
+// and its session hooks run from. At boot and every 60s the daemon compares the
+// two by version:
+//   newer    update: dependencies first, then the files, sentinel.ts last; exit
+//   equal    reconcile: restore companion files that are missing or differ
+//   older    skip: a stale snapshot must not downgrade us
+// launchd/systemd's KeepAlive restarts the daemon after an exit.
 
 const PLUGIN_SYNC_INTERVAL_MS = 60_000
+const SYNC_RETRY_AFTER_MS = 60 * 60_000  // After a failure, for the same version
+const INSTALL_TIMEOUT_MS = 120_000
+const PLUGIN_KEY = 'discord-sentinel@discord-sentinel'
+const DEPENDENCY_FILES = ['package.json', 'bun.lock']  // Deployed names
+const OBSOLETE_FILES = ['sentinel-lock.sh', 'session-start-hook.sh']
+const RESERVED_NAMES = ['.', '..', 'bots.json', 'locks', 'logs', 'personalities', 'run']
 
-// Files the deployed daemon owns, mapped from plugin-cache source path → deployed name.
-const PLUGIN_FILES_TO_SYNC: Array<[string, string, boolean]> = [
-  // [src relative to plugin root, deployed file name, executable]
-  ['sentinel/sentinel.ts',          'sentinel.ts',            false],
-  ['sentinel/sentinel-lock.sh',     'sentinel-lock.sh',       true],
-  ['scripts/discord-approve.sh',    'discord-approve.sh',     true],
-  ['scripts/add-bot.sh',            'add-bot',                true],
-  ['scripts/remove-bot.sh',         'remove-bot',             true],
-  ['scripts/uninstall-daemon.sh',   'uninstall',              true],
-  ['scripts/session-start-hook.sh', 'session-start-hook.sh',  true],
-  ['package.json',                  'package.json',           false],
+export interface RuntimeFile {
+  src: string  // Relative to the plugin root
+  dst: string  // File name in the sentinel directory
+  mode: number
+}
+
+/** For a source without sentinel/runtime-files.txt. */
+export const DEFAULT_RUNTIME_FILES: RuntimeFile[] = [
+  { src: 'sentinel/sentinel.ts',        dst: 'sentinel.ts',        mode: 0o644 },
+  { src: 'sentinel/runtime-files.txt',  dst: 'runtime-files.txt',  mode: 0o644 },
+  { src: 'package.json',                dst: 'package.json',       mode: 0o644 },
+  { src: 'bun.lock',                    dst: 'bun.lock',           mode: 0o644 },
+  { src: 'scripts/bot-hook.sh',         dst: 'bot-hook.sh',        mode: 0o755 },
+  { src: 'scripts/discord-approve.sh',  dst: 'discord-approve.sh', mode: 0o755 },
+  { src: 'scripts/add-bot.sh',          dst: 'add-bot',            mode: 0o755 },
+  { src: 'scripts/remove-bot.sh',       dst: 'remove-bot',         mode: 0o755 },
+  { src: 'scripts/uninstall-daemon.sh', dst: 'uninstall',          mode: 0o755 },
+  { src: 'scripts/doctor.sh',           dst: 'doctor',             mode: 0o755 },
 ]
 
-interface PluginVersion {
-  hash: string
-  path: string
-  mtimeMs: number
-  semver: [number, number, number] | null
+/**
+ * Parse runtime-files.txt: source<TAB>deployed name<TAB>octal mode, "#" starts a
+ * comment. Throws on any line install-daemon.sh would refuse.
+ */
+export function parseRuntimeManifest(text: string): RuntimeFile[] {
+  const files: RuntimeFile[] = []
+  for (const raw of text.split('\n')) {
+    const line = raw.split('#')[0]
+    if (!line.trim()) continue
+    const fields = line.replace(/^\t+|\t+$/g, '').split(/\t+/)
+    const [src, dst, mode] = fields
+    if (
+      fields.length !== 3 || !/^[0-7]{3}$/.test(mode) ||
+      src.startsWith('/') || src.split('/').includes('..') ||
+      dst.includes('/') || RESERVED_NAMES.includes(dst)
+    ) throw new Error(`bad line in runtime-files.txt: ${JSON.stringify(raw)}`)
+    files.push({ src, dst, mode: parseInt(mode, 8) })
+  }
+  return files
+}
+
+/** Where Claude Code says the plugin is installed, from installed_plugins.json. */
+export function pickInstallPath(installedPluginsJson: string, key = PLUGIN_KEY): string | null {
+  try {
+    const entries: any[] = JSON.parse(installedPluginsJson).plugins[key]
+    const updated = (e: any) => Date.parse(e.lastUpdated) || 0
+    const usable = entries.filter(e => typeof e?.installPath === 'string' && e.installPath)
+    return usable.sort((a, b) => updated(b) - updated(a))[0]?.installPath ?? null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -509,166 +546,242 @@ function semverCompare(a: [number, number, number], b: [number, number, number])
   return 0
 }
 
-/**
- * Pick the cache version we should treat as canonical.
- *
- * Selection priority:
- *   1. Higher SemVer (read from .claude-plugin/plugin.json inside each cache
- *      directory) wins.
- *   2. If two directories report the same SemVer, the most recently modified
- *      one wins.
- *   3. Directories without a parseable SemVer rank below any with one. When
- *      none have a SemVer, fall back to mtime so first-run hash-named dirs
- *      still resolve.
- *
- * Why not "latest by mtime"? Claude Code's plugin cache can hold multiple
- * directories for the same plugin name simultaneously — a SemVer-named dir
- * (e.g. `1.0.0/`) and a content-hash-named dir (e.g. `c6851c8783cf/`). The
- * mtime of those can flip on benign cache refreshes, and a stale older
- * snapshot reappearing with a fresh mtime would otherwise downgrade us.
- */
-function findLatestPluginVersion(): PluginVersion | null {
+export function decideSync(sourceVersion: string | null, deployedVersion: string | null): 'update' | 'reconcile' | 'skip' {
+  const source = parseSemver(sourceVersion)
+  if (!source) return 'skip'
+  const deployed = parseSemver(deployedVersion)
+  if (!deployed) return 'update'  // Nothing readable is deployed: repair it
+  const order = semverCompare(source, deployed)
+  return order > 0 ? 'update' : order === 0 ? 'reconcile' : 'skip'
+}
+
+/** The "version" of a package.json or plugin.json; null when it cannot be read. */
+function readVersion(path: string): string | null {
   try {
-    const entries = readdirSync(PLUGIN_CACHE_DIR)
-    let best: PluginVersion | null = null
-    for (const name of entries) {
-      const p = join(PLUGIN_CACHE_DIR, name)
-      try {
-        const stat = statSync(p)
-        if (!stat.isDirectory()) continue
-        const semver = parseSemver(readPluginVersionFromManifest(p))
-        const candidate: PluginVersion = { hash: name, path: p, mtimeMs: stat.mtimeMs, semver }
-        if (!best) {
-          best = candidate
-          continue
-        }
-        // SemVer ranks above mtime. Either or both can be null.
-        if (candidate.semver && best.semver) {
-          const cmp = semverCompare(candidate.semver, best.semver)
-          if (cmp > 0 || (cmp === 0 && candidate.mtimeMs > best.mtimeMs)) best = candidate
-        } else if (candidate.semver && !best.semver) {
-          best = candidate
-        } else if (!candidate.semver && !best.semver) {
-          if (candidate.mtimeMs > best.mtimeMs) best = candidate
-        }
-        // (candidate.semver null, best.semver non-null) → keep best.
-      } catch {}
+    const version = JSON.parse(readFileSync(path, 'utf8')).version
+    return typeof version === 'string' ? version : null
+  } catch {
+    return null
+  }
+}
+
+const pluginManifest = (root: string) => join(root, '.claude-plugin', 'plugin.json')
+
+/**
+ * The directory in the plugin cache with the highest version, the newest among
+ * equals. The cache can keep older snapshots beside the current one, and their
+ * mtimes move on benign refreshes, so mtime alone would downgrade us.
+ */
+function findCachedPlugin(cacheDir: string): string | null {
+  let best: { path: string; semver: [number, number, number]; mtimeMs: number } | null = null
+  let names: string[]
+  try { names = readdirSync(cacheDir) } catch { return null }
+  for (const name of names) {
+    const path = join(cacheDir, name)
+    const semver = parseSemver(readVersion(pluginManifest(path)))
+    const mtimeMs = mtimeOf(path)
+    if (!semver || mtimeMs === undefined) continue
+    const order = best ? semverCompare(semver, best.semver) : 1
+    if (order > 0 || (order === 0 && mtimeMs > best!.mtimeMs)) best = { path, semver, mtimeMs }
+  }
+  return best?.path ?? null
+}
+
+/** The plugin to sync from: the installed one, else the best one in the cache. */
+function findSyncSource(pluginsDir: string): string | null {
+  let installed: string | null = null
+  try { installed = pickInstallPath(readFileSync(join(pluginsDir, 'installed_plugins.json'), 'utf8')) } catch {}
+  if (installed && existsSync(pluginManifest(installed))) return installed
+  return findCachedPlugin(join(pluginsDir, 'cache', 'discord-sentinel', 'discord-sentinel'))
+}
+
+/** What a source deploys. Its own manifest must be complete. */
+function runtimeFilesOf(sourceRoot: string): RuntimeFile[] {
+  const manifest = join(sourceRoot, 'sentinel', 'runtime-files.txt')
+  if (existsSync(manifest)) return parseRuntimeManifest(readFileSync(manifest, 'utf8'))
+  return DEFAULT_RUNTIME_FILES.filter(f => existsSync(join(sourceRoot, f.src)))
+}
+
+function differs(from: string, to: string): boolean {
+  const wanted = readFileSync(from)
+  try { return !wanted.equals(readFileSync(to)) } catch { return true }
+}
+
+/**
+ * Copy the files that are missing from destDir or differ, and fix their modes.
+ * Writes nothing if any source file is missing. Each file is replaced in one
+ * step, since sessions may be running the hooks meanwhile.
+ */
+export function reconcileRuntimeFiles(
+  sourceRoot: string,
+  destDir: string,
+  files: RuntimeFile[],
+  opts: { skip?: string[] } = {},
+): { copied: string[]; depsChanged: boolean } {
+  for (const f of files) {
+    if (!existsSync(join(sourceRoot, f.src))) throw new Error(`${f.src} is missing from ${sourceRoot}`)
+  }
+  const copied: string[] = []
+  for (const f of files) {
+    if (opts.skip?.includes(f.dst)) continue
+    const from = join(sourceRoot, f.src)
+    const to = join(destDir, f.dst)
+    if (differs(from, to)) {
+      const temp = `${to}.tmp-${process.pid}`
+      copyFileSync(from, temp)
+      chmodSync(temp, f.mode)
+      renameSync(temp, to)
+      copied.push(f.dst)
+    } else if ((statSync(to).mode & 0o777) !== f.mode) {
+      chmodSync(to, f.mode)
     }
-    return best
-  } catch {
-    return null
+  }
+  return { copied, depsChanged: copied.some(name => DEPENDENCY_FILES.includes(name)) }
+}
+
+export function removeObsoleteFiles(destDir: string) {
+  for (const name of OBSOLETE_FILES) {
+    try { rmSync(join(destDir, name), { force: true }) } catch {}
   }
 }
 
-function readSyncedVersion(): string | null {
-  try {
-    return readFileSync(SYNCED_VERSION_FILE, 'utf8').trim() || null
-  } catch {
-    return null
-  }
+/** What the sync remembers between checks. */
+export interface SyncState {
+  busy: boolean
+  restarting: boolean
+  failedAt: Map<string, number>  // Source version → time of its last failure
+  loggedSkips: Set<string>
+}
+
+export function createSyncState(): SyncState {
+  return { busy: false, restarting: false, failedAt: new Map(), loggedSkips: new Set() }
+}
+
+export interface SyncOptions {
+  destDir: string
+  pluginsDir: string  // ~/.claude/plugins
+  state: SyncState
+  now: () => number
+  install: (cwd: string) => Promise<void>
+  notify: (message: string) => Promise<void>
+  restart: () => void
 }
 
 /**
- * Read the plugin's SemVer from .claude-plugin/plugin.json inside a cache
- * version directory. Returns null on any error so callers can fall back to
- * the hash-based label.
- */
-function readPluginVersionFromManifest(pluginPath: string): string | null {
-  try {
-    const raw = readFileSync(join(pluginPath, '.claude-plugin', 'plugin.json'), 'utf8')
-    const manifest = JSON.parse(raw) as { version?: string }
-    return manifest.version ?? null
-  } catch {
-    return null
-  }
-}
-
-/**
- * Read the SemVer from a package.json — used to discover the deployed runtime's
- * version, which we sync from the plugin's package.json (it's in
- * PLUGIN_FILES_TO_SYNC) but don't bring `.claude-plugin/plugin.json` for.
- */
-function readPackageJsonVersion(dir: string): string | null {
-  try {
-    const raw = readFileSync(join(dir, 'package.json'), 'utf8')
-    const pkg = JSON.parse(raw) as { version?: string }
-    return pkg.version ?? null
-  } catch {
-    return null
-  }
-}
-
-function writeSyncedVersion(hash: string) {
-  try { writeFileSync(SYNCED_VERSION_FILE, hash + '\n') } catch {}
-}
-
-/**
- * Compare deployed sync version to the latest in the plugin cache. If newer,
- * copy the runtime files into SENTINEL_DIR, notify the owner, and exit so
- * launchd/systemd auto-restarts us with the new code.
+ * Copy the source's package.json and bun.lock and install them. On failure both
+ * files go back to what they were.
  *
- * On the very first run after this feature is added, we record the current
- * cache version as the baseline and DON'T trigger an update — otherwise every
- * existing install would do a no-op self-restart on first boot.
+ * .update-pending marks the work as unfinished. Once package.json names the new
+ * version, only the marker shows that an interrupted sync still has files to
+ * copy, so the caller removes it after the last one.
  */
-async function checkPluginUpdate(): Promise<void> {
-  const latest = findLatestPluginVersion()
-  if (!latest) return
+async function installSourceDependencies(
+  o: SyncOptions,
+  source: string,
+  files: RuntimeFile[],
+  version: string,
+): Promise<boolean> {
+  const marker = join(o.destDir, '.update-pending')
+  const resuming = existsSync(marker)
+  const deps = files.filter(f => DEPENDENCY_FILES.includes(f.dst))
+  const previous = deps.map(f => {
+    const path = join(o.destDir, f.dst)
+    try { return { path, content: readFileSync(path) } } catch { return { path, content: null } }
+  })
 
-  const synced = readSyncedVersion()
+  writeFileSync(marker, `${version}\n`, { mode: 0o600 })
+  try {
+    reconcileRuntimeFiles(source, o.destDir, deps)
+    await o.install(o.destDir)
+    return true
+  } catch (err: any) {
+    log(`Auto-sync: installing dependencies for v${version} failed: ${err.message}`)
+    o.state.failedAt.set(version, o.now())
+    for (const { path, content } of previous) {
+      if (content) writeFileSync(path, content)
+      else rmSync(path, { force: true })
+    }
+    // When resuming, the files restored above are already the new ones.
+    if (!resuming) rmSync(marker, { force: true })
+    await o.notify(renderMessage('sync_failed', { version }))
+    return false
+  }
+}
 
-  const latestVersion = readPluginVersionFromManifest(latest.path) ?? latest.hash.slice(0, 12)
+async function syncOnce(o: SyncOptions, source: string, version: string) {
+  const marker = join(o.destDir, '.update-pending')
+  let action = decideSync(version, readVersion(join(o.destDir, 'package.json')))
+  if (action === 'reconcile' && existsSync(marker)) action = 'update'
 
-  if (!synced) {
-    // First run after auto-sync was enabled — record baseline, no restart.
-    writeSyncedVersion(latest.hash)
-    log(`Auto-sync baseline recorded: v${latestVersion} (cache=${latest.hash.slice(0, 12)})`)
+  const skip = (why: string) => {
+    if (!o.state.loggedSkips.has(version)) log(`Auto-sync skipped: ${why}`)
+    o.state.loggedSkips.add(version)
+  }
+  if (action === 'skip') return skip(`plugin v${version} is older than the deployed version`)
+
+  const files = runtimeFilesOf(source)
+  const packaged = files.find(f => f.dst === 'package.json')
+  if (packaged && readVersion(join(source, packaged.src)) !== version) {
+    return skip(`plugin v${version} has a package.json with another version`)
+  }
+  const restart = () => {
+    rmSync(marker, { force: true })
+    o.state.restarting = true
+    o.restart()
+  }
+
+  if (action === 'reconcile') {
+    const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
+    if (copied.length) log(`Auto-sync: restored ${copied.join(', ')} from plugin v${version}`)
+    const stale = files.some(f => DEPENDENCY_FILES.includes(f.dst) && differs(join(source, f.src), join(o.destDir, f.dst)))
+    if (stale && await installSourceDependencies(o, source, files, version)) {
+      log(`Auto-sync: dependencies updated for v${version}. Restarting...`)
+      restart()
+    }
     return
   }
 
-  if (synced === latest.hash) return
-
-  // Downgrade guard: refuse to sync a strictly lower SemVer than what's already
-  // deployed. The cache can hold multiple snapshots of the same plugin (e.g. a
-  // SemVer-named `1.0.0/` next to a hash-named `c685…/`); if the candidate's
-  // SemVer reads lower than the deployed `package.json`'s version we treat it
-  // as a stale snapshot, not an update.
-  const deployedSemver = parseSemver(
-    readPluginVersionFromManifest(SENTINEL_DIR) ?? readPackageJsonVersion(SENTINEL_DIR)
-  )
-  if (latest.semver && deployedSemver && semverCompare(latest.semver, deployedSemver) < 0) {
-    log(
-      `Auto-sync skipped: cache v${latestVersion} is lower than deployed v` +
-      `${deployedSemver.join('.')} — treating as stale snapshot.`
-    )
-    return
+  if (!packaged || !files.some(f => f.dst === 'sentinel.ts')) {
+    throw new Error('the source does not deploy sentinel.ts and package.json')
   }
+  // Everything is checked before the first write.
+  const missing = files.find(f => !existsSync(join(source, f.src)))
+  if (missing) throw new Error(`${missing.src} is missing from ${source}`)
 
-  log(`Plugin update detected: v${latestVersion} (cache=${latest.hash.slice(0, 12)}). Syncing files...`)
+  log(`Plugin update detected: v${version}. Syncing from ${source}`)
+  if (!await installSourceDependencies(o, source, files, version)) return
+  reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
+  reconcileRuntimeFiles(source, o.destDir, files.filter(f => f.dst === 'sentinel.ts'))
+  writeFileSync(join(o.destDir, '.synced-version'), `${version}\n`, { mode: 0o600 })
+  log(`Auto-sync: v${version} deployed. Restarting...`)
+  await o.notify(`🔄 **Discord Sentinel auto-synced** to v${version}. Restarting daemon to pick up new code.`)
+  restart()
+}
 
-  let copied = 0
-  for (const [srcRel, dstName, exec] of PLUGIN_FILES_TO_SYNC) {
-    const srcPath = join(latest.path, srcRel)
-    const dstPath = join(SENTINEL_DIR, dstName)
-    if (!existsSync(srcPath)) continue
-    try {
-      copyFileSync(srcPath, dstPath)
-      if (exec) chmodSync(dstPath, 0o755)
-      copied++
-    } catch (err: any) {
-      log(`  failed to sync ${srcRel} → ${dstName}: ${err.message}`)
-    }
-  }
-
-  writeSyncedVersion(latest.hash)
-  log(`Auto-sync: ${copied}/${PLUGIN_FILES_TO_SYNC.length} files synced. Restarting...`)
-
+/** One sync check. Skipped while one is running or once a restart is due. */
+export async function runPluginSync(o: SyncOptions): Promise<void> {
+  if (o.state.busy || o.state.restarting) return
+  o.state.busy = true
+  let version: string | null = null
   try {
-    await notifyOwner(`🔄 **Discord Sentinel auto-synced** to v${latestVersion}. Restarting daemon to pick up new code.`)
-  } catch {}
+    const source = findSyncSource(o.pluginsDir)
+    version = source && readVersion(pluginManifest(source))
+    if (!source || !version) return
+    if (o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS) return
+    await syncOnce(o, source, version)
+  } catch (err: any) {
+    if (version) o.state.failedAt.set(version, o.now())
+    log(`Auto-sync failed: ${err.message}`)
+  } finally {
+    o.state.busy = false
+  }
+}
 
-  // Give the notification a moment to flush, then exit. KeepAlive restarts us.
-  setTimeout(() => process.exit(0), 2000)
+function installDependencies(cwd: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, ['install', '--frozen-lockfile'], { cwd, timeout: INSTALL_TIMEOUT_MS },
+      err => err ? reject(err) : resolve())
+  })
 }
 
 // ── Channel auto-provisioning ──────────────────────────────────────────────────
@@ -752,6 +865,18 @@ function killSession(botName: string) {
     } catch {}
   }
   try { unlinkSync(getLockPath(botName)) } catch {}
+  quitScreen(screenNameFor(botName))
+}
+
+/**
+ * A lock whose PID is alive but has no screen session is left over: the PID may
+ * since have gone to another process (after a reboot, say), so it is not
+ * signalled. The lock monitor reclaims the gateway on its next tick.
+ */
+function dropStaleLock(botName: string) {
+  const lockPath = getLockPath(botName)
+  log(`[${botName}] Stale lock: PID ${readPid(lockPath)} is alive but there is no screen session — dropping the lock`)
+  try { unlinkSync(lockPath) } catch {}
   quitScreen(screenNameFor(botName))
 }
 
@@ -1088,7 +1213,7 @@ function prepareRunDir(botName: string, config: BotConfig, wake?: WakeMessage) {
   chmodSync(runDir, 0o700)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
@@ -1279,8 +1404,8 @@ function createClient(botName: string, config: BotConfig): Client {
       await disconnectBot(botName, state)
       state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
 
-      // Taken before the launch: the session counts as ready once it writes its
-      // pin after this moment, which can be before spawnSession returns.
+      // Taken before the launch: the session counts as ready once its hook
+      // reports in after this moment, which can be before spawnSession returns.
       const startedAt = Date.now()
       const launched = await spawnSession(botName, state.config, wake)
       if (launched) {
@@ -1377,6 +1502,7 @@ async function disconnectBot(botName: string, state: BotState): Promise<void> {
 const MONITOR_INTERVAL_MS = 3000
 const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
+const ALWAYS_SENT = ['died_before_ready', 'trust_prompt']  // They answer a wake the owner just sent
 
 /** What a monitor tick does beyond files and processes. Tests replace it. */
 export interface MonitorIO {
@@ -1393,17 +1519,17 @@ const monitorIO: MonitorIO = {
   connect: connectBot,
 }
 
-/** Tell the owner, at most once per cooldown. Not awaited: a slow request must not stall the monitor. */
+/** Tell the owner, throttled unless the message is in ALWAYS_SENT. Not awaited: a slow request must not stall the monitor. */
 function notifyBot(botName: string, state: BotState, key: string, io: MonitorIO) {
   const now = Date.now()
   state.notifiedAt ??= {}
-  if (now - (state.notifiedAt[key] ?? 0) < NOTIFY_COOLDOWN_MS) return
+  if (!ALWAYS_SENT.includes(key) && now - (state.notifiedAt[key] ?? 0) < NOTIFY_COOLDOWN_MS) return
   state.notifiedAt[key] = now
   const message = renderMessage(key, {
     label: state.config.label,
     bot: botName,
     project: state.config.project || poolConfig.default_project,
-    model: state.config.model ?? '',
+    model: state.config.model || "Claude Code's default",
   })
   io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
 }
@@ -1431,11 +1557,18 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   const runDir = runDirFor(botName)
   const pin = readSessionPin(runDir)
 
+  // A signal left over from an earlier session is no signal.
+  const during = (name: string) => {
+    const at = mtimeOf(join(runDir, name))
+    return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
+  }
+
+  const readyAt = during('ready')
   if (
     state.status === 'active' && state.readyAt === undefined &&
-    state.sessionStartedAt !== undefined && pin && pin.at >= state.sessionStartedAt
+    state.sessionStartedAt !== undefined && readyAt !== undefined
   ) {
-    state.readyAt = pin.at
+    state.readyAt = readyAt
     state.pendingWake = undefined
     rmSync(join(runDir, 'wake.txt'), { force: true })
     log(`[${botName}] Session ready`)
@@ -1455,11 +1588,6 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     }
   }
 
-  // A signal left over from an earlier session is no signal.
-  const during = (name: string) => {
-    const at = mtimeOf(join(runDir, name))
-    return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
-  }
   const failedAt = during('failure.json')
 
   return {
@@ -1565,7 +1693,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         state.pendingWake = undefined
         state.screenMisses = 0
-        killSession(botName)
+        if (kill === 'stale-screen') dropStaleLock(botName)
+        else killSession(botName)
         if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }
       if (notify) notifyBot(botName, state, notify, io)
@@ -1720,17 +1849,33 @@ if (import.meta.main) {
   try { chmodSync(SENTINEL_DIR, 0o700) } catch {}  // tokens live here: bots.json and the spawn wrappers
   pruneOldLogs()
   setInterval(pruneOldLogs, DAY_MS)
+  // Before any bot can start a session: completes an upgrade made by an older
+  // daemon, which copied only some of the files the sessions' hooks need.
+  removeObsoleteFiles(SENTINEL_DIR)
+  const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== '1'
+  const syncState = createSyncState()
+  const sync = (notify: SyncOptions['notify'], restart: SyncOptions['restart']) => runPluginSync({
+    destDir: SENTINEL_DIR, pluginsDir: PLUGINS_DIR, state: syncState, now: Date.now,
+    install: installDependencies, notify, restart,
+  })
+  // The owner and the tokens are not loaded yet: hold messages until they are.
+  const bootMessages: string[] = []
+  let restartAfterBoot = false
+  if (autoSync) {
+    await sync(async message => { bootMessages.push(message) }, () => { restartAfterBoot = true })
+  }
+
   await syncBots()
+  for (const message of bootMessages) await notifyOwner(message)
+  if (restartAfterBoot) process.exit(0)  // KeepAlive starts the new code
   watchRegistry()
   log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'not set — DMs ignored'}`)
 
   // Notify owner on startup (useful for crash recovery detection via launchd KeepAlive)
   notifyOwner(`Sentinel started — managing ${bots.size} bot(s)`).catch(() => {})
 
-  // Auto-sync from plugin cache: record baseline now, then poll every 60s.
-  // On a newer version detected, copies runtime files + exits so KeepAlive restarts us.
-  checkPluginUpdate().catch(err => log(`Initial plugin-sync check failed: ${err.message}`))
-  setInterval(() => {
-    checkPluginUpdate().catch(err => log(`Plugin-sync check failed: ${err.message}`))
-  }, PLUGIN_SYNC_INTERVAL_MS)
+  if (autoSync) {
+    // Give the notification a moment to flush, then exit. KeepAlive restarts us.
+    setInterval(() => sync(notifyOwner, () => setTimeout(() => process.exit(0), 2000)), PLUGIN_SYNC_INTERVAL_MS)
+  }
 }

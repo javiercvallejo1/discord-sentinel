@@ -5,17 +5,20 @@
  * SENTINEL_DIR must point at scratch space because sentinel.ts creates its
  * locks/logs/personalities directories as soon as it is imported.
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { spawnSync } from 'child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import {
   buildBotSettings,
   buildSpawnWrapper,
   buildWakePrompt,
   captureScreen,
   chooseResume,
+  createSyncState,
+  decideSync,
+  DEFAULT_RUNTIME_FILES,
   classifyScreen,
   claudeLaunchLine,
   decideTick,
@@ -32,14 +35,19 @@ import {
   newBotState,
   normalizePermissionMode,
   parseRegistry,
+  parseRuntimeManifest,
+  pickInstallPath,
   projectSessionsDir,
   pruneLogs,
   quitScreen,
   readSessionPin,
+  reconcileRuntimeFiles,
+  removeObsoleteFiles,
   redactSecrets,
   renderMessage,
   resolveClaudeBin,
   runDirFor,
+  runPluginSync,
   spawnSession,
   type TickInput,
 } from './sentinel.ts'
@@ -732,13 +740,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession('test-wake', config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -827,16 +835,16 @@ const activeBase: TickInput = {
   timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, failureHandledAt: 0,
 }
 const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
-const dead = { sessionActive: false, readyAt: undefined }
+const dead = { sessionActive: false, readyAt: undefined, now: t0 + minute }
 
 describe('decideTick', () => {
   test('1: hands the gateway to a session that appeared while idle', () => {
     expect(tick({ status: 'idle' })).toEqual({ transition: 'handoff' })
   })
 
-  test('2a: relaunches fresh when a pinned launch dies before it is ready, however late', () => {
+  test('2a: relaunches fresh when a pinned launch dies before it is ready', () => {
     expect(tick({ ...dead, launchedPinned: true })).toEqual({ transition: 'respawn-fresh' })
-    expect(tick({ ...dead, launchedPinned: true, now: t0 + 86_400_000 })).toEqual({ transition: 'respawn-fresh' })
+    expect(tick({ ...dead, launchedPinned: true, now: t0 + 2 * minute - 1 })).toEqual({ transition: 'respawn-fresh' })
   })
 
   test('2b: reports any other launch that dies before it is ready', () => {
@@ -848,6 +856,13 @@ describe('decideTick', () => {
   test('2c: reclaims quietly after a session that was ready, or that this daemon did not launch', () => {
     expect(tick({ sessionActive: false, launchedPinned: true })).toEqual({ transition: 'reclaim' })
     expect(tick({ ...dead, expectReady: false })).toEqual({ transition: 'reclaim' })
+  })
+
+  test('2a, 2b: only within two minutes of the launch; later it is a plain reclaim', () => {
+    const late = { ...dead, now: t0 + 3 * minute }
+    expect(tick(late)).toEqual({ transition: 'reclaim' })
+    expect(tick({ ...late, launchedPinned: true })).toEqual({ transition: 'reclaim' })
+    expect(tick({ ...dead, launchedPinned: true, now: t0 + 2 * minute })).toEqual({ transition: 'reclaim' })
   })
 
   test('3: ends a session whose screen is gone on two listings, not on one', () => {
@@ -1065,14 +1080,29 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(state.screenMisses).toBe(0)
   })
 
-  test('ends a session whose screen is gone on two listings', async () => {
-    const child = liveSession()
-    const state = launched()
-    listing = [`123.claude-${name}0`]
-    await ticks(state, 10)
-    await child.exited
-    expect(existsSync(lock())).toBe(false)
-    expect(logged()).toContain(`[${name}] Ending session: stale-screen`)
+  // The PID in a lock with no screen may by now be anyone's, after a reboot in
+  // particular. process.kill is stubbed: nothing here is a real process.
+  test('drops a lock whose screen is gone on two listings, without signalling its PID', async () => {
+    const pid = 999_999
+    writeFileSync(lock(), `${pid}\n`)
+    const kill = spyOn(process, 'kill').mockImplementation(() => true)
+    try {
+      const state = launched('pinned')
+      listing = [`123.claude-${name}0`]
+      await ticks(state, 9)
+      expect(existsSync(lock())).toBe(true)
+      await ticks(state)
+      expect(existsSync(lock())).toBe(false)
+      expect(kill.mock.calls.length).toBeGreaterThan(0)  // the liveness checks went through the stub
+      expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([])
+      expect(logged()).toContain(`[${name}] Ending session: stale-screen`)
+      expect(logged()).toContain(`[${name}] Stale lock: PID ${pid} is alive but there is no screen session — dropping the lock`)
+      await ticks(state)
+      expect(connects).toBe(1)
+      expect(sent).toEqual([])
+    } finally {
+      kill.mockRestore()
+    }
   })
 
   test('on first readiness drops the wake message, once', async () => {
@@ -1082,7 +1112,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     await ticks(state)
     expect(state.readyAt).toBeUndefined()
     expect(state.pendingWake).toEqual(wake)
-    pinNow()
+    put('ready')
     await ticks(state)
     expect(state.readyAt).toBeGreaterThan(0)
     expect(state.pendingWake).toBeUndefined()
@@ -1092,13 +1122,59 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(existsSync(join(run(), 'wake.txt'))).toBe(true)
   })
 
-  test('a pin older than the launch does not make the session ready', async () => {
+  test('a ready file older than the launch does not make the session ready, nor does a pin', async () => {
     liveSession()
-    pinNow()
-    utimesSync(join(run(), 'session.json'), new Date(hourAgo), new Date(hourAgo))
+    put('ready')
+    utimesSync(join(run(), 'ready'), new Date(hourAgo), new Date(hourAgo))
     const state = launched('pinned')
+    pinNow()
     await ticks(state)
     expect(state.readyAt).toBeUndefined()
+  })
+
+  // A hook without jq writes no pin; its sessions must not look dead.
+  test('a session that reported ready without a pin ends quietly', async () => {
+    const state = launched('pinned')
+    put('ready')
+    await ticks(state)
+    expect(state.status).toBe('idle')
+    expect(connects).toBe(1)
+    expect(sent).toEqual([])
+  })
+
+  test('always answers a lost wake or a trust prompt, but throttles other messages', async () => {
+    const state = launched('continue')
+    await ticks(state)
+    markLaunched(state, Date.now() - 1000, 'continue', wake)
+    await ticks(state)
+    expect(sent).toEqual(Array(2).fill(renderMessage('died_before_ready', { label: 'Test Tick' })))
+
+    sent = []
+    listing = [`124.claude-${name}`]
+    screenText = 'Quick safety check\n Yes, I trust this folder'
+    for (let i = 0; i < 2; i++) {
+      liveSession()
+      markLaunched(state, Date.now() - 1000, 'fresh')
+      await ticks(state, 5)
+    }
+    expect(sent).toHaveLength(2)
+
+    sent = []
+    screenText = "You've hit your limit\n /rate-limit-options"
+    for (let i = 0; i < 2; i++) {
+      liveSession()
+      markLaunched(state, Date.now() - 1000, 'fresh')
+      await ticks(state, 5)
+    }
+    expect(sent).toHaveLength(1)
+  })
+
+  test('names the default model when a missing model is reported and none is configured', async () => {
+    liveSession()
+    const state = launched()
+    put('failure.json', '{"error_type":"model_not_found"}')
+    await ticks(state)
+    expect(sent[0]).toContain("`Claude Code's default`")
   })
 
   test('/sleep ends the session, then reclaims without relaunching or complaining', async () => {
@@ -1133,7 +1209,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('ignores a trust prompt text on the screen of a session that is ready', async () => {
     const child = liveSession()
     const state = launched()
-    pinNow()
+    put('ready')
     listing = [`124.claude-${name}`]
     screenText = 'Quick safety check\n Yes, I trust this folder'
     await ticks(state, 5)
@@ -1144,7 +1220,6 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('reports a failed turn once per cooldown and ignores one from an earlier session', async () => {
     const child = liveSession()
     const state = launched()
-    pinNow()
     put('failure.json', '{"error_type":"billing_error"}')
     utimesSync(join(run(), 'failure.json'), new Date(hourAgo), new Date(hourAgo))
     await ticks(state)
@@ -1216,7 +1291,12 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(session).not.toBeNull()
     pids.push(session!.pid)
     markLaunched(state, startedAt, session!.resume)
-    await new Promise(r => setTimeout(r, 500))  // let screen draw the output
+    // Wait until screen has drawn the output.
+    for (let i = 0; i < 50; i++) {
+      const id = listScreenIds()?.find(id => id.endsWith(`.claude-${name}`))
+      if (id && captureScreen(id).includes('/rate-limit-options')) break
+      await new Promise(r => setTimeout(r, 100))
+    }
 
     const real = { ...io, listScreenIds: () => listScreenIds(), captureScreen }
     for (let i = 0; i < 5; i++) await monitorTick(name, state, real)
@@ -1272,5 +1352,377 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(state.status).toBe('idle')
     expect(sent).toEqual([renderMessage('died_before_ready', { label: 'Test Tick' })])
   }, 30000)
+})
+
+// ── Plugin sync ───────────────────────────────────────────────────────────────
+describe('decideSync', () => {
+  test('updates to a newer version, reconciles an equal one, skips an older or unknown one', () => {
+    expect(decideSync('2.0.0', '1.2.4')).toBe('update')
+    expect(decideSync('1.10.0', '1.9.9')).toBe('update')
+    expect(decideSync('2.0.0', '2.0.0')).toBe('reconcile')
+    expect(decideSync('1.0.0', '1.2.4')).toBe('skip')
+    expect(decideSync(null, '1.2.4')).toBe('skip')
+    expect(decideSync('c6851c8783cf', '1.2.4')).toBe('skip')
+  })
+
+  test('updates when the deployed version cannot be read', () => {
+    expect(decideSync('2.0.0', null)).toBe('update')
+  })
+})
+
+describe('pickInstallPath', () => {
+  const file = (entries: object[], key = 'discord-sentinel@discord-sentinel') =>
+    JSON.stringify({ version: 2, plugins: { [key]: entries } })
+
+  test('takes the entry updated last', () => {
+    expect(pickInstallPath(file([
+      { installPath: '/new', lastUpdated: '2026-11-30T10:00:00.000Z' },
+      { installPath: '/old', lastUpdated: '2026-01-01T10:00:00.000Z' },
+    ]))).toBe('/new')
+    expect(pickInstallPath(file([{ installPath: '/only' }], 'a@b'), 'a@b')).toBe('/only')
+  })
+
+  test('is null when there is nothing usable', () => {
+    for (const bad of ['{}', 'not json', 'null', file([]), file([{ lastUpdated: 'x' }]), '{"plugins":{"discord-sentinel@discord-sentinel":{}}}']) {
+      expect(pickInstallPath(bad)).toBeNull()
+    }
+  })
+})
+
+describe('parseRuntimeManifest', () => {
+  const contract = DEFAULT_RUNTIME_FILES.map(f => `${f.src}\t${f.dst}\t${f.mode.toString(8)}`).join('\n') + '\n'
+
+  test('reads the contract entries', () => {
+    const files = parseRuntimeManifest(contract)
+    expect(files).toHaveLength(10)
+    expect(files).toEqual(DEFAULT_RUNTIME_FILES)
+    expect(files.map(f => f.mode)).toEqual([0o644, 0o644, 0o644, 0o644, 0o755, 0o755, 0o755, 0o755, 0o755, 0o755])
+  })
+
+  test('agrees with the manifest the plugin ships', () => {
+    expect(parseRuntimeManifest(readFileSync(join(import.meta.dir, 'runtime-files.txt'), 'utf8'))).toEqual(DEFAULT_RUNTIME_FILES)
+  })
+
+  test('ignores comments anywhere on a line, blank lines and repeated tabs, as the installer does', () => {
+    expect(parseRuntimeManifest('# header\n\n  \t\na/b\t\tb\t755# trailing\n')).toEqual([{ src: 'a/b', dst: 'b', mode: 0o755 }])
+  })
+
+  test('refuses paths that leave the plugin or clobber the owner\'s data, and bad modes', () => {
+    for (const line of [
+      '../x\ty\t644', '/etc/x\ty\t644', 'a/../x\ty\t644', 'a/..\ty\t644', 'x\ta/y\t644', 'x\t..\t644', 'x\t.\t644',
+      ...['bots.json', 'locks', 'logs', 'personalities', 'run'].map(dst => `x\t${dst}\t644`),
+      'x\ty\t64', 'x\ty\t0644', 'x\ty\t888', 'x\ty', 'x\ty\t644\textra', 'x y 644',
+    ]) {
+      expect(() => parseRuntimeManifest(line)).toThrow()
+    }
+  })
+})
+
+/** A plugin tree with one small file per runtime file, and an empty deployment. */
+const fakePlugin = (root: string, version: string, marker = version) => {
+  for (const { src } of DEFAULT_RUNTIME_FILES) {
+    mkdirSync(dirname(join(root, src)), { recursive: true })
+    writeFileSync(join(root, src), `${src} ${marker}\n`)
+  }
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ version, marker }))
+  writeFileSync(join(root, 'sentinel', 'runtime-files.txt'),
+    DEFAULT_RUNTIME_FILES.map(f => `${f.src}\t${f.dst}\t${f.mode.toString(8)}`).join('\n') + '\n')
+  mkdirSync(join(root, '.claude-plugin'), { recursive: true })
+  writeFileSync(join(root, '.claude-plugin', 'plugin.json'), JSON.stringify({ version }))
+}
+
+describe('reconcileRuntimeFiles', () => {
+  let source: string
+  let dest: string
+  beforeEach(() => {
+    source = mkdtempSync(join(tmpdir(), 'sentinel-src-'))
+    dest = mkdtempSync(join(tmpdir(), 'sentinel-dst-'))
+    fakePlugin(source, '2.0.0')
+  })
+  afterEach(() => { for (const d of [source, dest]) rmSync(d, { recursive: true, force: true }) })
+
+  // Review Focus 3 — a 1.2.x daemon copied only its eight files
+  test('completes an upgrade made by a daemon that copied only some files', () => {
+    for (const name of ['sentinel.ts', 'package.json']) {
+      copyFileSync(join(source, name === 'sentinel.ts' ? 'sentinel/sentinel.ts' : name), join(dest, name))
+    }
+    const r = reconcileRuntimeFiles(source, dest, DEFAULT_RUNTIME_FILES, { skip: ['sentinel.ts'] })
+    expect(r.copied).toEqual(expect.arrayContaining(['bot-hook.sh', 'doctor', 'runtime-files.txt', 'bun.lock']))
+    expect(r.copied).not.toContain('package.json')
+    expect(mode(join(dest, 'bot-hook.sh'))).toBe(0o755)
+    expect(mode(join(dest, 'bun.lock'))).toBe(0o644)
+    expect(r.depsChanged).toBe(true)
+    expect(reconcileRuntimeFiles(source, dest, DEFAULT_RUNTIME_FILES, { skip: ['sentinel.ts'] })).toEqual({ copied: [], depsChanged: false })
+  })
+
+  test('replaces a file that differs, restores a lost mode, and leaves skipped files alone', () => {
+    reconcileRuntimeFiles(source, dest, DEFAULT_RUNTIME_FILES)
+    writeFileSync(join(dest, 'doctor'), 'stale')
+    writeFileSync(join(dest, 'sentinel.ts'), 'running')
+    chmodSync(join(dest, 'add-bot'), 0o600)
+    const r = reconcileRuntimeFiles(source, dest, DEFAULT_RUNTIME_FILES, { skip: ['sentinel.ts'] })
+    expect(r).toEqual({ copied: ['doctor'], depsChanged: false })
+    expect(mode(join(dest, 'add-bot'))).toBe(0o755)
+    expect(readFileSync(join(dest, 'sentinel.ts'), 'utf8')).toBe('running')
+    expect(readdirSync(dest).sort()).toEqual(DEFAULT_RUNTIME_FILES.map(f => f.dst).sort())  // no temp files
+  })
+
+  test('writes nothing when a listed source file is missing', () => {
+    rmSync(join(source, 'scripts', 'doctor.sh'))
+    expect(() => reconcileRuntimeFiles(source, dest, DEFAULT_RUNTIME_FILES)).toThrow('scripts/doctor.sh')
+    expect(readdirSync(dest)).toEqual([])
+  })
+})
+
+describe('removeObsoleteFiles', () => {
+  test('removes what earlier versions deployed, and nothing else', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-obsolete-'))
+    for (const name of ['sentinel-lock.sh', 'session-start-hook.sh', 'bots.json']) writeFileSync(join(dir, name), 'x')
+    removeObsoleteFiles(dir)
+    removeObsoleteFiles(dir)
+    expect(readdirSync(dir)).toEqual(['bots.json'])
+    rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe('runPluginSync', () => {
+  let root: string
+  let source: string
+  let dest: string
+  let installs: number
+  let installError: Error | null
+  let seenAtInstall: { pkg: string; code: string }
+  let sent: string[]
+  let restarts: number
+  let now: number
+  let state: ReturnType<typeof createSyncState>
+
+  const read = (name: string) => { try { return readFileSync(join(dest, name), 'utf8') } catch { return '' } }
+  const publish = (path: string) => writeFileSync(join(root, 'installed_plugins.json'),
+    JSON.stringify({ version: 2, plugins: { 'discord-sentinel@discord-sentinel': [{ installPath: path }] } }))
+  const sync = () => runPluginSync({
+    destDir: dest, pluginsDir: root, state, now: () => now,
+    install: async cwd => {
+      installs++
+      expect(cwd).toBe(dest)
+      seenAtInstall = { pkg: read('package.json'), code: read('sentinel.ts') }
+      if (installError) throw installError
+    },
+    notify: async message => { sent.push(message) },
+    restart: () => { restarts++ },
+  })
+  /** After the service manager restarts the daemon, the sync has nothing left to do. */
+  const expectSettled = async () => {
+    const before = [installs, restarts]
+    state = createSyncState()
+    await sync()
+    expect([installs, restarts]).toEqual(before)
+  }
+  /** Deploy a version as the installer would. */
+  const deploy = (version: string, marker = version) => {
+    const tree = join(root, `deployed-${marker}`)
+    fakePlugin(tree, version, marker)
+    reconcileRuntimeFiles(tree, dest, DEFAULT_RUNTIME_FILES)
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'sentinel-plugins-'))
+    source = join(root, 'source')
+    dest = join(root, 'dest')
+    mkdirSync(dest)
+    publish(source)
+    installs = 0; installError = null; sent = []; restarts = 0; now = Date.parse('2026-12-01T00:00:00Z')
+    state = createSyncState()
+  })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  test('updates: installs the new dependencies before copying the code, then restarts', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    await sync()
+    expect(installs).toBe(1)
+    expect(seenAtInstall.pkg).toContain('2.0.0')
+    expect(seenAtInstall.code).toContain('1.2.4')
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(read('doctor')).toContain('2.0.0')
+    expect(read('.synced-version')).toBe('2.0.0\n')
+    expect(sent).toHaveLength(1)
+    expect(restarts).toBe(1)
+    await sync()  // nothing more until the process has restarted
+    expect(installs).toBe(1)
+    await expectSettled()
+  })
+
+  test('restores the old files when the install fails, and waits an hour before trying that version again', async () => {
+    deploy('1.2.4')
+    rmSync(join(dest, 'bun.lock'))
+    const before = read('package.json')
+    fakePlugin(source, '2.0.0')
+    installError = new Error('offline')
+    await sync()
+    expect(read('package.json')).toBe(before)
+    expect(existsSync(join(dest, 'bun.lock'))).toBe(false)
+    expect(read('sentinel.ts')).toContain('1.2.4')
+    expect(read('doctor')).toContain('1.2.4')
+    expect(sent).toEqual([renderMessage('sync_failed', { version: '2.0.0' })])
+    expect(restarts).toBe(0)
+    now += 59 * 60_000
+    await sync()
+    expect(installs).toBe(1)
+    now += 60_000
+    installError = null
+    await sync()
+    expect(installs).toBe(2)
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(restarts).toBe(1)
+  })
+
+  test('tries a newer version at once, whatever happened to the last one', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    installError = new Error('offline')
+    await sync()
+    fakePlugin(source, '2.0.1')
+    installError = null
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.1')
+  })
+
+  // package.json already names the new version once dependencies are in, so an
+  // interrupted update must not look like a finished one.
+  test('finishes an update that was interrupted after the dependencies', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    copyFileSync(join(source, 'package.json'), join(dest, 'package.json'))
+    writeFileSync(join(dest, '.update-pending'), '2.0.0\n')
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(existsSync(join(dest, '.update-pending'))).toBe(false)
+    expect([installs, restarts]).toEqual([1, 1])
+    await expectSettled()
+  })
+
+  test('keeps an interrupted update pending when resuming it fails', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    copyFileSync(join(source, 'package.json'), join(dest, 'package.json'))
+    writeFileSync(join(dest, '.update-pending'), '2.0.0\n')
+    installError = new Error('offline')
+    await sync()
+    expect(existsSync(join(dest, '.update-pending'))).toBe(true)
+    now += 60 * 60_000
+    installError = null
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(restarts).toBe(1)
+  })
+
+  test('does not start a second sync while an install is running', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    await Promise.all([sync(), sync()])
+    expect([installs, restarts]).toEqual([1, 1])
+  })
+
+  // The deployed version would never catch up: an update on every restart.
+  test('skips a source whose package.json does not carry the plugin version', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    writeFileSync(join(source, '.claude-plugin', 'plugin.json'), JSON.stringify({ version: '2.0.1' }))
+    await sync()
+    expect(read('sentinel.ts')).toContain('1.2.4')
+    expect([installs, restarts]).toEqual([0, 0])
+  })
+
+  test('reconciles companion files of the same version without touching the running code', async () => {
+    deploy('2.0.0')
+    fakePlugin(source, '2.0.0')
+    writeFileSync(join(dest, 'sentinel.ts'), 'running')
+    rmSync(join(dest, 'bot-hook.sh'))
+    await sync()
+    expect(read('bot-hook.sh')).toContain('2.0.0')
+    expect(read('sentinel.ts')).toBe('running')
+    expect([installs, restarts, sent.length]).toEqual([0, 0, 0])
+  })
+
+  test('installs and restarts when reconciling changed the dependencies', async () => {
+    deploy('2.0.0')
+    fakePlugin(source, '2.0.0')
+    rmSync(join(dest, 'bun.lock'))
+    await sync()
+    expect([installs, restarts]).toEqual([1, 1])
+    expect(read('bun.lock')).toContain('2.0.0')
+    expect(existsSync(join(dest, '.update-pending'))).toBe(false)
+    await expectSettled()
+  })
+
+  test('keeps the companions and retries the dependencies later when that install fails', async () => {
+    deploy('2.0.0')
+    fakePlugin(source, '2.0.0')
+    rmSync(join(dest, 'bun.lock'))
+    rmSync(join(dest, 'bot-hook.sh'))
+    installError = new Error('offline')
+    await sync()
+    expect(read('bot-hook.sh')).toContain('2.0.0')
+    expect(existsSync(join(dest, 'bun.lock'))).toBe(false)  // still missing, so still to be done
+    expect(sent).toHaveLength(1)
+    await sync()
+    expect(installs).toBe(1)  // not before the hour is up
+    now += 60 * 60_000
+    installError = null
+    await sync()
+    expect([installs, restarts]).toEqual([2, 1])
+    await expectSettled()
+  })
+
+  test('leaves a deployment newer than the source alone', async () => {
+    deploy('2.0.0')
+    fakePlugin(source, '1.2.4')
+    await sync()
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect([installs, restarts]).toEqual([0, 0])
+    expect([...state.loggedSkips]).toEqual(['1.2.4'])
+  })
+
+  test('copies nothing from a source whose manifest is unsafe or does not deploy the daemon', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    for (const manifest of ['../x\ty\t644\n', 'package.json\tpackage.json\t644\n']) {
+      writeFileSync(join(source, 'sentinel', 'runtime-files.txt'), manifest)
+      now += 60 * 60_000
+      await sync()
+    }
+    expect(read('package.json')).toContain('1.2.4')
+    expect([installs, restarts]).toEqual([0, 0])
+  })
+
+  test('uses the built-in file list, as far as the source has it, when there is no manifest', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    rmSync(join(source, 'sentinel', 'runtime-files.txt'))
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.0.0')
+    expect(read('doctor')).toContain('2.0.0')
+    expect(read('runtime-files.txt')).not.toContain('2.0.0')
+    expect(restarts).toBe(1)
+    await expectSettled()
+  })
+
+  test('falls back to the highest version in the plugin cache', async () => {
+    deploy('1.2.4')
+    const cache = join(root, 'cache', 'discord-sentinel', 'discord-sentinel')
+    fakePlugin(join(cache, 'zzz'), '2.0.0')
+    fakePlugin(join(cache, 'aaa'), '2.1.0')
+    publish(join(root, 'gone'))
+    await sync()
+    expect(read('sentinel.ts')).toContain('2.1.0')
+  })
+
+  test('does nothing when there is no plugin source at all', async () => {
+    rmSync(join(root, 'installed_plugins.json'))
+    await sync()
+    expect(readdirSync(dest)).toEqual([])
+  })
 })
 

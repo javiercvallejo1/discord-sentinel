@@ -1,6 +1,9 @@
 #!/bin/bash
 #
 # uninstall-daemon.sh — Remove the sentinel daemon (macOS launchd or Linux systemd).
+#
+# Stops the service, ends the bot sessions and removes the deployed files.
+# bots.json, personalities/ and run/ are kept.
 
 set -euo pipefail
 
@@ -67,8 +70,33 @@ for lock in "${SENTINEL_DIR}"/locks/*.lock; do
   quit_screen "claude-${botname}"
 done
 
+# Remove the deployed files, as listed by the manifest installed with them (or,
+# for an install that predates it, the one in the plugin this script came from).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST="${SENTINEL_DIR}/runtime-files.txt"
+if [ ! -f "$MANIFEST" ]; then
+  MANIFEST="${SCRIPT_DIR}/../sentinel/runtime-files.txt"
+fi
+
+if [ -f "$MANIFEST" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    # Same comment rule as the installer: "#" starts one anywhere on a line.
+    IFS=$'\t' read -r _ dst _ <<<"${line%%#*}"
+    # Only plain file names, and never the owner's data.
+    case "$dst" in
+      "" | */* | . | .. | bots.json) continue ;;
+    esac
+    if [ -f "${SENTINEL_DIR}/${dst}" ]; then
+      rm -f "${SENTINEL_DIR}/${dst}"
+    fi
+  done <"$MANIFEST"
+  echo "Removed deployed files."
+else
+  echo "Warning: no runtime-files.txt found; deployed files were left in ${SENTINEL_DIR}/." >&2
+fi
+
 echo ""
-echo "Sentinel service removed."
+echo "Sentinel uninstalled."
 echo "Bot data preserved at: ${SENTINEL_DIR}/"
 echo "  To fully remove: rm -rf ${SENTINEL_DIR}/"
 echo "  Channel configs: ~/.claude/channels/discord-*/"

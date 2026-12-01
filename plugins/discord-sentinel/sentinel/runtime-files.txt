@@ -1,0 +1,10 @@
+sentinel/sentinel.ts	sentinel.ts	644
+sentinel/runtime-files.txt	runtime-files.txt	644
+package.json	package.json	644
+bun.lock	bun.lock	644
+scripts/bot-hook.sh	bot-hook.sh	755
+scripts/discord-approve.sh	discord-approve.sh	755
+scripts/add-bot.sh	add-bot	755
+scripts/remove-bot.sh	remove-bot	755
+scripts/uninstall-daemon.sh	uninstall	755
+scripts/doctor.sh	doctor	755

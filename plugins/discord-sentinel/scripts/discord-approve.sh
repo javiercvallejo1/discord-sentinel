@@ -63,6 +63,31 @@ input_string() {
 TOOL_NAME=$(input_string '.tool_name') || block "the hook input is not valid"
 [ -n "$TOOL_NAME" ] || block "the hook input is not valid"
 
+# ── The bot's own sleep command ─────────────────────────────────────────────
+# bot-hook.sh tells the model to run exactly one command to go to sleep. Its path
+# and bot name may contain a keyword below, so that exact string is exempt.
+
+# $1 as one single-quoted shell word. Keep identical to bot-hook.sh.
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# True only if $1, without surrounding whitespace, is this bot's sleep command.
+is_own_sleep_command() {
+  local LC_ALL=C
+  local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+  local dir expected command="$1"
+  [[ "$bot" =~ $name_re ]] || return 1
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
+  [ -n "$dir" ] || return 1
+  expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
+  # Trimming a very long string is slow, and it cannot be this command anyway.
+  [ ${#command} -le $((${#expected} + 256)) ] || return 1
+  command="${command#"${command%%[![:space:]]*}"}"
+  command="${command%"${command##*[![:space:]]}"}"
+  [ "$command" = "$expected" ]
+}
+
 # ── Define which tools need approval ────────────────────────────────────────
 # Matched with [[ =~ ]] rather than a pipe into grep -q: under pipefail an early
 # grep match on a long command reads as "no match".
@@ -75,6 +100,9 @@ FILE=""
 case "$TOOL_NAME" in
   Bash)
     CMD=$(input_string '.tool_input.command') || block "the Bash command could not be read"
+    if is_own_sleep_command "$CMD"; then
+      allow
+    fi
     shopt -s nocasematch
     if [[ "$CMD" =~ $DANGEROUS_COMMAND ]]; then
       NEEDS_APPROVAL=true

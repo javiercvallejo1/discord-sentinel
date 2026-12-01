@@ -70,6 +70,15 @@ describe('plugin manifests', () => {
     expect(readers).toEqual([])
   })
 
+  test('every file listed in runtime-files.txt exists', () => {
+    const sources = readFileSync(join(PLUGIN_ROOT, 'sentinel', 'runtime-files.txt'), 'utf8')
+      .split('\n')
+      .map(line => line.replace(/#.*/, '').split('\t')[0].trim())
+      .filter(Boolean)
+    expect(sources.length).toBeGreaterThan(0)
+    expect(sources.filter(source => !existsSync(join(PLUGIN_ROOT, source)))).toEqual([])
+  })
+
   test('the plugin ships no global hooks', () => {
     expect(existsSync(join(PLUGIN_ROOT, 'hooks'))).toBe(false)
   })

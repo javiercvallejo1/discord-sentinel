@@ -26,7 +26,7 @@ It prints one JSON object:
 - `config`: `owner_id`, `default_project`;
 - `bots`: per bot, `personality`, `status`, `session`, and its settings exactly as written in `bots.json`, `null` when unset: `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`.
 
-If `config` is null, the sentinel is not set up: suggest `/install` and stop. If `bots` is empty, say no bots are registered and suggest `/add-bot`.
+If `config` is null, there are no settings to show: if the command reported that `bots.json` is not valid JSON, point to `/doctor`, otherwise suggest `/install`; stop. If `bots` is empty, say no bots are registered and suggest `/add-bot`.
 
 ## Display
 

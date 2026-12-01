@@ -3,7 +3,8 @@
 # bot-hook.sh — Claude Code hooks for sentinel bot sessions only.
 #
 # Usage: bot-hook.sh <event> <bot> [type]
-#   session-start  records the session id, prints identity and instructions
+#   session-start  records the session id, prints identity and instructions, and
+#                  delivers the DM that woke the bot (run/<bot>/wake.txt), once
 #   stop           marks the end of a turn
 #   stop-failure   records why a turn failed ([type], e.g. rate_limit)
 #
@@ -64,6 +65,17 @@ write_atomic() {
 # $1 as one single-quoted shell word.
 shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Print the DM that woke this session and delete it, so that a later compact or
+# clear cannot replay it. The text is data: it is only ever passed to printf '%s'.
+deliver_wake_message() {
+  local file="${RUN_DIR}/wake.txt" content
+  [ -f "$file" ] || return 0
+  # The "x" keeps $(...) from stripping the message's trailing newlines.
+  content="$(cat "$file" 2>/dev/null && printf x)" || return 0
+  rm -f "$file"
+  printf '=== WAKE MESSAGE ===\n%s\n=== END WAKE MESSAGE ===\n' "${content%x}"
 }
 
 session_start() {
@@ -129,6 +141,8 @@ If the user sends '/sleep' or asks you to go to sleep: reply with a short goodby
 The sentinel ends the session a few seconds later. Do not run anything else after that.
 === END SESSION INSTRUCTIONS ===
 INSTRUCTIONS
+
+  deliver_wake_message
 }
 
 # stopped-at arms the daemon's idle timeout, so it exists only when the input

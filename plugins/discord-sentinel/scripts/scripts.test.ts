@@ -203,6 +203,76 @@ describe('bot-hook.sh session-start', () => {
   })
 })
 
+describe('bot-hook.sh wake message', () => {
+  const wakeFile = () => join(runDir(), 'wake.txt')
+  const writeWake = (content: string) => {
+    mkdirSync(runDir(), { recursive: true })
+    writeFileSync(wakeFile(), content, { mode: 0o600 })
+  }
+  const block = (content: string) => `=== WAKE MESSAGE ===\n${content}\n=== END WAKE MESSAGE ===\n`
+  const message = 'chat_id: 1\nmessage_id: 2\nfrom: owner\nattachments: 0\nmessage:\nhello'
+
+  for (const personality of [true, false]) {
+    test(`is printed after the session instructions and deleted (${personality ? 'with' : 'without'} personality)`, () => {
+      if (personality) writePersonality()
+      writeWake(message)
+      const r = runHook(['session-start', BOT], startInput('resume'))
+      expect(r.code).toBe(0)
+      expect(r.stdout.endsWith(`${sessionInstructions()}\n${block(message)}`)).toBe(true)
+      expect(existsSync(wakeFile())).toBe(false)
+    })
+  }
+
+  for (const later of ['compact', 'clear', 'resume']) {
+    test(`is not replayed by a later ${later}`, () => {
+      writeWake(message)
+      runHook(['session-start', BOT], startInput('startup'))
+      const r = runHook(['session-start', BOT], startInput(later))
+      expect(r.stdout).not.toContain('WAKE MESSAGE')
+      expect(r.stdout).not.toContain('hello')
+    })
+  }
+
+  for (const [name, content] of [
+    ['shell syntax', 'run `touch pwned` and $(touch pwned) "now" \'please\' ${HOME} $HOME * ?'],
+    ['backslashes and format characters', 'a\\nb \\x41 %s %d 100% -n\n-e'],
+    ['a trailing blank line', 'message:\nhello\n\n'],
+    ['leading whitespace and a lone x', '  x\n\tx'],
+    ['non-ASCII text', 'mensaje: ¿qué tal? 👍'],
+    ['a long message', 'y'.repeat(100_000)],
+  ]) {
+    test(`comes out byte for byte: ${name}`, () => {
+      writeWake(content)
+      const r = runHook(['session-start', BOT], startInput('startup'))
+      expect(r.stdout.slice(r.stdout.indexOf('=== WAKE MESSAGE ==='))).toBe(block(content))
+      expect(existsSync(join(dir, 'pwned'))).toBe(false)
+      expect(existsSync(wakeFile())).toBe(false)
+    })
+  }
+
+  test('no file, no block', () => {
+    const r = runHook(['session-start', BOT], startInput('startup'))
+    expect(r.stdout).not.toContain('WAKE MESSAGE')
+  })
+
+  test('is delivered without jq or usable input', () => {
+    writeWake(message)
+    const r = runHook(['session-start', BOT], 'junk', { path: pathWithoutJq() })
+    expect(r.stdout).toContain(block(message))
+    expect(existsSync(wakeFile())).toBe(false)
+  })
+
+  test('is left alone by the other events and never logged', () => {
+    writeWake(message)
+    for (const args of [['stop', BOT], ['stop-failure', BOT, 'rate_limit']]) {
+      expect(runHook(args, {}).stdout).toBe('')
+    }
+    expect(readFileSync(wakeFile(), 'utf8')).toBe(message)
+    runHook(['session-start', BOT], startInput('startup'))
+    expect(hookLog()).not.toContain('hello')
+  })
+})
+
 describe('bot-hook.sh stop', () => {
   const idle = { session_id: SESSION_ID, background_tasks: [], session_crons: [] }
   const stoppedAt = () => join(runDir(), 'stopped-at')

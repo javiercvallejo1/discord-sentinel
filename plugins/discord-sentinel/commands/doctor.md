@@ -26,16 +26,17 @@ Give a one-line verdict, then every `FAIL` followed by every `WARN`, each with w
 | id | Checks | Usual fix |
 |---|---|---|
 | `deps` | bun, jq, screen, curl, claude | Install the missing tool |
-| `service` | launchd / systemd service | `/sentinel start`, then `/sentinel logs` |
+| `service` | The launchd / systemd service is running; on Linux, that its unit leaves bot sessions running across daemon restarts | Stopped: `/sentinel start`, then `/sentinel logs`. Unit warning: `/update`. "Skipped" or "not the one the service manages" is expected for a second install directory |
 | `version` | Deployed daemon matches the installed plugin | `/update` |
-| `registry` | `bots.json`: valid, mode 0600, `owner_id`, bot names, `permission_mode` | `/configure`, or `chmod 600` the file |
+| `registry` | `bots.json`: valid, mode 0600, bot names, each bot has a token, `permission_mode` known, `_config.owner_id` a non-empty quoted string (an unquoted number counts as not set). A missing owner is a `WARN` until a bot is registered, then a `FAIL` | `/configure`, or `chmod 600` the file |
 | `project` | The bot's project folder exists | Create it, or change it with `/configure` |
 | `trust` | Claude Code trusts the project folder | Run `claude` in that folder once and accept the prompt |
-| `personality` | The bot has a personality file | Write one with `/configure` |
-| `lock` | Session lock and `screen` session agree | `/sentinel status`; attach with `screen -r claude-<bot>` |
+| `personality` | The bot has a personality file | Nothing required: the next session asks for one. Or write it with `/configure` |
+| `lock` | Session lock and `screen` session agree | Follow the line: delete a stale lock only if no session is running; look at a stray session with `screen -r claude-<bot>` |
 | `pin` | The saved conversation's transcript exists | Nothing to repair: the next session starts fresh |
+| `online` | Only with `--online`: Discord accepts the bot's token | Reset the token in the Discord Developer Portal and store the new one with `/configure` |
 | `relay` | Claude Code is new enough to relay permission prompts for a non-`bypass` mode | Update Claude Code to 2.1.234 or later |
-| `logs` | Log folder permissions; no tokens in log files | Reset that bot's token in the Discord Developer Portal, save the new one in `bots.json`, delete the named file |
+| `logs` | The log folder exists with mode 0700; no tokens in log files | Fix the mode, or `/update` if the folder is missing. For a token: reset it in the Developer Portal, store the new one with `/configure`, delete the named file |
 
 ## Rules
 

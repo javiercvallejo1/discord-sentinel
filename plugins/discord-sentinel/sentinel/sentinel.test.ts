@@ -15,11 +15,14 @@ import {
   claudeLaunchLine,
   hasResumableSession,
   isOwnerDm,
+  isValidBotName,
   launchInScreen,
   matchScreenSessions,
   parseRegistry,
   projectSessionsDir,
+  pruneLogs,
   quitScreen,
+  redactSecrets,
 } from './sentinel.ts'
 
 const CLAUDE = '/usr/local/bin/claude'
@@ -241,6 +244,51 @@ describe('buildSpawnWrapper', () => {
     const withApproval = buildSpawnWrapper(wrapperOptions({ config: { token: 'tok', label: 'agent-1', approval_channel: '99' } }))
     expect(withApproval).toContain("export DISCORD_APPROVE_CHANNEL_ID='99'")
     expect(withApproval).toContain("export DISCORD_APPROVE_USER_ID='42'")
+  })
+})
+
+// ── Names, secrets and logs ───────────────────────────────────────────────────
+describe('isValidBotName', () => {
+  test('accepts letters, digits, "-" and "_" after a leading letter or digit', () => {
+    expect(isValidBotName('agent-1')).toBe(true)
+  })
+
+  test('rejects names that are empty, unsafe in a path or shell, or over 64 characters', () => {
+    for (const bad of ['', '../x', 'a b', '-lead', 'a/b', 'x'.repeat(65)]) expect(isValidBotName(bad)).toBe(false)
+  })
+})
+
+describe('redactSecrets', () => {
+  test('replaces anything shaped like a Discord token', () => {
+    const shaped = 'M'.repeat(24) + '.' + 'a'.repeat(6) + '.' + 'b'.repeat(27)
+    expect(redactSecrets(`login failed: ${shaped}`)).toBe('login failed: [REDACTED]')
+  })
+
+  test('replaces known secrets whatever their shape', () => {
+    expect(redactSecrets('token abc123 rejected', ['abc123'])).toBe('token [REDACTED] rejected')
+  })
+
+  test('ignores an empty known secret', () => {
+    expect(redactSecrets('Session ended — reclaiming gateway', [''])).toBe('Session ended — reclaiming gateway')
+  })
+})
+
+describe('pruneLogs', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-logs-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('removes only daily logs older than the retention window', () => {
+    const today = `sentinel-${new Date().toISOString().slice(0, 10)}.log`
+    for (const name of ['sentinel-2026-01-01.log', today, 'hook.log']) writeFileSync(join(dir, name), 'x\n')
+    expect(pruneLogs(dir, Date.parse('2026-12-01T00:00:00Z'))).toEqual(['sentinel-2026-01-01.log'])
+    expect(existsSync(join(dir, 'sentinel-2026-01-01.log'))).toBe(false)
+    expect(existsSync(join(dir, today))).toBe(true)
+    expect(existsSync(join(dir, 'hook.log'))).toBe(true)
+  })
+
+  test('returns nothing when the logs directory does not exist', () => {
+    expect(pruneLogs(join(dir, 'missing'), Date.now())).toEqual([])
   })
 })
 

@@ -1,7 +1,7 @@
 ---
 name: update
 description: Update the sentinel daemon to match the latest plugin version
-allowed_tools: ["Bash", "Read"]
+allowed-tools: ["Bash", "Read"]
 ---
 
 # Update Discord Sentinel Daemon

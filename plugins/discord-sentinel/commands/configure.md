@@ -1,7 +1,7 @@
 ---
 name: configure
 description: Reconfigure Discord Sentinel settings — owner ID, default project, bot personalities, or approval hook
-allowed_tools: ["Bash", "Read", "Write"]
+allowed-tools: ["Bash", "Read", "Write"]
 ---
 
 # Configure Discord Sentinel

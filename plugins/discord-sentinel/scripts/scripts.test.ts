@@ -572,9 +572,7 @@ describe('install and uninstall', () => {
     }
     copyFileSync(join(REPO_PLUGIN, 'sentinel', 'runtime-files.txt'), join(plugin, 'sentinel', 'runtime-files.txt'))
     for (const { src } of manifest()) {
-      // A stand-in for a source that does not exist yet.
-      if (existsSync(join(REPO_PLUGIN, src))) copyFileSync(join(REPO_PLUGIN, src), join(plugin, src))
-      else writeFileSync(join(plugin, src), '#!/bin/bash\n')
+      copyFileSync(join(REPO_PLUGIN, src), join(plugin, src))
       // Wrong on purpose: the installer has to apply the manifest's mode.
       chmodSync(join(plugin, src), 0o700)
     }
@@ -674,15 +672,15 @@ describe('install and uninstall', () => {
     expect(existsSync(join(target, 'sentinel.ts'))).toBe(false)
   })
 
-  test('warns about a missing source and carries on', () => {
-    rmSync(join(plugin, 'scripts', 'doctor.sh'))
-    rmSync(join(plugin, 'scripts', 'add-bot.sh'))
-    const r = install()
-    expect(r.code).toBe(0)
-    expect(r.stderr).toContain('scripts/doctor.sh')
-    expect(r.stderr).toContain('scripts/add-bot.sh')
-    expect(existsSync(join(target, 'remove-bot'))).toBe(true)
-  })
+  for (const missing of ['scripts/doctor.sh', 'bun.lock']) {
+    test(`a missing source (${missing}) is an error and nothing is written`, () => {
+      rmSync(join(plugin, missing))
+      const r = install()
+      expect(r.code).not.toBe(0)
+      expect(r.stderr).toContain(missing)
+      expect(existsSync(target)).toBe(false)
+    })
+  }
 
   test('fails clearly without a manifest', () => {
     rmSync(join(plugin, 'sentinel', 'runtime-files.txt'))
@@ -758,5 +756,441 @@ describe('install and uninstall', () => {
     expect(uninstall().code).toBe(0)
     expect(existsSync(join(target, 'sentinel.ts'))).toBe(false)
     expect(existsSync(join(target, 'bots.json'))).toBe(true)
+  })
+})
+
+// ── doctor.sh ───────────────────────────────────────────────────────────────
+
+describe('doctor.sh', () => {
+  const REPO_PLUGIN = join(import.meta.dir, '..')
+  // Deliberately not token-shaped: only reading bots.json can reveal it.
+  const TOKEN = 'test-secret-token-value'
+  // Assembled so that no token-shaped literal sits in the repository.
+  const SHAPED = 'M'.repeat(24) + '.' + 'a'.repeat(6) + '.' + 'b'.repeat(27)
+
+  let target: string // the temporary install doctor looks at
+  let home: string
+  let project: string
+  let fakes: string
+
+  const put = (path: string, text: string, fileMode = 0o600) => {
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, text)
+    chmodSync(path, fileMode)
+  }
+  const inTarget = (path: string) => join(target, path)
+  const fake = (name: string, body: string) => put(join(fakes, name), `#!/bin/bash\n${body}\n`, 0o755)
+  const sibling = (name: string) => join(outer, name)
+
+  type Bot = Record<string, unknown>
+  const writeBots = (bots: Record<string, Bot>, config: Bot = { owner_id: '123456789' }, fileMode = 0o600) =>
+    put(inTarget('bots.json'), JSON.stringify({ _config: config, ...bots }, null, 2), fileMode)
+  const oneBot = (extra: Bot = {}) => writeBots({ 'test-one': { token: TOKEN, label: 'One', project, ...extra } })
+  const trust = (...paths: string[]) =>
+    put(join(home, '.claude.json'),
+      JSON.stringify({ projects: Object.fromEntries(paths.map(p => [p, { hasTrustDialogAccepted: true }])) }))
+  const installedPlugin = (...entries: Array<[version: string, lastUpdated: string]>) => {
+    const list = entries.map(([version, lastUpdated]) => {
+      const installPath = sibling(`plugin-${version}`)
+      put(join(installPath, '.claude-plugin', 'plugin.json'), JSON.stringify({ version }))
+      return { installPath, lastUpdated }
+    })
+    put(join(home, '.claude', 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list } }))
+  }
+  /** A screen whose -ls lists exactly these session names. */
+  const screens = (...names: string[]) => {
+    const rows = names.map((n, i) => `\\t${1000 + i}.${n}\\t(Detached)\\n`).join('')
+    fake('screen', names.length
+      ? `printf 'There are screens on:\\n${rows}${names.length} Sockets in /tmp/x.\\n'`
+      : `echo 'No Sockets found in /tmp/x.'; exit 1`)
+  }
+
+  beforeEach(() => {
+    target = sibling('install')
+    home = sibling('home')
+    project = sibling('projects/app')
+    fakes = sibling('doctor-fakes')
+    for (const d of [target, home, project, fakes, inTarget('logs'), inTarget('locks'),
+      inTarget('personalities'), inTarget('run')]) mkdirSync(d, { recursive: true })
+    chmodSync(inTarget('logs'), 0o700)
+    copyFileSync(join(import.meta.dir, 'doctor.sh'), inTarget('doctor'))
+    chmodSync(inTarget('doctor'), 0o755)
+    put(inTarget('package.json'), '{"version":"2.0.0"}')
+    for (const tool of ['claude', 'launchctl', 'systemctl']) {
+      fake(tool, `echo "${tool} $*" >>'${sibling('tripped.log')}'`)
+    }
+    // Records arguments and stdin apart; answers with the status in the environment.
+    fake('curl', `printf '%s\\n' "$*" >>'${sibling('curl.args')}'\ncat >>'${sibling('curl.stdin')}'\nprintf '%s' "\${FAKE_HTTP:-200}"\nexit "\${FAKE_CURL_EXIT:-0}"`)
+    screens()
+    oneBot()
+    put(inTarget('personalities/test-one.md'), 'me\n')
+    trust(project)
+    installedPlugin(['2.0.0', '2026-12-01T00:00:00Z'])
+  })
+
+  function doctor(args: string[] = [], opts: { env?: Record<string, string>; script?: string; path?: string } = {}) {
+    const r = Bun.spawnSync([opts.script ?? inTarget('doctor'), ...args], {
+      env: {
+        PATH: `${fakes}:${opts.path ?? process.env.PATH ?? ''}`,
+        HOME: home,
+        SENTINEL_SKIP_SERVICE: '1',
+        ...opts.env,
+      },
+      cwd: outer,
+      timeout: 15_000,
+    })
+    const stdout = r.stdout.toString()
+    const stderr = r.stderr.toString()
+    // Nothing may call claude or reach the service, and no secret may be printed.
+    expect(existsSync(sibling('tripped.log'))).toBe(false)
+    for (const secret of [TOKEN, SHAPED]) expect(stdout + stderr).not.toContain(secret)
+    const lines = stdout.split('\n').filter(Boolean)
+    const find = (level: string, id: string) => lines.filter(l => l.startsWith(`${level} ${id} — `))
+    return { code: r.exitCode, stdout, stderr, lines, find }
+  }
+
+  describe('checks', () => {
+    test('a healthy install has no FAIL and exits 0', () => {
+      const r = doctor()
+      expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
+      expect(r.code).toBe(0)
+      for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'relay', 'logs']) {
+        expect([id, r.find('PASS', id).length]).toEqual([id, 1])
+      }
+      expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
+      expect(existsSync(sibling('curl.args'))).toBe(false)
+    })
+
+    test('a freshly installed directory passes, checked by its deployed copy', () => {
+      rmSync(target, { recursive: true })
+      const install = Bun.spawnSync([join(import.meta.dir, 'install-daemon.sh'), REPO_PLUGIN], {
+        env: {
+          PATH: `${fakes}:${process.env.PATH ?? ''}`, HOME: home, SENTINEL_DIR: target,
+          SENTINEL_SKIP_SERVICE: '1', SENTINEL_SKIP_DEPS: '1',
+        },
+        cwd: outer,
+      })
+      expect(install.exitCode).toBe(0)
+      writeBots({})
+      const r = doctor()
+      expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
+      expect(r.code).toBe(0)
+    })
+
+    test('SENTINEL_DIR overrides the directory of the script', () => {
+      const elsewhere = sibling('elsewhere-doctor')
+      copyFileSync(inTarget('doctor'), elsewhere)
+      chmodSync(elsewhere, 0o755)
+      const r = doctor([], { script: elsewhere, env: { SENTINEL_DIR: target } })
+      expect(r.find('PASS', 'registry')).toHaveLength(1)
+      expect(r.code).toBe(0)
+    })
+
+    test('a missing dependency fails deps', () => {
+      const bin = pathWithoutJq()
+      const r = doctor([], { path: bin })
+      expect(r.find('FAIL', 'deps')[0]).toContain('jq')
+      expect(r.code).toBe(1)
+    })
+
+    for (const [name, arrange, wanted] of [
+      ['mode 0644', () => chmodSync(inTarget('bots.json'), 0o644), '0600'],
+      ['no file', () => rmSync(inTarget('bots.json')), 'bots.json'],
+      ['invalid JSON', () => put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`), 'JSON'],
+      ['no owner_id', () => writeBots({}, { owner_id: '' }), 'owner_id'],
+      ['an invalid bot name', () => writeBots({ '../x': { token: TOKEN } }), '../x'],
+      ['a token as a bot name', () => writeBots({ [SHAPED]: { token: TOKEN } }), '[redacted]'],
+      ['an entry that is not an object', () => put(inTarget('bots.json'),
+        `{"_config":{"owner_id":"1"},"test-one":"${TOKEN}"}`), 'test-one'],
+      ['a bot without a token', () => writeBots({ 'test-one': { project } }), 'token'],
+    ] as const) {
+      test(`registry fails on ${name}`, () => {
+        arrange()
+        const r = doctor()
+        expect(r.find('FAIL', 'registry')).toHaveLength(1)
+        expect(r.find('FAIL', 'registry')[0]).toContain(wanted)
+        expect(r.code).toBe(1)
+      })
+    }
+
+    test('registry warns about an unknown permission_mode', () => {
+      oneBot({ permission_mode: 'atuo' })
+      const r = doctor()
+      expect(r.find('WARN', 'registry')[0]).toContain('atuo')
+      expect(r.code).toBe(0)
+    })
+
+    test('a token pasted into another field is not printed', () => {
+      oneBot({ project: `/nope/${TOKEN}`, permission_mode: SHAPED })
+      doctor()
+      doctor(['--status'])
+    })
+
+    test('a missing project fails', () => {
+      oneBot({ project: sibling('gone') })
+      const r = doctor()
+      expect(r.find('FAIL', 'project')[0]).toContain('test-one')
+      expect(r.code).toBe(1)
+    })
+
+    test('a bot without a project is checked against default_project', () => {
+      writeBots({ 'test-one': { token: TOKEN } }, { owner_id: '1', default_project: project })
+      expect(doctor().find('PASS', 'project')[0]).toContain(project)
+    })
+
+    test('without any project setting the check uses ~/Documents', () => {
+      writeBots({ 'test-one': { token: TOKEN } })
+      mkdirSync(join(home, 'Documents'))
+      expect(doctor().find('PASS', 'project')[0]).toContain(join(home, 'Documents'))
+    })
+
+    test('trust is inherited from a trusted parent', () => {
+      trust(sibling('projects'))
+      expect(doctor().find('PASS', 'trust')).toHaveLength(1)
+    })
+
+    for (const [name, arrange] of [
+      ['nothing above is trusted', () => trust(sibling('projects/other'), `${project}-2`, join(project, 'sub'))],
+      ['the folder is listed as not accepted', () => put(join(home, '.claude.json'),
+        JSON.stringify({ projects: { [project]: { hasTrustDialogAccepted: false } } }))],
+      ['.claude.json is missing', () => rmSync(join(home, '.claude.json'))],
+      ['.claude.json is broken', () => put(join(home, '.claude.json'), '{')],
+    ] as const) {
+      test(`trust warns when ${name}`, () => {
+        arrange()
+        const r = doctor()
+        expect(r.find('WARN', 'trust')).toHaveLength(1)
+        expect(r.find('WARN', 'trust')[0]).toContain(`run \`claude\` in ${project}`)
+        expect(r.code).toBe(0)
+      })
+    }
+
+    test('a missing personality warns', () => {
+      rmSync(inTarget('personalities/test-one.md'))
+      expect(doctor().find('WARN', 'personality')).toHaveLength(1)
+    })
+
+    for (const [name, pid, sessions, level] of [
+      ['a live lock with its screen', 'live', ['claude-test-one'], 'PASS'],
+      ['neither', null, [], 'PASS'],
+      ["another bot's screen only", null, ['claude-test-one-2'], 'PASS'],
+      ['a live lock without a screen', 'live', ['claude-test-one-2'], 'FAIL'],
+      ['a screen without a lock', null, ['claude-test-one'], 'FAIL'],
+      ['a screen with a dead lock', 'dead', ['claude-test-one'], 'FAIL'],
+      ['a dead lock without a screen', 'dead', [], 'WARN'],
+      ['a junk lock', 'junk', [], 'WARN'],
+    ] as const) {
+      test(`lock: ${name} is ${level}`, () => {
+        if (pid) {
+          const text = pid === 'live' ? String(process.pid) : pid === 'dead' ? '2147483000' : '0'
+          put(inTarget('locks/test-one.lock'), text + '\n')
+        }
+        screens(...sessions)
+        const r = doctor()
+        expect(r.find(level, 'lock')).toHaveLength(1)
+        expect(r.code).toBe(level === 'FAIL' ? 1 : 0)
+      })
+    }
+
+    test('a screen listing that fails only warns', () => {
+      put(inTarget('locks/test-one.lock'), String(process.pid))
+      fake('screen', 'exit 1')
+      const r = doctor()
+      expect(r.find('WARN', 'lock')).toHaveLength(1)
+      expect(r.code).toBe(0)
+    })
+
+    test('pin passes when the transcript exists and warns when it is gone', () => {
+      const transcript = sibling('t.jsonl')
+      put(inTarget('run/test-one/session.json'), JSON.stringify({ transcript_path: transcript }))
+      put(transcript, '{}')
+      expect(doctor().find('PASS', 'pin')).toHaveLength(1)
+      rmSync(transcript)
+      const r = doctor()
+      expect(r.find('WARN', 'pin')[0]).toContain('fresh conversation')
+      expect(r.code).toBe(0)
+    })
+
+    test('relay is not checked under the skip switch', () => {
+      oneBot({ permission_mode: 'auto' })
+      expect(doctor().find('WARN', 'relay')[0]).toContain('skipped')
+    })
+
+    test('bypassPermissions needs no relay', () => {
+      oneBot({ permission_mode: 'bypassPermissions' })
+      expect(doctor().find('PASS', 'relay')).toHaveLength(1)
+    })
+
+    test('the relay version comparison', () => {
+      const older = (version: string) => Bun.spawnSync(['bash', '-c',
+        `eval "$(sed -n '/^version_older()/,/^}/p' "$1")"; version_older "$2" 2.1.234`,
+        'x', inTarget('doctor'), version]).exitCode === 0
+      for (const v of ['2.1.233', '2.1.99', '2.0.999', '1.9.999']) expect([v, older(v)]).toEqual([v, true])
+      for (const v of ['2.1.234', '2.1.333', '2.2.0', '3.0.0', '2.1.1000']) expect([v, older(v)]).toEqual([v, false])
+    })
+
+    for (const [name, arrange] of [
+      ['the installed plugin is newer', () => installedPlugin(['2.1.0', '2026-12-01T00:00:00Z'])],
+      ['the latest of two entries differs', () => installedPlugin(
+        ['2.0.0', '2026-11-01T00:00:00Z'], ['2.1.0', '2026-12-01T00:00:00Z'])],
+    ] as const) {
+      test(`version warns to run /update when ${name}`, () => {
+        arrange()
+        expect(doctor().find('WARN', 'version')[0]).toContain('/update')
+      })
+    }
+
+    test('version picks the entry updated last', () => {
+      installedPlugin(['2.0.0', '2026-12-01T00:00:00Z'], ['1.0.0', '2026-11-01T00:00:00Z'])
+      expect(doctor().find('PASS', 'version')).toHaveLength(1)
+    })
+
+    for (const [name, content] of [['the file', null], ['the entry', '{"plugins":{}}'], ['valid JSON', '{']] as const) {
+      test(`version only warns without ${name}`, () => {
+        const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
+        if (content === null) rmSync(file)
+        else put(file, content)
+        const r = doctor()
+        expect(r.find('WARN', 'version')).toHaveLength(1)
+        expect(r.code).toBe(0)
+      })
+    }
+
+    test('a token in a log fails, naming the file and not the token', () => {
+      put(inTarget('logs/sentinel-2026-12-01.log'), `x\0\nlogin failed: ${SHAPED}\n`)
+      put(inTarget('logs/old dir/b.txt'), SHAPED)
+      put(inTarget('logs/clean.log'), 'fine\n')
+      const r = doctor()
+      const failed = r.find('FAIL', 'logs').join('\n')
+      expect(r.find('FAIL', 'logs')).toHaveLength(2)
+      expect(failed).toContain('sentinel-2026-12-01.log')
+      expect(failed).toContain('old dir/b.txt')
+      expect(failed).toContain('Developer Portal')
+      expect(failed).not.toContain('clean.log')
+      expect(r.code).toBe(1)
+    })
+
+    test('a logs directory that is not private fails', () => {
+      chmodSync(inTarget('logs'), 0o755)
+      const r = doctor()
+      expect(r.find('FAIL', 'logs')[0]).toContain('0700')
+      expect(r.code).toBe(1)
+    })
+
+    for (const [name, env, level] of [
+      ['200', { FAKE_HTTP: '200' }, 'PASS'],
+      ['401', { FAKE_HTTP: '401' }, 'FAIL'],
+      ['503', { FAKE_HTTP: '503' }, 'WARN'],
+      ['no connection', { FAKE_HTTP: '000', FAKE_CURL_EXIT: '7' }, 'WARN'],
+    ] as const) {
+      test(`--online: ${name} is ${level}`, () => {
+        const r = doctor(['--online'], { env })
+        expect(r.find(level, 'online')).toHaveLength(1)
+        expect(r.code).toBe(level === 'FAIL' ? 1 : 0)
+        if (name === '401') expect(r.find(level, 'online')[0]).toContain('token rejected by Discord')
+        const args = readFileSync(sibling('curl.args'), 'utf8')
+        expect(args).toContain('https://discord.com/api/v10/users/@me')
+        expect(args).toContain('--max-time 10')
+        // The token travels on stdin, not on the command line.
+        expect(args).not.toContain(TOKEN)
+        expect(readFileSync(sibling('curl.stdin'), 'utf8')).toBe(`Authorization: Bot ${TOKEN}\n`)
+      })
+    }
+
+    test('an unknown flag is refused', () => {
+      expect(doctor(['--nope']).code).toBe(2)
+    })
+  })
+
+  describe('--status', () => {
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString()
+    const session = { pid: 456, started_at: '2026-12-01T00:00:00.000Z', session_id: SESSION_ID, ready: true }
+    const daemonStatus = (secondsAgo: number) => put(inTarget('status.json'), JSON.stringify({
+      version: '2.0.0', pid: 123, started_at: iso(3600), updated_at: iso(secondsAgo),
+      bots: { 'test-one': { label: 'stale label', status: 'active', session } },
+    }))
+    const status = (env: Record<string, string> = {}) => {
+      const r = doctor(['--status'], { env })
+      expect(r.code).toBe(0)
+      return JSON.parse(r.stdout)
+    }
+    const settings = {
+      label: 'One', project: null, model: null, effort: null, permission_mode: null, approval_channel: null,
+      idle_timeout_minutes: null, timeout_hours: null, auto_recover_rate_limit: null,
+    }
+
+    test('a fresh status.json supplies the runtime fields', () => {
+      daemonStatus(5)
+      writeBots({ 'test-one': { token: TOKEN, label: 'One', auto_recover_rate_limit: false, timeout_hours: 0, extra: TOKEN } },
+        { owner_id: '123456789', default_project: project })
+      const out = status()
+      expect(out).toEqual({
+        source: 'daemon',
+        service: 'unknown',
+        daemon: { version: '2.0.0', pid: 123, started_at: expect.any(String), updated_at: expect.any(String) },
+        config: { owner_id: '123456789', default_project: project },
+        bots: {
+          'test-one': {
+            ...settings, auto_recover_rate_limit: false, timeout_hours: 0,
+            personality: true, status: 'active', session,
+          },
+        },
+      })
+    })
+
+    test('a bot the daemon does not list yet comes from its lock', () => {
+      daemonStatus(5)
+      writeBots({ 'test-one': { token: TOKEN }, 'test-two': { token: TOKEN } })
+      const out = status()
+      expect(out.bots['test-two']).toMatchObject({ status: 'offline', session: null, personality: false })
+    })
+
+    for (const [name, arrange] of [
+      ['stale', () => daemonStatus(600)],
+      ['missing', () => {}],
+      ['broken', () => put(inTarget('status.json'), '{')],
+    ] as const) {
+      test(`a ${name} status.json falls back to locks`, () => {
+        arrange()
+        writeBots({ 'test-one': { token: TOKEN, label: 'One' }, 'test-two': { token: TOKEN } })
+        put(inTarget('locks/test-one.lock'), `${process.pid}\n`)
+        put(inTarget('locks/test-two.lock'), '2147483000\n')
+        const out = status()
+        expect(out.source).toBe('fallback')
+        expect(out.daemon).toBeNull()
+        expect(out.bots['test-one']).toEqual({
+          ...settings, personality: true, status: 'active',
+          session: { pid: process.pid, started_at: null, session_id: null, ready: null },
+        })
+        expect(out.bots['test-two']).toMatchObject({ status: 'offline', session: null })
+      })
+    }
+
+    test('without bots.json there is no config and no bots', () => {
+      rmSync(inTarget('bots.json'))
+      expect(status()).toMatchObject({ source: 'fallback', config: null, bots: {} })
+    })
+
+    test('with nothing installed it still answers', () => {
+      const out = status({ SENTINEL_DIR: sibling('nothing-here') })
+      expect(out).toEqual({ source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {} })
+    })
+
+    test('a broken bots.json is reported without its content', () => {
+      put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`)
+      const r = doctor(['--status'])
+      expect(r.code).toBe(0)
+      expect(JSON.parse(r.stdout)).toMatchObject({ config: null, bots: {} })
+      expect(r.stderr).toContain('not valid')
+    })
+
+    test('odd entries still produce JSON without the token', () => {
+      put(inTarget('bots.json'), `{"test-one":"${TOKEN}","../x":{"token":"${TOKEN}"}}`)
+      const out = status()
+      expect(out.config).toEqual({ owner_id: null, default_project: null })
+      expect(out.bots['test-one']).toMatchObject({ label: null, status: 'offline' })
+    })
   })
 })

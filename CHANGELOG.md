@@ -35,13 +35,13 @@ Upgrading from 1.x? Read [Upgrading from 1.x](README.md#upgrading-from-1x).
 ### Fixed
 
 - Command frontmatter used `allowed_tools`, which Claude Code ignores.
-- `/sentinel logs` picks the daily log by UTC date and reads the log files on Linux.
+- `/sentinel logs` shows the newest daily log, even on a day without one, and reads the log files on Linux.
 
 ### Security
 
 - The approval hook blocks the tool call when Discord cannot be reached, and also covers file edits.
 - Commands pre-approve only narrow, read-only tools, and no longer read `bots.json`.
-- Tokens are redacted from daemon logs, log files are private, and logs older than 30 days are deleted.
+- Tokens are redacted from daemon logs, log files are private, and daily daemon logs older than 30 days are deleted.
 - Bot names are validated.
 
 ## [1.2.4] - 2026-12-01

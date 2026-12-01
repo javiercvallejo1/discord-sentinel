@@ -1,7 +1,6 @@
 ---
 name: install
 description: Set up the Discord Sentinel daemon, launchd service, and optionally install the remember plugin for bot memory
-allowed-tools: ["Bash", "Read", "Write"]
 ---
 
 # Discord Sentinel — Setup Wizard
@@ -54,7 +53,7 @@ Run the install script:
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/install-daemon.sh" "${CLAUDE_PLUGIN_ROOT}"
 ```
 
-This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, generates a launchd plist, and starts the service.
+This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, registers the service (launchd on macOS, a systemd user unit on Linux), and starts it.
 
 ## Step 4: Configure owner
 

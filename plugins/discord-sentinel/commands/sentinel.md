@@ -1,7 +1,7 @@
 ---
 name: sentinel
 description: Manage the sentinel daemon — start, stop, status, or view logs
-allowed-tools: ["Bash", "Read"]
+allowed-tools: Bash(~/.claude/discord-sentinel/doctor:*), Bash(uname:*), Bash(launchctl list:*), Bash(systemctl --user is-active:*), Bash(systemctl --user status:*)
 argument-hint: "<start|stop|status|logs>"
 ---
 
@@ -9,7 +9,7 @@ argument-hint: "<start|stop|status|logs>"
 
 Manage the Discord Sentinel daemon service: launchd on macOS (`com.claude.discord-sentinel`), a systemd user unit on Linux (`claude-discord-sentinel`).
 
-`bots.json` holds the bot tokens. Never open it with Read or `cat`; query it only with `jq` filters that select non-secret fields.
+`bots.json` holds the bot tokens. Never open it with Read or `cat`.
 
 ## Parse the action
 
@@ -67,31 +67,18 @@ launchctl list com.claude.discord-sentinel 2>/dev/null || echo "Sentinel: not lo
 systemctl --user status claude-discord-sentinel --no-pager
 ```
 
-2. Read the daemon's status file (it contains no tokens):
+2. Read the daemon and bot state. Run exactly this, with no wrapper, pipe or extra command:
 ```bash
-jq '. + {fresh: ((now - (.updated_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601)) <= 120)}' ~/.claude/discord-sentinel/status.json 2>/dev/null || echo "status.json: unavailable"
+~/.claude/discord-sentinel/doctor --status
 ```
 
-If `fresh` is `true`, report:
+If the shell reports that the file does not exist, the install is older than 2.0 or absent: point to `/update` (or `/install` if the daemon was never installed) and stop.
+
+It prints one JSON object. Report:
 - the daemon's `version`, `pid`, `started_at` and `updated_at` (times are UTC);
-- for each bot, its `status` and, when `session` is not null, the session's `pid`, `started_at`, `session_id` (may be null) and whether it is `ready` or still starting.
+- for each bot, its `status` and, when `session` is not null, the session's `pid`, `started_at`, `session_id` and whether it is `ready` or still starting (null values are unknown).
 
-If the service check says the daemon is not running, say so: the file was written just before it stopped.
-
-3. **Fallback**, only when the file is unavailable (an older daemon does not write it) or `fresh` is `false` (more than two minutes old: the daemon is probably stopped or stuck). Say which, then read the lock files:
-```bash
-find ~/.claude/discord-sentinel/locks -name '*.lock' 2>/dev/null | while read -r lock; do
-  pid=$(cat "$lock")
-  if kill -0 "$pid" 2>/dev/null; then state="active"; else state="stale lock"; fi
-  echo "$(basename "$lock" .lock): $state (PID $pid)"
-done
-```
-
-Bots without a lock are idle if the daemon is running, offline if not. List all names with:
-```bash
-jq -r 'keys[] | select(. != "_config")' ~/.claude/discord-sentinel/bots.json
-```
-If `bots.json` is missing, say the sentinel is not set up and suggest `/install`.
+When `source` is `fallback`, `daemon` is null: the daemon's status is missing or more than two minutes old. Say so, and that the bot states come from lock files. If `service` disagrees with the check in step 1, say so.
 
 ### logs
 

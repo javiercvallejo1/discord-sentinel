@@ -1,7 +1,6 @@
 ---
 name: remove-bot
 description: Unregister a Discord bot from the sentinel pool
-allowed-tools: ["Bash", "Read"]
 argument-hint: "<name>"
 ---
 
@@ -9,12 +8,15 @@ argument-hint: "<name>"
 
 ## Step 1: Validate
 
-If no name provided, list current bots and ask which to remove:
-```bash
-jq -r 'to_entries[] | select(.key != "_config") | "\(.key) — \(.value.label)"' ~/.claude/discord-sentinel/bots.json
-```
+`bots.json` holds the bot tokens. Never open it with Read or `cat`.
 
-Check the bot exists in `~/.claude/discord-sentinel/bots.json`.
+List the registered bots (the keys of `bots`, each with its `label`):
+```bash
+~/.claude/discord-sentinel/doctor --status
+```
+If that file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop.
+
+If no name was provided, ask which to remove. Check that the bot is in the list.
 
 ## Step 2: Confirm
 

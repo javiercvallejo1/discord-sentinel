@@ -7,22 +7,29 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
+  buildBotSettings,
   buildSpawnWrapper,
+  buildWakePrompt,
+  chooseResume,
   claudeLaunchLine,
+  FAILURE_TYPES,
   hasResumableSession,
   isOwnerDm,
   isValidBotName,
   launchInScreen,
   matchScreenSessions,
+  normalizePermissionMode,
   parseRegistry,
   projectSessionsDir,
   pruneLogs,
   quitScreen,
+  readSessionPin,
   redactSecrets,
+  runDirFor,
 } from './sentinel.ts'
 
 const CLAUDE = '/usr/local/bin/claude'
@@ -66,20 +73,20 @@ describe('hasResumableSession', () => {
 
 describe('claudeLaunchLine', () => {
   test('always launches with the discord channel and skip-permissions flags', () => {
-    expect(claudeLaunchLine(CLAUDE, false)).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).toBe(
       "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
   })
 
   test('appends --continue only when there is a conversation to continue', () => {
-    expect(claudeLaunchLine(CLAUDE, false)).not.toContain('--continue')
-    expect(claudeLaunchLine(CLAUDE, true)).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).not.toContain('--continue')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' } })).toBe(
       "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
     )
   })
 
   test('shell-escapes a single quote in the claude binary path', () => {
-    expect(claudeLaunchLine("/Users/o'brien/bin/claude", false)).toBe(
+    expect(claudeLaunchLine({ claudeBin: "/Users/o'brien/bin/claude", resume: { kind: 'fresh' } })).toBe(
       "exec '/Users/o'\\''brien/bin/claude' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
   })
@@ -87,19 +94,19 @@ describe('claudeLaunchLine', () => {
 
 describe('claudeLaunchLine model pinning', () => {
   test('omits --model when the bot has no model configured', () => {
-    expect(claudeLaunchLine(CLAUDE, false)).not.toContain('--model')
-    expect(claudeLaunchLine(CLAUDE, false, '')).not.toContain('--model')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).not.toContain('--model')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: '' })).not.toContain('--model')
   })
 
   test('pins the session to the configured model, shell-quoted, ahead of the channel flags', () => {
     // The [1m] context-window suffix is a shell glob pattern — it must be quoted.
-    expect(claudeLaunchLine(CLAUDE, false, 'claude-fable-5-1[1m]')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: 'claude-fable-5-1[1m]' })).toBe(
       "exec '/usr/local/bin/claude' --model 'claude-fable-5-1[1m]' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
   })
 
   test('keeps --model and --continue together when both apply', () => {
-    expect(claudeLaunchLine(CLAUDE, true, 'opus')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' }, model: 'opus' })).toBe(
       "exec '/usr/local/bin/claude' --model 'opus' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
     )
   })
@@ -107,20 +114,102 @@ describe('claudeLaunchLine model pinning', () => {
 
 describe('claudeLaunchLine effort override', () => {
   test('omits --effort when the bot has no effort configured', () => {
-    expect(claudeLaunchLine(CLAUDE, false, 'opus')).not.toContain('--effort')
-    expect(claudeLaunchLine(CLAUDE, false, 'opus', '')).not.toContain('--effort')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: 'opus' })).not.toContain('--effort')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: 'opus', effort: '' })).not.toContain('--effort')
   })
 
   test('passes the configured effort, shell-quoted, after --model and ahead of the channel flags', () => {
-    expect(claudeLaunchLine(CLAUDE, true, 'opus[1m]', 'xhigh')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' }, model: 'opus[1m]', effort: 'xhigh' })).toBe(
       "exec '/usr/local/bin/claude' --model 'opus[1m]' --effort 'xhigh' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
     )
   })
 
   test('passes --effort on its own when no model is pinned', () => {
-    expect(claudeLaunchLine(CLAUDE, false, undefined, 'high')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, effort: 'high' })).toBe(
       "exec '/usr/local/bin/claude' --effort 'high' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
+  })
+})
+
+describe('claudeLaunchLine session options', () => {
+  test('keeps --continue after the model and effort overrides', () => {
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' }, model: 'opus[1m]', effort: 'xhigh' })).toBe(
+      "exec '/usr/local/bin/claude' --model 'opus[1m]' --effort 'xhigh' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue")
+  })
+
+  test('resumes the pinned session with a permission mode, settings file and wake prompt, the prompt last', () => {
+    expect(claudeLaunchLine({
+      claudeBin: CLAUDE, resume: { kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' },
+      permissionMode: 'auto', settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+    })).toBe(
+      "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --permission-mode 'auto' --settings '/s/run/a/settings.json' --resume '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' -- \"$(cat '/s/run/a/wake.txt')\"")
+  })
+
+  test('normalises the permission mode before building the flag', () => {
+    const typo = claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, permissionMode: 'atuo' })
+    expect(typo).toContain("--permission-mode 'manual'")
+    expect(typo).not.toContain('--dangerously-skip-permissions')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, permissionMode: 'bypassPermissions' }))
+      .toContain('--dangerously-skip-permissions')
+  })
+
+  test('shell-escapes a single quote in the settings and wake prompt paths', () => {
+    const line = claudeLaunchLine({
+      claudeBin: CLAUDE, resume: { kind: 'fresh' },
+      settingsPath: "/home/o'brien/settings.json", wakePromptPath: "/home/o'brien/wake.txt",
+    })
+    expect(line).toContain("--settings '/home/o'\\''brien/settings.json'")
+    expect(line).toEndWith("-- \"$(cat '/home/o'\\''brien/wake.txt')\"")
+  })
+})
+
+describe('normalizePermissionMode', () => {
+  test('defaults to bypass, which may also be spelled bypassPermissions', () => {
+    expect(normalizePermissionMode(undefined)).toBe('bypass')
+    expect(normalizePermissionMode('bypass')).toBe('bypass')
+    expect(normalizePermissionMode('bypassPermissions')).toBe('bypass')
+  })
+
+  test('keeps each supported mode', () => {
+    for (const mode of ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan']) {
+      expect(normalizePermissionMode(mode)).toBe(mode as any)
+    }
+  })
+
+  test('treats a JSON null as not set', () => {
+    expect(normalizePermissionMode(null)).toBe('bypass')
+  })
+
+  test('treats anything else as manual, never as bypass', () => {
+    for (const bad of ['atuo', '', 'Bypass', false, 0]) {
+      expect(normalizePermissionMode(bad as any)).toBe('manual')
+    }
+  })
+})
+
+describe('buildSpawnWrapper session options', () => {
+  test('drops the Claude Code session markers right after PATH, before entering the project', () => {
+    const lines = buildSpawnWrapper(wrapperOptions()).split('\n')
+    const path = lines.findIndex(l => l.startsWith('export PATH='))
+    const unset = lines.indexOf(
+      'unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID ' +
+      'CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID'
+    )
+    expect(unset).toBe(path + 1)
+    expect(lines.findIndex(l => l.startsWith('cd '))).toBeGreaterThan(unset)
+  })
+
+  test('carries the permission mode, resume choice, settings file and wake prompt into the launch line', () => {
+    const resume = { kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' }
+    const script = buildSpawnWrapper(wrapperOptions({
+      config: { token: 'tok', label: 'agent-1', permission_mode: 'auto' },
+      resume, settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+    }))
+    expect(script.trimEnd().split('\n').at(-1)).toBe(claudeLaunchLine({
+      claudeBin: CLAUDE, resume: resume as any, permissionMode: 'auto',
+      settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+    }))
+    expect(script).not.toContain('--dangerously-skip-permissions')
   })
 })
 
@@ -134,7 +223,7 @@ describe('buildSpawnWrapper effort', () => {
       claudeBin: CLAUDE,
       ownerId: '1',
       lockPath: '/tmp/agent-1.lock',
-      resume: false,
+      resume: { kind: 'fresh' },
     })
     expect(script).toContain("--model 'opus' --effort 'xhigh' --channels")
   })
@@ -221,7 +310,7 @@ const wrapperOptions = (overrides = {}) => ({
   claudeBin: CLAUDE,
   ownerId: '42',
   lockPath: '/home/u/.claude/discord-sentinel/locks/agent-1.lock',
-  resume: false,
+  resume: { kind: 'fresh' },
   ...overrides,
 })
 
@@ -289,6 +378,172 @@ describe('pruneLogs', () => {
 
   test('returns nothing when the logs directory does not exist', () => {
     expect(pruneLogs(join(dir, 'missing'), Date.now())).toEqual([])
+  })
+})
+
+// ── Run directory ─────────────────────────────────────────────────────────────
+const UUID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
+
+describe('runDirFor', () => {
+  test('is run/<bot> under the sentinel directory, which defaults to SENTINEL_DIR', () => {
+    expect(runDirFor('agent-1', '/s')).toBe('/s/run/agent-1')
+    if (process.env.SENTINEL_DIR) {
+      expect(runDirFor('agent-1')).toBe(join(process.env.SENTINEL_DIR, 'run', 'agent-1'))
+    }
+  })
+})
+
+describe('chooseResume', () => {
+  const pin = { sessionId: UUID, transcriptPath: '/t.jsonl', source: 'startup', at: 1 }
+
+  test('resumes the pinned session while its transcript exists', () => {
+    expect(chooseResume({ pinFileExists: true, pin, transcriptExists: true, projectHasSessions: true })).toEqual({ kind: 'pinned', sessionId: pin.sessionId })
+  })
+
+  test('starts fresh, never --continue, when a pin file exists but cannot be resumed', () => {
+    expect(chooseResume({ pinFileExists: true, pin, transcriptExists: false, projectHasSessions: true })).toEqual({ kind: 'fresh' })
+    expect(chooseResume({ pinFileExists: true, pin: null, transcriptExists: false, projectHasSessions: true })).toEqual({ kind: 'fresh' })
+  })
+
+  test('without a pin file, continues the project conversation if there is one', () => {
+    expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true })).toEqual({ kind: 'continue' })
+    expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: false })).toEqual({ kind: 'fresh' })
+  })
+})
+
+describe('buildBotSettings', () => {
+  const commands = (entries: unknown[]) => (entries as any[]).flatMap(e => e.hooks.map((h: any) => h.command))
+
+  test('wires the session hooks to the deployed hook script, shell-quoted', () => {
+    const s = buildBotSettings({ sentinelDir: "/home/o'brien/s", botName: 'agent-1', approval: false })
+    expect(Object.keys(s.hooks)).toEqual(['SessionStart', 'Stop', 'StopFailure'])
+    expect(JSON.stringify(s)).toContain(`'/home/o'\\\\''brien/s/bot-hook.sh' session-start 'agent-1'`)
+    expect((s.hooks.StopFailure as any[]).map(e => e.matcher)).toEqual([...FAILURE_TYPES])
+  })
+
+  test('matches the contract shape', () => {
+    const hook = (command: string) => [{ type: 'command', command }]
+    const failure = (type: string) => ({ matcher: type, hooks: hook(`'/s/bot-hook.sh' stop-failure 'agent-1' ${type}`) })
+    expect(buildBotSettings({ sentinelDir: '/s', botName: 'agent-1', approval: true })).toEqual({
+      permissions: { allow: ["Bash(touch '/s/run/agent-1/sleep')"] },
+      hooks: {
+        SessionStart: [{ matcher: '', hooks: hook("'/s/bot-hook.sh' session-start 'agent-1'") }],
+        Stop: [{ hooks: hook("'/s/bot-hook.sh' stop 'agent-1'") }],
+        StopFailure: ['rate_limit', 'authentication_failed', 'billing_error', 'model_not_found'].map(failure),
+        PreToolUse: [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: hook("'/s/discord-approve.sh'") }],
+      },
+    })
+  })
+
+  test('adds the approval hook only when the bot has approval enabled', () => {
+    const off = buildBotSettings({ sentinelDir: '/s', botName: 'a', approval: false })
+    expect(commands(Object.values(off.hooks).flat()).join()).not.toContain('discord-approve')
+    expect(Object.keys(buildBotSettings({ sentinelDir: '/s', botName: 'a', approval: true }).hooks)).toContain('PreToolUse')
+  })
+})
+
+// The deployed hook script and the daemon have to agree on paths and formats.
+const hasJq = spawnSync('jq', ['--version']).error === undefined
+
+describe('bot-hook.sh contract', () => {
+  let root: string
+  let dir: string
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'sentinel-hook-'))
+    dir = join(root, "o'brien s")  // needs quoting
+    mkdirSync(dir)
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), join(dir, 'bot-hook.sh'))
+  })
+  afterEach(() => { rmSync(root, { recursive: true, force: true }) })
+
+  // Runs the generated SessionStart command exactly as written, through a shell.
+  const sessionStart = (input: object) => {
+    const settings = buildBotSettings({ sentinelDir: dir, botName: 'test-hook', approval: false })
+    const command = (settings.hooks.SessionStart as any[])[0].hooks[0].command
+    return { settings, output: spawnSync('bash', ['-c', command], { input: JSON.stringify(input) }).stdout.toString() }
+  }
+
+  test('the allowed command is the one the hook tells the model to run for /sleep', () => {
+    const { settings, output } = sessionStart({ source: 'startup' })
+    const told = output.match(/then run exactly: (.*)$/m)![1]
+    expect(settings.permissions.allow).toEqual([`Bash(${told})`])
+  })
+
+  test.skipIf(!hasJq)('the session.json the hook writes is read back as the pin', () => {
+    sessionStart({ session_id: UUID, transcript_path: '/t.jsonl', source: 'startup' })
+    const pin = readSessionPin(runDirFor('test-hook', dir))
+    expect(pin).toMatchObject({ sessionId: UUID, transcriptPath: '/t.jsonl', source: 'startup' })
+    expect(pin!.at).toBeGreaterThan(0)
+  })
+})
+
+describe('readSessionPin', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-pin-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  const valid = { session_id: UUID, transcript_path: '/t.jsonl', source: 'resume', at: '2026-01-01T00:00:00Z' }
+  const write = (value: unknown) =>
+    writeFileSync(join(dir, 'session.json'), typeof value === 'string' ? value : JSON.stringify(value))
+
+  test('takes "at" from the file mtime in milliseconds, not from the JSON', () => {
+    write(valid)
+    const mtime = Date.parse('2026-11-30T12:00:00.500Z')
+    utimesSync(join(dir, 'session.json'), mtime / 1000, mtime / 1000)
+    const pin = readSessionPin(dir)!
+    expect(pin).toMatchObject({ sessionId: UUID, transcriptPath: '/t.jsonl', source: 'resume' })
+    expect(Math.abs(pin.at - mtime)).toBeLessThan(1)
+  })
+
+  test('returns null when there is no file', () => {
+    expect(readSessionPin(dir)).toBeNull()
+    expect(readSessionPin(join(dir, 'missing'))).toBeNull()
+  })
+
+  test('returns null for text that is not a JSON object', () => {
+    for (const bad of ['', '{ "session_id":', 'null', '"text"', '[]']) {
+      write(bad)
+      expect(readSessionPin(dir)).toBeNull()
+    }
+  })
+
+  test('returns null when session_id is not a UUID', () => {
+    for (const id of ['../../x', '', `${UUID}'; rm -rf x`, 42, undefined]) {
+      write({ ...valid, session_id: id })
+      expect(readSessionPin(dir)).toBeNull()
+    }
+  })
+
+  test('returns null when transcript_path is missing or empty', () => {
+    for (const path of [undefined, '', 7]) {
+      write({ ...valid, transcript_path: path })
+      expect(readSessionPin(dir)).toBeNull()
+    }
+  })
+})
+
+// ── Wake prompt ───────────────────────────────────────────────────────────────
+describe('buildWakePrompt', () => {
+  const message = { chatId: '111', messageId: '222', author: 'owner', content: 'hello\nthere $HOME', attachmentCount: 0 }
+  const expected = (attachments: string) =>
+    '[discord-sentinel] You were just woken by a Discord DM. It arrived before this session connected, so it will not come through the channel again. Handle it now and answer with the Discord reply tool.\n' +
+    '\n' +
+    'chat_id: 111\n' +
+    'message_id: 222\n' +
+    'from: owner\n' +
+    `attachments: ${attachments}\n` +
+    'message:\n' +
+    'hello\nthere $HOME\n' +
+    '\n' +
+    'After answering, call fetch_messages once for this chat_id to catch anything sent while you were starting.'
+
+  // toBe also pins down the missing trailing newline: $(cat …) would strip one.
+  test('is the contract text, with the message verbatim', () => {
+    expect(buildWakePrompt(message)).toBe(expected('0'))
+  })
+
+  test('says how to fetch attachments when there are some', () => {
+    expect(buildWakePrompt({ ...message, attachmentCount: 2 })).toBe(expected('2 (use download_attachment with the ids above)'))
   })
 })
 

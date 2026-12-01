@@ -873,9 +873,11 @@ describe('doctor.sh', () => {
         cwd: outer,
       })
       expect(install.exitCode).toBe(0)
-      writeBots({})
+      // The installer's own bots.json: no owner and no bots yet.
       const r = doctor()
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
+      expect(r.find('WARN', 'registry')).toEqual(
+        ['WARN registry — _config.owner_id is not set; set it before adding a bot (/configure)'])
       expect(r.code).toBe(0)
     })
 
@@ -899,7 +901,9 @@ describe('doctor.sh', () => {
       ['mode 0644', () => chmodSync(inTarget('bots.json'), 0o644), '0600'],
       ['no file', () => rmSync(inTarget('bots.json')), 'bots.json'],
       ['invalid JSON', () => put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`), 'JSON'],
-      ['no owner_id', () => writeBots({}, { owner_id: '' }), 'owner_id'],
+      ['no owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: '' }),
+        '_config.owner_id is not set, so every DM is ignored'],
+      ['no owner_id and only an invalid bot', () => writeBots({ '../x': { token: TOKEN } }, {}), 'owner_id'],
       ['an invalid bot name', () => writeBots({ '../x': { token: TOKEN } }), '../x'],
       ['a token as a bot name', () => writeBots({ [SHAPED]: { token: TOKEN } }), '[redacted]'],
       ['an entry that is not an object', () => put(inTarget('bots.json'),
@@ -912,6 +916,16 @@ describe('doctor.sh', () => {
         expect(r.find('FAIL', 'registry')).toHaveLength(1)
         expect(r.find('FAIL', 'registry')[0]).toContain(wanted)
         expect(r.code).toBe(1)
+      })
+    }
+
+    for (const [name, config] of [['empty', { owner_id: '' }], ['absent', {}]] as const) {
+      test(`registry only warns about an ${name} owner_id while no bot is registered`, () => {
+        writeBots({}, config)
+        const r = doctor()
+        expect(r.find('WARN', 'registry')).toHaveLength(1)
+        expect(r.find('FAIL', 'registry')).toEqual([])
+        expect(r.code).toBe(0)
       })
     }
 

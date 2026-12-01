@@ -312,8 +312,13 @@ check_registry() {
   fi
   REGISTRY_OK=true
 
+  # Without a bot this is only an install that is not configured yet.
   if ! jq -e '._config.owner_id | type == "string" and length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
-    fails="${fails:+${fails}; }_config.owner_id is not set, so every DM is ignored"
+    if jq -e 'del(._config) | length > 0' "$BOTS_FILE" >/dev/null 2>&1; then
+      fails="${fails:+${fails}; }_config.owner_id is not set, so every DM is ignored"
+    else
+      warns="_config.owner_id is not set; set it before adding a bot (/configure)"
+    fi
   fi
   while IFS= read -r name; do
     fails="${fails:+${fails}; }invalid bot name ${name} (the daemon skips it)"

@@ -119,14 +119,7 @@ if [ "${SENTINEL_SKIP_DEPS:-}" = "1" ]; then
   echo "SENTINEL_SKIP_DEPS=1 — not installing dependencies."
 else
   echo "Installing dependencies..."
-  (
-    cd "${SENTINEL_DIR}"
-    if [ -f bun.lock ]; then
-      bun install --silent --frozen-lockfile
-    else
-      bun install --silent
-    fi
-  )
+  (cd "${SENTINEL_DIR}" && bun install --silent --frozen-lockfile)
 fi
 
 # SENTINEL_SKIP_SERVICE=1 stops here: files only. Nothing below runs, so the

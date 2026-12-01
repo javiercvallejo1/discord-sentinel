@@ -78,6 +78,21 @@ describe('plugin manifests', () => {
     expect(existsSync(join(REPO_ROOT, 'LICENSE'))).toBe(true)
   })
 
+  test('the README documents every per-bot setting', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const keys = [
+      'token', 'label', 'project', 'model', 'effort', 'permission_mode',
+      'idle_timeout_minutes', 'timeout_hours', 'approval_channel', 'auto_recover_rate_limit',
+    ]
+    expect(keys.filter(key => !readme.includes(`\`${key}\``))).toEqual([])
+  })
+
+  test('CHANGELOG.md has a heading for the current version', () => {
+    const { version } = readJson(join(PLUGIN_ROOT, 'package.json'))
+    const changelog = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8')
+    expect(changelog.split('\n').some(line => line.startsWith(`## [${version}]`))).toBe(true)
+  })
+
   test('plugin.json and package.json carry the same version', () => {
     const plugin = readJson(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'))
     const pkg = readJson(join(PLUGIN_ROOT, 'package.json'))

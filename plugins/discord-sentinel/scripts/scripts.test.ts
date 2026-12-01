@@ -453,8 +453,7 @@ describe('discord-approve.sh', () => {
     writeFileSync(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>'${slept}'\n`, { mode: 0o755 })
     const r = runApprove(PUSH, { DISCORD_APPROVE_POLL_INTERVAL: '1000' })
     expect(r.code).toBe(0)
-    // The first sleep is the hook's wait; later ones come from the fake curl.
-    expect(readFileSync(slept, 'utf8').split('\n')[0]).toBe('10')
+    expect(readFileSync(slept, 'utf8')).toBe('10\n')
   })
 
   test('a zero poll interval still ends', () => {

@@ -1,6 +1,7 @@
 ---
 name: remove-bot
 description: Unregister a Discord bot from the sentinel pool
+allowed-tools: Bash(~/.claude/discord-sentinel/doctor:*)
 argument-hint: "<name>"
 ---
 

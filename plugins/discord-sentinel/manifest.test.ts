@@ -1,0 +1,38 @@
+import { describe, expect, test } from 'bun:test'
+import { readdirSync, readFileSync } from 'fs'
+import { join } from 'path'
+
+const PLUGIN_ROOT = import.meta.dir
+const REPO_ROOT = join(PLUGIN_ROOT, '..', '..')
+const COMMANDS_DIR = join(PLUGIN_ROOT, 'commands')
+
+const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8'))
+
+function frontmatter(markdown: string): string {
+  return markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
+}
+
+describe('plugin manifests', () => {
+  test('every command declares allowed-tools, never allowed_tools', () => {
+    const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
+    expect(files.length).toBeGreaterThan(0)
+
+    const invalid = files.filter(f => {
+      const meta = frontmatter(readFileSync(join(COMMANDS_DIR, f), 'utf8'))
+      return !/^allowed-tools:/m.test(meta) || /^allowed_tools:/m.test(meta)
+    })
+    expect(invalid).toEqual([])
+  })
+
+  test('plugin.json and package.json carry the same version', () => {
+    const plugin = readJson(join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'))
+    const pkg = readJson(join(PLUGIN_ROOT, 'package.json'))
+    expect(plugin.version).toBe(pkg.version)
+  })
+
+  test('marketplace.json lists the plugin from its directory', () => {
+    const marketplace = readJson(join(REPO_ROOT, '.claude-plugin', 'marketplace.json'))
+    const entry = marketplace.plugins.find((p: { name: string }) => p.name === 'discord-sentinel')
+    expect(entry?.source).toBe('./plugins/discord-sentinel')
+  })
+})

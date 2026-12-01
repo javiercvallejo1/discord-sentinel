@@ -18,6 +18,7 @@ import {
   isValidBotName,
   launchInScreen,
   matchScreenSessions,
+  normalizePermissionMode,
   parseRegistry,
   projectSessionsDir,
   pruneLogs,
@@ -66,20 +67,20 @@ describe('hasResumableSession', () => {
 
 describe('claudeLaunchLine', () => {
   test('always launches with the discord channel and skip-permissions flags', () => {
-    expect(claudeLaunchLine(CLAUDE, false)).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).toBe(
       "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
   })
 
   test('appends --continue only when there is a conversation to continue', () => {
-    expect(claudeLaunchLine(CLAUDE, false)).not.toContain('--continue')
-    expect(claudeLaunchLine(CLAUDE, true)).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).not.toContain('--continue')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' } })).toBe(
       "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
     )
   })
 
   test('shell-escapes a single quote in the claude binary path', () => {
-    expect(claudeLaunchLine("/Users/o'brien/bin/claude", false)).toBe(
+    expect(claudeLaunchLine({ claudeBin: "/Users/o'brien/bin/claude", resume: { kind: 'fresh' } })).toBe(
       "exec '/Users/o'\\''brien/bin/claude' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
   })
@@ -87,19 +88,19 @@ describe('claudeLaunchLine', () => {
 
 describe('claudeLaunchLine model pinning', () => {
   test('omits --model when the bot has no model configured', () => {
-    expect(claudeLaunchLine(CLAUDE, false)).not.toContain('--model')
-    expect(claudeLaunchLine(CLAUDE, false, '')).not.toContain('--model')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' } })).not.toContain('--model')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: '' })).not.toContain('--model')
   })
 
   test('pins the session to the configured model, shell-quoted, ahead of the channel flags', () => {
     // The [1m] context-window suffix is a shell glob pattern — it must be quoted.
-    expect(claudeLaunchLine(CLAUDE, false, 'claude-fable-5-1[1m]')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: 'claude-fable-5-1[1m]' })).toBe(
       "exec '/usr/local/bin/claude' --model 'claude-fable-5-1[1m]' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
   })
 
   test('keeps --model and --continue together when both apply', () => {
-    expect(claudeLaunchLine(CLAUDE, true, 'opus')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' }, model: 'opus' })).toBe(
       "exec '/usr/local/bin/claude' --model 'opus' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
     )
   })
@@ -107,20 +108,98 @@ describe('claudeLaunchLine model pinning', () => {
 
 describe('claudeLaunchLine effort override', () => {
   test('omits --effort when the bot has no effort configured', () => {
-    expect(claudeLaunchLine(CLAUDE, false, 'opus')).not.toContain('--effort')
-    expect(claudeLaunchLine(CLAUDE, false, 'opus', '')).not.toContain('--effort')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: 'opus' })).not.toContain('--effort')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, model: 'opus', effort: '' })).not.toContain('--effort')
   })
 
   test('passes the configured effort, shell-quoted, after --model and ahead of the channel flags', () => {
-    expect(claudeLaunchLine(CLAUDE, true, 'opus[1m]', 'xhigh')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' }, model: 'opus[1m]', effort: 'xhigh' })).toBe(
       "exec '/usr/local/bin/claude' --model 'opus[1m]' --effort 'xhigh' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
     )
   })
 
   test('passes --effort on its own when no model is pinned', () => {
-    expect(claudeLaunchLine(CLAUDE, false, undefined, 'high')).toBe(
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, effort: 'high' })).toBe(
       "exec '/usr/local/bin/claude' --effort 'high' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
     )
+  })
+})
+
+describe('claudeLaunchLine session options', () => {
+  test('keeps --continue after the model and effort overrides', () => {
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'continue' }, model: 'opus[1m]', effort: 'xhigh' })).toBe(
+      "exec '/usr/local/bin/claude' --model 'opus[1m]' --effort 'xhigh' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue")
+  })
+
+  test('resumes the pinned session with a permission mode, settings file and wake prompt, the prompt last', () => {
+    expect(claudeLaunchLine({
+      claudeBin: CLAUDE, resume: { kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' },
+      permissionMode: 'auto', settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+    })).toBe(
+      "exec '/usr/local/bin/claude' --channels plugin:discord@claude-plugins-official --permission-mode 'auto' --settings '/s/run/a/settings.json' --resume '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' -- \"$(cat '/s/run/a/wake.txt')\"")
+  })
+
+  test('normalises the permission mode before building the flag', () => {
+    const typo = claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, permissionMode: 'atuo' })
+    expect(typo).toContain("--permission-mode 'manual'")
+    expect(typo).not.toContain('--dangerously-skip-permissions')
+    expect(claudeLaunchLine({ claudeBin: CLAUDE, resume: { kind: 'fresh' }, permissionMode: 'bypassPermissions' }))
+      .toContain('--dangerously-skip-permissions')
+  })
+
+  test('shell-escapes a single quote in the settings and wake prompt paths', () => {
+    const line = claudeLaunchLine({
+      claudeBin: CLAUDE, resume: { kind: 'fresh' },
+      settingsPath: "/home/o'brien/settings.json", wakePromptPath: "/home/o'brien/wake.txt",
+    })
+    expect(line).toContain("--settings '/home/o'\\''brien/settings.json'")
+    expect(line).toEndWith("-- \"$(cat '/home/o'\\''brien/wake.txt')\"")
+  })
+})
+
+describe('normalizePermissionMode', () => {
+  test('defaults to bypass, which may also be spelled bypassPermissions', () => {
+    expect(normalizePermissionMode(undefined)).toBe('bypass')
+    expect(normalizePermissionMode('bypass')).toBe('bypass')
+    expect(normalizePermissionMode('bypassPermissions')).toBe('bypass')
+  })
+
+  test('keeps each supported mode', () => {
+    for (const mode of ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan']) {
+      expect(normalizePermissionMode(mode)).toBe(mode as any)
+    }
+  })
+
+  test('treats anything else as manual, never as bypass', () => {
+    for (const bad of ['atuo', '', 'Bypass', null, false, 0]) {
+      expect(normalizePermissionMode(bad as any)).toBe('manual')
+    }
+  })
+})
+
+describe('buildSpawnWrapper session options', () => {
+  test('drops the Claude Code session markers right after PATH, before entering the project', () => {
+    const lines = buildSpawnWrapper(wrapperOptions()).split('\n')
+    const path = lines.findIndex(l => l.startsWith('export PATH='))
+    const unset = lines.indexOf(
+      'unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID ' +
+      'CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID'
+    )
+    expect(unset).toBe(path + 1)
+    expect(lines.findIndex(l => l.startsWith('cd '))).toBeGreaterThan(unset)
+  })
+
+  test('carries the permission mode, resume choice, settings file and wake prompt into the launch line', () => {
+    const resume = { kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' }
+    const script = buildSpawnWrapper(wrapperOptions({
+      config: { token: 'tok', label: 'agent-1', permission_mode: 'auto' },
+      resume, settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+    }))
+    expect(script.trimEnd().split('\n').at(-1)).toBe(claudeLaunchLine({
+      claudeBin: CLAUDE, resume: resume as any, permissionMode: 'auto',
+      settingsPath: '/s/run/a/settings.json', wakePromptPath: '/s/run/a/wake.txt',
+    }))
+    expect(script).not.toContain('--dangerously-skip-permissions')
   })
 })
 
@@ -134,7 +213,7 @@ describe('buildSpawnWrapper effort', () => {
       claudeBin: CLAUDE,
       ownerId: '1',
       lockPath: '/tmp/agent-1.lock',
-      resume: false,
+      resume: { kind: 'fresh' },
     })
     expect(script).toContain("--model 'opus' --effort 'xhigh' --channels")
   })
@@ -221,7 +300,7 @@ const wrapperOptions = (overrides = {}) => ({
   claudeBin: CLAUDE,
   ownerId: '42',
   lockPath: '/home/u/.claude/discord-sentinel/locks/agent-1.lock',
-  resume: false,
+  resume: { kind: 'fresh' },
   ...overrides,
 })
 

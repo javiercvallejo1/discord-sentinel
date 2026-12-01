@@ -18,13 +18,13 @@ Before asking anything, run exactly this:
 ```
 If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, stop: if the command reported that `bots.json` is not valid JSON, point to `/doctor`; otherwise the sentinel is not set up, so point to `/install`.
 
-Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. An `owner_id` that is empty, null or not a quoted string means every DM is ignored.
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
 
 ## Choose what to change
 
 Ask what they want to change:
 
-1. **Owner ID** — update `_config.owner_id` in bots.json. It must be a quoted string (the template below writes one); an unquoted number counts as not set. The daemon updates each bot's allowlist to match
+1. **Owner ID** — update `_config.owner_id` in bots.json. It must be a quoted string (the template below writes one); any other type is ignored, and the doctor fails on it. The daemon updates each bot's allowlist to match
 2. **Default project** — update `_config.default_project` in bots.json
 3. **Bot personality** — edit a bot's personality file at `~/.claude/discord-sentinel/personalities/<name>.md`
 4. **Approval hook** — enable or disable it per bot by setting or removing `approval_channel` (the ID of the DM channel with the bot) on the bot's entry in bots.json; it applies from the bot's next session

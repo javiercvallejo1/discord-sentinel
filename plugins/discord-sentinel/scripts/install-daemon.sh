@@ -269,6 +269,8 @@ After=network.target
 
 [Service]
 Type=simple
+# Bot sessions run in screen under this unit: a daemon exit must not end them.
+KillMode=process
 ExecStart=${BUN_PATH} ${SENTINEL_DIR}/sentinel.ts
 WorkingDirectory=${SENTINEL_DIR}
 Restart=always

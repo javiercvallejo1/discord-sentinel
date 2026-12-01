@@ -1773,7 +1773,8 @@ describe('service ownership', () => {
   /** doctor's service check and state, with a service that reports it is running. */
   const doctorService = (sentinelDir: string, env: Record<string, string> = {}) => {
     const calls = join(outer, 'calls')
-    const names = ['skip_service', 'resolve_path', 'service_is_ours', 'service_state', 'check_service']
+    const names = ['skip_service', 'resolve_path', 'service_is_ours', 'service_state',
+      'unit_kills_sessions', 'check_service']
     const r = bashRun([
       `launchctl() { echo launchctl >>'${calls}'; echo '"PID" = 1;'; }`,
       `systemctl() { echo systemctl >>'${calls}'; }`,
@@ -1788,6 +1789,77 @@ describe('service ownership', () => {
     ].join('\n'), env)
     return { lines: r.stdout.trim().split('\n'), called: existsSync(calls) }
   }
+
+  test('the systemd unit leaves bot sessions alive when the daemon exits', () => {
+    const unit = scriptText('install-daemon.sh').match(/<<SERVICE\n([\s\S]*?)\nSERVICE\n/)![1]
+    const service = unit.slice(unit.indexOf('[Service]'), unit.indexOf('[Install]'))
+    expect(service.split('\n')).toContain('KillMode=process')
+    // The comment sits in an unquoted heredoc: nothing in it may expand.
+    for (const line of unit.split('\n').filter(l => l.startsWith('#'))) expect(line).not.toMatch(/[$`\\]/)
+  })
+
+  const STALE_UNIT =
+    'WARN service — the service unit ends bot sessions whenever the daemon restarts; run /update to rewrite it'
+  /** doctor's service check on Linux, against a unit file in the temporary HOME. */
+  const linuxService = (unit: string | null,
+    opts: { sentinelDir?: string; env?: Record<string, string>; active?: boolean } = {}) => {
+    const units = join(home(), '.config', 'systemd', 'user')
+    mkdirSync(units, { recursive: true })
+    if (unit !== null) writeFileSync(join(units, 'claude-discord-sentinel.service'), unit)
+    const calls = join(outer, 'calls')
+    const names = ['have', 'skip_service', 'resolve_path', 'service_is_ours', 'service_state',
+      'unit_kills_sessions', 'check_service']
+    const r = bashRun([
+      `systemctl() { echo "$*" >>'${calls}'; return ${opts.active === false ? 3 : 0}; }`,
+      'uname() { echo Linux; }',
+      'report() { echo "$1 $2 — $3"; }',
+      scriptText('doctor.sh').match(/^SYSTEMD_UNIT=.*$/m)![0],
+      `SENTINEL_DIR='${opts.sentinelDir ?? defaultDir()}'`,
+      ...names.map(n => fn('doctor.sh', n)),
+      'check_service',
+    ].join('\n'), opts.env)
+    expect(r.stderr).toBe('')
+    return {
+      lines: r.stdout.trim().split('\n'),
+      calls: existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [],
+    }
+  }
+  const unitWith = (line: string) => `[Service]\nType=simple\n${line}\nRestart=always\n`
+
+  for (const [name, line] of [
+    ['no KillMode', ''], ['a commented KillMode', '# KillMode=process'],
+    ['KillMode=control-group', 'KillMode=control-group'],
+  ]) {
+    test(`doctor warns about a unit with ${name}`, () => {
+      const r = linuxService(unitWith(line))
+      expect(r.lines).toEqual([STALE_UNIT])
+      // Only the running state is asked of systemctl; the unit is read as a file.
+      expect(r.calls).toEqual(['--user is-active --quiet claude-discord-sentinel'])
+    })
+  }
+
+  for (const line of ['KillMode=process', ' KillMode = process ']) {
+    test(`doctor accepts a unit with ${JSON.stringify(line)}`, () => {
+      expect(linuxService(unitWith(line)).lines).toEqual(['PASS service — the daemon service is running'])
+    })
+  }
+
+  test('doctor says nothing about a unit that is not installed', () => {
+    expect(linuxService(null).lines).toEqual(['PASS service — the daemon service is running'])
+  })
+
+  test('a stopped service is reported before its unit', () => {
+    const r = linuxService(unitWith(''), { active: false })
+    expect(r.lines).toHaveLength(1)
+    expect(r.lines[0]).toStartWith('FAIL service — the daemon service is not running')
+  })
+
+  test('the unit is not checked under the service switch or from another directory', () => {
+    expect(linuxService(unitWith(''), { env: { SENTINEL_SKIP_SERVICE: '1' } }).lines)
+      .toEqual(['WARN service — skipped'])
+    expect(linuxService(unitWith(''), { sentinelDir: join(outer, 'second') }).lines)
+      .toEqual(['WARN service — this directory is not the one the service manages'])
+  })
 
   test('doctor does not describe the live service from another directory', () => {
     expect(doctorService(join(outer, 'second'))).toEqual({

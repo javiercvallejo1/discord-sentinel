@@ -304,7 +304,16 @@ check_deps() {
   fi
 }
 
+# True on Linux when the installed unit predates KillMode=process: systemd then
+# ends the bot sessions along with the daemon. Only the file is read.
+unit_kills_sessions() {
+  local unit="${HOME}/.config/systemd/user/${SYSTEMD_UNIT}.service"
+  [ "$(uname -s)" = "Linux" ] && [ -f "$unit" ] &&
+    ! grep -Eq '^[[:space:]]*KillMode[[:space:]]*=[[:space:]]*process[[:space:]]*$' "$unit"
+}
+
 check_service() {
+  local state
   if skip_service; then
     report WARN service "skipped"
     return
@@ -313,7 +322,13 @@ check_service() {
     report WARN service "this directory is not the one the service manages"
     return
   fi
-  case "$(service_state)" in
+  state="$(service_state)"
+  # A stopped service is the bigger problem, and one line is printed per check.
+  if [ "$state" != "stopped" ] && unit_kills_sessions; then
+    report WARN service "the service unit ends bot sessions whenever the daemon restarts; run /update to rewrite it"
+    return
+  fi
+  case "$state" in
     running) report PASS service "the daemon service is running" ;;
     stopped) report FAIL service "the daemon service is not running; run /sentinel start, then /sentinel logs" ;;
     *) report WARN service "cannot tell whether the daemon service is running" ;;

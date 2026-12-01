@@ -58,6 +58,7 @@ import {
   runPluginSync,
   selfCheckDaemon,
   spawnSession,
+  startLockMonitor,
   type TickInput,
   resolveSentinelDir,
   updateAllowlist,
@@ -1710,6 +1711,18 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       expect(existsSync(lock())).toBe(false)
     })
 
+    // A session that has written no pin of its own: one started by hand, say.
+    test('leaves alone a session whose only pin is an earlier one', async () => {
+      pinNow()
+      at(join(run(), 'session.json'), hourAgo - 60_000)
+      at(join(dir, 't.jsonl'), hourAgo - 60_000)
+      liveSession()
+      const state = newState()
+      markLaunched(state, hourAgo, 'fresh')
+      screenText = prompt
+      await survives(state)
+    })
+
     test('leaves a session idle after a server error', async () => {
       const state = ready()
       pinNow()
@@ -3241,3 +3254,21 @@ describe('readWhenComplete', () => {
   })
 })
 
+
+describe.skipIf(!process.env.SENTINEL_DIR)('startLockMonitor', () => {
+  // Two registry reloads during one login would otherwise leave a timer nobody clears.
+  test('replaces the monitor a bot already has', () => {
+    const state = newBotState({ token: 't', label: 'a' })
+    const cleared = spyOn(globalThis, 'clearInterval')
+    try {
+      startLockMonitor('test-monitor', state)
+      const first = state.lockCheckTimer
+      startLockMonitor('test-monitor', state)
+      expect(state.lockCheckTimer).not.toBe(first)
+      expect(cleared.mock.calls.map(([timer]) => timer)).toContain(first)
+    } finally {
+      cleared.mockRestore()
+      clearInterval(state.lockCheckTimer!)
+    }
+  })
+})

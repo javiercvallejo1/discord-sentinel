@@ -2006,11 +2006,13 @@ async function checkScreen(botName: string, state: BotState, io: MonitorIO): Pro
 function gatherTick(botName: string, state: BotState, sighting: ScreenSighting | undefined): TickInput {
   const sessionActive = isSessionActive(botName)
   const runDir = runDirFor(botName)
-  const pin = readSessionPin(runDir)
+  // A pin from before this session says nothing about it: its transcript never changes.
+  const found = readSessionPin(runDir)
+  const pin = found && found.at >= (state.sessionStartedAt ?? 0) ? found : null
 
   if (sessionActive && state.status === 'active') {
     state.sessionPid = readPid(getLockPath(botName)) ?? undefined
-    if (pin && pin.at >= (state.sessionStartedAt ?? 0)) state.sessionId = pin.sessionId
+    if (pin) state.sessionId = pin.sessionId
   }
 
   // A signal left over from an earlier session is no signal.
@@ -2275,7 +2277,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
   }
 }
 
-function startLockMonitor(botName: string, state: BotState) {
+export function startLockMonitor(botName: string, state: BotState) {
+  stopLockMonitor(state)  // One per bot: overlapping reloads can each ask for one
   state.lockCheckTimer = setInterval(() => {
     monitorTick(botName, state)
       .catch(err => log(`[${botName}] Monitor error: ${err.message}`))

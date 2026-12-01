@@ -116,6 +116,8 @@ export interface BotState {
   tickRunning?: boolean  // The monitor tick is async; a new one waits for it
   failureHandledAt?: number  // mtime of the last failure.json acted on
   notifiedAt?: Record<string, number>  // Last notification per message key (cooldown)
+  lastWakeAt?: number  // Start of the cooldown after a DM started a session
+  cooldownAnswered?: boolean  // A DM in this cooldown has been answered
   // About the current session; cleared by resetSessionState.
   sessionStartedAt?: number  // For a session this daemon launched: just before the launch
   expectReady?: boolean  // This daemon launched the session with a settings file, so its hooks should report in
@@ -123,10 +125,11 @@ export interface BotState {
   freshRetried?: boolean  // A fresh relaunch was already made for this wake
   readyAt?: number  // When the session first reported in
   notReadyNotified?: boolean
-  pendingWake?: WakeMessage  // The waking DM, kept until the session is ready
+  pendingWake?: WakeMessage  // The waking DM, kept until the session's first turn ends
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
   skippedKills?: number  // Kills in a row put off because screens could not be listed
+  limitPrompt?: { transcriptMtime?: number }  // The last screen check showed the usage-limit prompt
   sessionPid?: number  // For status.json
   sessionId?: string  // From this session's pin, for status.json
 }
@@ -147,6 +150,7 @@ function resetSessionState(state: BotState) {
   state.screenMisses = 0
   state.tickCount = 0
   state.skippedKills = 0
+  state.limitPrompt = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -173,7 +177,6 @@ export function markLaunched(
 
 // ── State ──────────────────────────────────────────────────────────────────────
 const bots = new Map<string, BotState>()
-const spawnCooldown = new Map<string, number>()
 const DEFAULT_POOL: PoolConfig = {
   owner_id: '',
   default_project: join(homedir(), 'Documents'),
@@ -259,7 +262,9 @@ export const MESSAGES: Record<string, string> = {
   failure_model_not_found: '⚠️ **{label}**: the configured model `{model}` was not found. Fix "model" in bots.json; it applies from the next session.',
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
-  died_before_ready: '⚠️ **{label}** started but exited before it was ready, so your message was not handled. Run /doctor, then DM the bot again.',
+  wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
+  wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
+  failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
   sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}. Run /doctor.',
   sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
 }
@@ -417,7 +422,9 @@ export function captureScreen(sessionId: string): string {
 
 // ── Tick decisions ─────────────────────────────────────────────────────────────
 const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
-const IDLE_TRANSCRIPT_SLACK_MS = 10_000  // The transcript is still written just after a turn ends
+const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just after a turn ends
+// Failures a session cannot recover from by trying again.
+const FATAL_FAILURES = ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold']
 
 /** Everything one monitor tick knows about a bot. Times are epoch milliseconds. */
 export interface TickInput {
@@ -433,6 +440,7 @@ export interface TickInput {
   expectReady: boolean  // True only for a session this daemon process launched with a settings file
   launchedPinned: boolean
   freshRetried: boolean
+  wakePending: boolean  // The waking DM has had no finished turn yet
   timeoutHours: number
   idleTimeoutMinutes: number
   stoppedAt?: number
@@ -457,10 +465,9 @@ export function decideTick(i: TickInput): TickDecision {
   if (!i.sessionActive && i.status === 'active') {
     // Dying soon, before it reported in, is what a failed launch looks like.
     const justLaunched = i.sessionStartedAt !== undefined && i.now - i.sessionStartedAt < NOT_READY_AFTER_MS
-    if (i.expectReady && !i.readyAt && justLaunched) {
-      if (i.launchedPinned && !i.freshRetried) return { transition: 'respawn-fresh' }
-      return { transition: 'reclaim', notify: 'died_before_ready' }
-    }
+    const failedLaunch = i.expectReady && !i.readyAt && justLaunched
+    if (failedLaunch && i.launchedPinned && !i.freshRetried) return { transition: 'respawn-fresh' }
+    if (failedLaunch || i.wakePending) return { transition: 'reclaim', notify: 'wake_lost' }
     return { transition: 'reclaim' }
   }
 
@@ -472,16 +479,17 @@ export function decideTick(i: TickInput): TickDecision {
   if (i.screen === 'rate-limit' && i.autoRecoverRateLimit) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
 
   if (i.failure && i.failure.at > i.failureHandledAt) {
-    const notify = `failure_${i.failure.type}`
-    return i.failure.type === 'authentication_failed' ? { notify, kill: 'auth' } : { notify }
+    const own = `failure_${i.failure.type}`
+    const notify = own in MESSAGES ? own : 'failure_other'
+    return FATAL_FAILURES.includes(i.failure.type) ? { notify, kill: 'auth' } : { notify }
   }
 
   const { sessionStartedAt: started, stoppedAt } = i
   if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3_600_000) return { kill: 'timeout' }
 
   if (
-    i.idleTimeoutMinutes > 0 && stoppedAt &&
-    (i.transcriptMtime ?? 0) <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
+    i.idleTimeoutMinutes > 0 && stoppedAt && i.transcriptMtime !== undefined &&
+    i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= i.idleTimeoutMinutes * 60_000
   ) return { kill: 'idle' }
 
@@ -1122,7 +1130,10 @@ export function runDirFor(botName: string, sentinelDir = SENTINEL_DIR): string {
 }
 
 /** The turn failures a session reports through its StopFailure hook. */
-export const FAILURE_TYPES = ['rate_limit', 'authentication_failed', 'billing_error', 'model_not_found'] as const
+export const FAILURE_TYPES = [
+  'rate_limit', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',
+  'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown',
+] as const
 
 /** The settings file a bot session is started with (`claude --settings`). */
 export function buildBotSettings(i: { sentinelDir: string; botName: string; approval: boolean }): {
@@ -1509,80 +1520,19 @@ function createClient(botName: string, config: BotConfig): Client {
     if (!isOwnerDm(data, poolConfig.owner_id)) return
 
     const state = bots.get(botName)
-    if (!state || state.status !== 'idle') return
+    if (!state) return
 
-    const now = Date.now()
-    const last = spawnCooldown.get(botName) ?? 0
-    if (now - last < 15000) return
-    spawnCooldown.set(botName, now)
-
-    state.status = 'spawning'
-    publishStatus()
-
-    try {
-      // Fetch the full message: it is handed to the session, which was not
-      // connected when it arrived. Without it the session still starts.
-      let msg: any
-      try {
+    await handleWake(botName, state, data, {
+      ...monitorIO,
+      reply: async (data, text) => {
         const channel = await client.channels.fetch(data.channel_id)
-        if (channel && 'messages' in channel) msg = await (channel as any).messages.fetch(data.id)
-      } catch (err: any) {
-        log(`[${botName}] Could not fetch the waking DM: ${err.message}`)
-      }
-
-      let wake: WakeMessage | undefined
-      if (msg) {
-        wake = {
-          chatId: data.channel_id,
-          messageId: data.id,
-          author: data.author.username,
-          content: msg.content,
-          attachmentCount: msg.attachments.size,
-        }
-        // state.config, not the config this client was created with: bots.json
-        // may have been reloaded since.
-        try {
-          await msg.reply(renderMessage('wake_ack', { label: state.config.label }))
-        } catch (err: any) {
-          log(`[${botName}] Could not acknowledge the waking DM: ${err.message}`)
-        }
-      }
-      log(`[${botName}] DM from ${data.author.username} — spawning session`)
-
-      // MUST disconnect BEFORE spawning. With async sleep (non-blocking),
-      // discord.js processes "kicked off" events and auto-reconnects, creating
-      // a reconnection war with Claude's discord plugin. Disconnecting first
-      // (client.destroy()) prevents auto-reconnect entirely.
-      // The working hand-built version avoided this because Bun.sleepSync
-      // blocked the event loop, preventing discord.js from reconnecting.
-      await disconnectBot(botName, state)
-      state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
-
-      // Taken before the launch: the session counts as ready once its hook
-      // reports in after this moment, which can be before spawnSession returns.
-      const startedAt = Date.now()
-      const launched = await spawnSession(botName, state.config, wake)
-      if (launched) {
-        markLaunched(state, startedAt, launched.resume, wake)
-        state.sessionPid = launched.pid
-        publishStatus()
-        return
-      }
-    } catch (err: any) {
-      log(`[${botName}] Spawn error: ${err.message}`)
-    }
-
-    // No session came up. Leave 'spawning' first, or connectBot's guard returns
-    // at once and the bot stays offline until the daemon restarts.
-    // Only while this bot is still registered: it may have been removed from
-    // bots.json during the spawn, and a client for it would belong to nobody.
-    state.status = 'idle'
-    discardWakeFile(botName)
-    notifyBot(botName, state, 'died_before_ready', monitorIO)
-    if (!state.client && bots.get(botName) === state) {
-      log(`[${botName}] Spawn failed — reclaiming gateway`)
-      await connectBot(botName, state)
-    }
+        if (!channel || !('messages' in channel)) throw new Error('the channel has no messages')
+        const msg = await (channel as any).messages.fetch(data.id)
+        await msg.reply(text)
+      },
+      disconnect: disconnectBot,
+      spawn: spawnSession,
+    })
   })
 
   client.on('error', err => {
@@ -1590,6 +1540,118 @@ function createClient(botName: string, config: BotConfig): Client {
   })
 
   return client
+}
+
+// ── Waking ─────────────────────────────────────────────────────────────────────
+const SPAWN_COOLDOWN_MS = 15_000
+
+/** The waking DM, from the gateway payload: it needs no request that could fail. */
+export function wakeFromPayload(data: any): WakeMessage {
+  return {
+    chatId: data.channel_id,
+    messageId: data.id,
+    author: data.author.username,
+    content: data.content ?? '',
+    attachmentCount: data.attachments?.length ?? 0,
+  }
+}
+
+/** What handling a DM does beyond files and processes. Tests replace it. */
+export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegistered'> {
+  reply: (data: any, text: string) => Promise<void>
+  disconnect: (botName: string, state: BotState) => Promise<void>
+  spawn: typeof spawnSession
+}
+
+/** The owner DMed an idle bot: start its session and hand it the message. */
+export async function handleWake(botName: string, state: BotState, data: any, io: WakeIO, now = Date.now()) {
+  if (state.status !== 'idle') return
+
+  // Best-effort: a reply that fails changes nothing else.
+  const answer = async (key: string) => {
+    try {
+      // state.config, not the config the client was created with: bots.json
+      // may have been reloaded since.
+      await io.reply(data, renderMessage(key, { label: state.config.label }))
+    } catch (err: any) {
+      log(`[${botName}] Could not answer a DM: ${err.message}`)
+    }
+  }
+
+  if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
+    if (state.cooldownAnswered) return
+    state.cooldownAnswered = true
+    await answer('wake_cooldown')
+    return
+  }
+  state.lastWakeAt = now
+  state.cooldownAnswered = false
+
+  state.status = 'spawning'
+  publishStatus()
+
+  try {
+    const wake = wakeFromPayload(data)
+    await answer('wake_ack')
+    log(`[${botName}] DM from ${wake.author} — spawning session`)
+
+    // MUST disconnect BEFORE spawning. With async sleep (non-blocking),
+    // discord.js processes "kicked off" events and auto-reconnects, creating
+    // a reconnection war with Claude's discord plugin. Disconnecting first
+    // (client.destroy()) prevents auto-reconnect entirely.
+    // The working hand-built version avoided this because Bun.sleepSync
+    // blocked the event loop, preventing discord.js from reconnecting.
+    await io.disconnect(botName, state)
+    state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
+
+    if (io.isRegistered(botName, state)) {
+      // Taken before the launch: the session counts as ready once its hook
+      // reports in after this moment, which can be before spawnSession returns.
+      const startedAt = Date.now()
+      const launched = await io.spawn(botName, state.config, wake)
+      if (launched) {
+        if (!io.isRegistered(botName, state)) return endUnwantedSession(botName, state)
+        markLaunched(state, startedAt, launched.resume, wake)
+        state.sessionPid = launched.pid
+        publishStatus()
+        return
+      }
+    }
+  } catch (err: any) {
+    log(`[${botName}] Spawn error: ${err.message}`)
+  }
+
+  // No session came up. Leave 'spawning' first, or connectBot's guard returns
+  // at once and the bot stays offline until the daemon restarts.
+  state.status = 'idle'
+  discardWakeFile(botName)
+  // The bot may have been removed from bots.json during the spawn: a client for
+  // it would belong to nobody.
+  if (!io.isRegistered(botName, state)) return
+  notifyBot(botName, state, 'wake_lost', io)
+  if (!state.client) {
+    log(`[${botName}] Spawn failed — reclaiming gateway`)
+    await io.connect(botName, state)
+  }
+}
+
+/** A session came up for a bot that has since been removed: nothing would watch it. */
+function endUnwantedSession(botName: string, state: BotState) {
+  log(`[${botName}] Removed from bots.json during the launch — ending the new session`)
+  killSession(botName)
+  discardWakeFile(botName)
+  resetSessionState(state)
+  state.status = 'idle'
+}
+
+/** Take over a session found running at start-up. It is never expected to report ready. */
+export function adoptSession(botName: string, state: BotState) {
+  // The lock monitor needs a start time; the lock gives it.
+  const startedAt = state.sessionStartedAt ?? mtimeOf(getLockPath(botName)) ?? Date.now()
+  resetSessionState(state)
+  state.status = 'active'
+  state.sessionStartedAt = startedAt
+  state.failureHandledAt = Date.now()  // Reported by the daemon that saw them, or old news
 }
 
 async function connectBot(botName: string, state: BotState): Promise<void> {
@@ -1603,12 +1665,7 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
   }
   if (active) {
     log(`[${botName}] Active session detected — staying disconnected`)
-    state.status = 'active'
-    // The lock monitor needs a start time; a session that predates this daemon
-    // gets its lock's. It is never expected to report ready.
-    const startedAt = state.sessionStartedAt ?? mtimeOf(getLockPath(botName)) ?? Date.now()
-    resetSessionState(state)
-    state.sessionStartedAt = startedAt
+    adoptSession(botName, state)
     return
   }
 
@@ -1666,7 +1723,6 @@ const MONITOR_INTERVAL_MS = 3000
 const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 const SKIPPED_KILL_LOG_EVERY = 100  // ~5 minutes of ticks
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
-const ALWAYS_SENT = ['died_before_ready', 'trust_prompt']  // They answer a wake the owner just sent
 
 /** What a monitor tick does beyond files and processes. Tests replace it. */
 export interface MonitorIO {
@@ -1674,6 +1730,7 @@ export interface MonitorIO {
   captureScreen: (sessionId: string) => string
   notify: (message: string, viaBot: BotConfig) => Promise<void>
   connect: (botName: string, state: BotState) => Promise<void>
+  isRegistered: (botName: string, state: BotState) => boolean  // False once removed from bots.json
 }
 
 const monitorIO: MonitorIO = {
@@ -1681,19 +1738,32 @@ const monitorIO: MonitorIO = {
   captureScreen,
   notify: notifyOwner,
   connect: connectBot,
+  isRegistered: (botName, state) => bots.get(botName) === state,
 }
 
-/** Tell the owner, throttled unless the message is in ALWAYS_SENT. Not awaited: a slow request must not stall the monitor. */
-function notifyBot(botName: string, state: BotState, key: string, io: MonitorIO) {
+/**
+ * Tell the owner. A lost wake, and an `urgent` message (one that ends a session
+ * or answers a wake), is always sent; the rest at most once per cooldown. Not
+ * awaited: a slow request must not stall the monitor.
+ */
+function notifyBot(
+  botName: string,
+  state: BotState,
+  key: string,
+  io: Pick<MonitorIO, 'notify'>,
+  { urgent = false, type = '' } = {},
+) {
   const now = Date.now()
+  const throttle = key === 'failure_other' ? `${key}:${type}` : key
   state.notifiedAt ??= {}
-  if (!ALWAYS_SENT.includes(key) && now - (state.notifiedAt[key] ?? 0) < NOTIFY_COOLDOWN_MS) return
-  state.notifiedAt[key] = now
+  if (!urgent && key !== 'wake_lost' && now - (state.notifiedAt[throttle] ?? 0) < NOTIFY_COOLDOWN_MS) return
+  state.notifiedAt[throttle] = now
   const message = renderMessage(key, {
     label: state.config.label,
     bot: botName,
     project: state.config.project || poolConfig.default_project,
     model: state.config.model || "Claude Code's default",
+    type,
   })
   io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
 }
@@ -1706,7 +1776,7 @@ function mtimeOf(path: string): number | undefined {
 function readFailure(path: string, at: number): TickInput['failure'] {
   try {
     const type = JSON.parse(readFileSync(path, 'utf8'))?.error_type
-    return FAILURE_TYPES.includes(type) ? { type, at } : undefined
+    return (FAILURE_TYPES as readonly string[]).includes(type) ? { type, at } : undefined
   } catch {
     return undefined
   }
@@ -1738,9 +1808,17 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     state.sessionStartedAt !== undefined && readyAt !== undefined
   ) {
     state.readyAt = readyAt
-    state.pendingWake = undefined
+    rmSync(join(runDir, REJECTED_PIN), { force: true })  // The fresh conversation took over
     log(`[${botName}] Session ready`)
   }
+
+  const stoppedAt = during('stopped-at')
+  const failedAt = during('failure.json')
+  const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
+  // The first finished turn answers the waking DM. A session found dead after a
+  // failed turn has answered nothing.
+  if (stoppedAt !== undefined && (sessionActive || !failure)) state.pendingWake = undefined
+  const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
 
   let screen: ScreenState = null
   if (sessionActive && state.status === 'active') {
@@ -1751,13 +1829,22 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
       const id = ids.find(id => listsScreen([id], botName))
       state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
       if (id) screen = classifyScreen(io.captureScreen(id))
+      // A working session may only be quoting the usage-limit prompt. A stuck
+      // one shows it twice and writes nothing in between.
+      if (screen === 'rate-limit') {
+        const before = state.limitPrompt
+        const wrote = before?.transcriptMtime !== undefined && transcriptMtime !== undefined &&
+          before.transcriptMtime !== transcriptMtime
+        if (!before || wrote) screen = null
+        state.limitPrompt = { transcriptMtime }
+      } else {
+        state.limitPrompt = undefined
+      }
       // Hooks do not run while the trust prompt is up, so a ready session is
       // past it and the words are part of its conversation.
       if (screen === 'trust-prompt' && state.readyAt !== undefined) screen = null
     }
   }
-
-  const failedAt = during('failure.json')
 
   return {
     status: state.status,
@@ -1772,13 +1859,14 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
     expectReady: !!state.expectReady,
     launchedPinned: !!state.launchedPinned,
     freshRetried: !!state.freshRetried,
+    wakePending: !!state.pendingWake,
     // bots.json is edited by hand: a number may arrive as text.
     timeoutHours: Number(state.config.timeout_hours) || 0,
     idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
-    stoppedAt: during('stopped-at'),
-    transcriptMtime: pin ? mtimeOf(pin.transcriptPath) : undefined,
+    stoppedAt,
+    transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
-    failure: failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt),
+    failure,
     failureHandledAt: state.failureHandledAt ?? 0,
   }
 }
@@ -1792,12 +1880,28 @@ function discardWakeFile(botName: string) {
   }
 }
 
+// A pin that failed to resume is set aside, not lost: the cause may be passing.
+const REJECTED_PIN = 'session.json.rejected'
+
+function restorePin(botName: string) {
+  const runDir = runDirFor(botName)
+  if (!existsSync(join(runDir, REJECTED_PIN))) return
+  try {
+    renameSync(join(runDir, REJECTED_PIN), join(runDir, 'session.json'))
+    log(`[${botName}] The fresh session never became ready — keeping the earlier conversation pinned`)
+  } catch (err: any) {
+    log(`[${botName}] Could not restore the pin: ${err.message}`)
+  }
+}
+
 /** The session is over: take the gateway back. */
 async function reclaimBot(botName: string, state: BotState, io: MonitorIO, notify?: string) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
+  if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   resetSessionState(state)
   state.status = 'idle'
+  if (!io.isRegistered(botName, state)) return
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
 
@@ -1821,17 +1925,20 @@ async function reclaimBot(botName: string, state: BotState, io: MonitorIO, notif
  * with the same waking DM. The gateway stays released.
  */
 async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
+  if (!io.isRegistered(botName, state)) return reclaimBot(botName, state, io)
   log(`[${botName}] Pinned session ended before it was ready — launching a fresh one`)
   const wake = state.pendingWake
   state.status = 'spawning'
   let launched: Awaited<ReturnType<typeof spawnSession>> = null
   let startedAt = 0
   try {
-    // The file has to stay: without it the next launch would use --continue.
     const runDir = runDirFor(botName)
     ensurePrivateDir(RUN_DIR)
     ensurePrivateDir(runDir)
-    writePrivateFile(join(runDir, 'session.json'), '{}\n')
+    const pinPath = join(runDir, 'session.json')
+    if (existsSync(pinPath)) renameSync(pinPath, join(runDir, REJECTED_PIN))
+    // The file has to be there: without it the next launch would use --continue.
+    writePrivateFile(pinPath, '{}\n')
     startedAt = Date.now()
     launched = await spawnSession(botName, state.config, wake)
   } catch (err: any) {
@@ -1839,11 +1946,16 @@ async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
   }
 
   if (launched) {
+    if (!io.isRegistered(botName, state)) {
+      restorePin(botName)
+      return endUnwantedSession(botName, state)
+    }
     markLaunched(state, startedAt, launched.resume, wake, true)
     state.sessionPid = launched.pid
     return
   }
-  await reclaimBot(botName, state, io, 'died_before_ready')
+  state.freshRetried = true  // So that reclaiming restores the pin
+  await reclaimBot(botName, state, io, 'wake_lost')
 }
 
 /** One look at a bot, and whatever it calls for. Skipped while one is still running. */
@@ -1851,6 +1963,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
   if (state.tickRunning) return
   state.tickRunning = true
   try {
+    const hadWake = !!state.pendingWake
     const input = gatherTick(botName, state, io)
     const { transition, kill, notify } = decideTick(input)
 
@@ -1888,20 +2001,28 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
           return
         }
       }
-      if (input.failure && notify === `failure_${input.failure.type}`) state.failureHandledAt = input.failure.at
+      const failed = notify?.startsWith('failure_') ? input.failure : undefined
+      if (failed) state.failureHandledAt = failed.at
       if (notify === 'not_ready') state.notReadyNotified = true
       if (kill) {
         log(`[${botName}] Ending session: ${kill}`)
         // We ended it, so its death says nothing about the launch.
         state.expectReady = false
-        state.pendingWake = undefined
+        // The owner asked for it, or is about to be told. Otherwise the DM stays
+        // pending, and reclaiming reports it lost.
+        if (kill === 'sleep' || notify) state.pendingWake = undefined
         state.screenMisses = 0
+        state.limitPrompt = undefined
         // Without its screen the PID may be anyone's by now: never signal it.
         if (screenIsGone) dropStaleLock(botName)
         else killSession(botName)
         if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }
-      if (notify) notifyBot(botName, state, notify, io)
+      if (notify) {
+        const answersWake = !!failed && hadWake
+        notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed?.type })
+        if (answersWake) state.pendingWake = undefined
+      }
     }
   } finally {
     state.tickRunning = false

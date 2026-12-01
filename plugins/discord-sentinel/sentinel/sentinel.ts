@@ -125,7 +125,7 @@ export interface BotState {
   freshRetried?: boolean  // A fresh relaunch was already made for this wake
   readyAt?: number  // When the session first reported in
   notReadyNotified?: boolean
-  pendingWake?: WakeMessage  // The waking DM, kept until the session's first turn ends
+  pendingWake?: WakeMessage  // The waking DM, kept until a turn ends, for at most WAKE_PENDING_MS
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
   skippedKills?: number  // Kills in a row put off because screens could not be listed
@@ -265,6 +265,7 @@ export const MESSAGES: Record<string, string> = {
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
+  failure_account: '⚠️ **{label}**: Claude rejected the account ({type}). I ended the session. Check your Claude account, then DM the bot again.',
   sync_failed: '⚠️ Discord Sentinel could not install dependencies for v{version}. Run /doctor.',
   sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
 }
@@ -424,7 +425,8 @@ export function captureScreen(sessionId: string): string {
 const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
 const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just after a turn ends
 // Failures a session cannot recover from by trying again.
-const FATAL_FAILURES = ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold']
+const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
+const FATAL_FAILURES = ['authentication_failed', ...ACCOUNT_FAILURES]
 
 /** Everything one monitor tick knows about a bot. Times are epoch milliseconds. */
 export interface TickInput {
@@ -480,7 +482,7 @@ export function decideTick(i: TickInput): TickDecision {
 
   if (i.failure && i.failure.at > i.failureHandledAt) {
     const own = `failure_${i.failure.type}`
-    const notify = own in MESSAGES ? own : 'failure_other'
+    const notify = own in MESSAGES ? own : ACCOUNT_FAILURES.includes(i.failure.type) ? 'failure_account' : 'failure_other'
     return FATAL_FAILURES.includes(i.failure.type) ? { notify, kill: 'auth' } : { notify }
   }
 
@@ -1443,7 +1445,7 @@ function prepareRunDir(botName: string, config: BotConfig) {
   ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
@@ -1791,6 +1793,8 @@ const MONITOR_INTERVAL_MS = 3000
 const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 const SKIPPED_KILL_LOG_EVERY = 100  // ~5 minutes of ticks
 const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
+const FAILURE_BURST_MS = 60_000  // A failure notice comes once per failed turn: only bursts are held back
+const WAKE_PENDING_MS = 30 * 60 * 1000  // Past this, a DM no longer counts as unanswered
 
 /** What a monitor tick does beyond files and processes. Tests replace it. */
 export interface MonitorIO {
@@ -1811,8 +1815,9 @@ const monitorIO: MonitorIO = {
 
 /**
  * Tell the owner. A lost wake, and an `urgent` message (one that ends a session
- * or answers a wake), is always sent; the rest at most once per cooldown. Not
- * awaited: a slow request must not stall the monitor.
+ * or answers a wake), is always sent; turn failures unless they come in a burst;
+ * the rest at most once per cooldown. Not awaited: a slow request must not stall
+ * the monitor.
  */
 function notifyBot(
   botName: string,
@@ -1823,8 +1828,9 @@ function notifyBot(
 ) {
   const now = Date.now()
   const throttle = key === 'failure_other' ? `${key}:${type}` : key
+  const quiet = key.startsWith('failure_') ? FAILURE_BURST_MS : NOTIFY_COOLDOWN_MS
   state.notifiedAt ??= {}
-  if (!urgent && key !== 'wake_lost' && now - (state.notifiedAt[throttle] ?? 0) < NOTIFY_COOLDOWN_MS) return
+  if (!urgent && key !== 'wake_lost' && now - (state.notifiedAt[throttle] ?? 0) < quiet) return
   state.notifiedAt[throttle] = now
   const message = renderMessage(key, {
     label: state.config.label,
@@ -1884,8 +1890,11 @@ function gatherTick(botName: string, state: BotState, io: MonitorIO): TickInput 
   const failedAt = during('failure.json')
   const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
   // The first finished turn answers the waking DM. A session found dead after a
-  // failed turn has answered nothing.
-  if (stoppedAt !== undefined && (sessionActive || !failure)) state.pendingWake = undefined
+  // failed turn has answered nothing. A DM also stops counting as unanswered
+  // after a while, or it would hold back restarts for good.
+  const answered = during('turn-ended') !== undefined && (sessionActive || !failure)
+  const expired = Date.now() - (state.sessionStartedAt ?? 0) >= WAKE_PENDING_MS
+  if (answered || expired) state.pendingWake = undefined
   const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
 
   let screen: ScreenState = null

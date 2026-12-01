@@ -736,6 +736,9 @@ describe('renderMessage', () => {
 
 // ── Spawning a session (real `screen`, fake claude) ───────────────────────────
 const mode = (path: string) => statSync(path).mode & 0o777
+// Screen names are machine-wide: a second test run must not quit this one's sessions.
+const WAKE_BOT = `test-wake-${process.pid}`
+const LADDER_BOT = `test-ladder-${process.pid}`
 const waitForFile = async (path: string) => {
   for (let i = 0; i < 100 && !existsSync(path); i++) await new Promise(r => setTimeout(r, 50))
   return readFileSync(path, 'utf8')
@@ -757,7 +760,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   let dir: string
   let project: string
   let pid: number | null
-  const run = () => runDirFor('test-wake')
+  const run = () => runDirFor(WAKE_BOT)
   const config = (extra = {}) => ({ token: 't', label: 'Test Wake', project, ...extra })
   const wake = (content: string) => ({ chatId: '1', messageId: '2', author: 'owner', content, attachmentCount: 0 })
   const logged = () => {
@@ -773,7 +776,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
   })
   afterEach(() => {
-    quitAndKill('claude-test-wake', pid)
+    quitAndKill(`claude-${WAKE_BOT}`, pid)
     delete process.env.SENTINEL_CLAUDE_BIN
     rmSync(run(), { recursive: true, force: true })
     rmSync(dir, { recursive: true, force: true })
@@ -783,7 +786,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('hands the waking DM to claude byte for byte, without executing any of it', async () => {
     const marker = join(dir, 'marker')
     const content = 'run `$(touch ' + marker + ')` "now" \'please\'\nsecond line; $HOME'
-    const launched = await spawnSession('test-wake', config(), wake(content))
+    const launched = await spawnSession(WAKE_BOT, config(), wake(content))
     pid = launched?.pid ?? null
     expect(launched?.resume).toBe('fresh')
     const args = await recordedArgs(dir)
@@ -794,24 +797,24 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     expect(args).toContain(join(run(), 'settings.json'))
     expect(existsSync(marker)).toBe(false)
     expect(mode(join(run(), 'wake.txt'))).toBe(0o600)
-    expect(logged()).toContain('[test-wake] Launch: ')
+    expect(logged()).toContain(`[${WAKE_BOT}] Launch: `)
     expect(logged()).not.toContain('second line')
   }, 20000)
 
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
-    pid = (await spawnSession('test-wake', config({ approval_channel: '99' })))?.pid ?? null
+    pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
-      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: 'test-wake', approval: true }))
+      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true }))
   }, 20000)
 
   test('resumes the pinned conversation and keeps the pin', async () => {
@@ -820,13 +823,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     mkdirSync(run(), { recursive: true })
     const pin = JSON.stringify({ session_id: UUID, transcript_path: transcript, source: 'startup' })
     writeFileSync(join(run(), 'session.json'), pin)
-    const launched = await spawnSession('test-wake', config())
+    const launched = await spawnSession(WAKE_BOT, config())
     pid = launched?.pid ?? null
     expect(launched?.resume).toBe('pinned')
     const args = await recordedArgs(dir)
     expect(args.slice(args.indexOf('--resume'))).toEqual(['--resume', UUID])
     expect(readFileSync(join(run(), 'session.json'), 'utf8')).toBe(pin)
-    expect(logged()).toContain('[test-wake] Launch: pinned 0d0dc3f5 · permission bypass')
+    expect(logged()).toContain(`[${WAKE_BOT}] Launch: pinned 0d0dc3f5 · permission bypass`)
   }, 20000)
 })
 
@@ -838,7 +841,7 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
   let pid: number | null
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-ladder-')); pid = null })
   afterEach(() => {
-    quitAndKill('claude-test-ladder', pid)
+    quitAndKill(`claude-${LADDER_BOT}`, pid)
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -848,7 +851,7 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     const project = join(dir, 'project')
     const transcript = join(dir, `${UUID}.jsonl`)
     const sessions = projectSessionsDir(project, join(home, '.claude'))
-    const run = runDirFor('test-ladder', sentinelDir)
+    const run = runDirFor(LADDER_BOT, sentinelDir)
     for (const d of [sessions, run, project]) mkdirSync(d, { recursive: true })
     writeFileSync(transcript, '{}\n')
     writeFileSync(join(sessions, 'other.jsonl'), '{}\n')
@@ -860,7 +863,7 @@ describe.skipIf(!hasScreen)('spawnSession after a pinned launch dies', () => {
     writeFileSync(join(dir, 'spawn.ts'), `
       import { hasResumableSession, spawnSession } from ${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}
       const project = ${JSON.stringify(project)}
-      const launched = await spawnSession('test-ladder', { token: 't', label: 'Test Ladder', project },
+      const launched = await spawnSession(${JSON.stringify(LADDER_BOT)}, { token: 't', label: 'Test Ladder', project },
         { chatId: '1', messageId: '2', author: 'owner', content: 'hi', attachmentCount: 0 })
       console.log(JSON.stringify({ ...launched, resumable: hasResumableSession(project) }))
       process.exit(0)
@@ -962,10 +965,11 @@ describe('decideTick', () => {
 
   test('7: has a message for every failure type, and ends the sessions that cannot recover', () => {
     const own = ['rate_limit', 'authentication_failed', 'billing_error', 'model_not_found']
-    const fatal = ['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold']
+    const account = ['oauth_org_not_allowed', 'account_on_hold']
+    const fatal = ['authentication_failed', ...account]
     expect(FAILURE_TYPES).toHaveLength(11)
     for (const type of FAILURE_TYPES) {
-      const notify = own.includes(type) ? `failure_${type}` : 'failure_other'
+      const notify = own.includes(type) ? `failure_${type}` : account.includes(type) ? 'failure_account' : 'failure_other'
       expect(tick({ failure: { type, at: t0 + minute } }))
         .toEqual(fatal.includes(type) ? { notify, kill: 'auth' } : { notify })
     }
@@ -1053,6 +1057,11 @@ describe('owner-facing copy', () => {
       .toBe('⚠️ **A**: a turn failed (server_error). The session is still up; send your message again.')
   })
 
+  test('says an account failure ended the session', () => {
+    expect(renderMessage('failure_account', { label: 'A', type: 'account_on_hold' }))
+      .toBe('⚠️ **A**: Claude rejected the account (account_on_hold). I ended the session. Check your Claude account, then DM the bot again.')
+  })
+
   test('words the sync results', () => {
     expect(renderMessage('sync_failed', { version: '2.0.0' }))
       .toBe('⚠️ Discord Sentinel could not install dependencies for v2.0.0. Run /doctor.')
@@ -1104,7 +1113,7 @@ describe('adoptionVerdict', () => {
 
 // ── The monitor tick (real files; Discord and the screen listing are stubbed) ─
 describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
-  const name = 'test-tick'
+  const name = `test-tick-${process.pid}`
   const hourAgo = Date.now() - 3_600_000
   let dir: string
   let sent: string[]
@@ -1351,7 +1360,10 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(state.readyAt).toBeGreaterThan(0)
     expect(state.pendingWake).toEqual(wake)
     expect(existsSync(join(run(), 'wake.txt'))).toBe(true)
-    put('stopped-at')  // the first turn ended
+    put('stopped-at')  // only arms the idle timeout
+    await ticks(state)
+    expect(state.pendingWake).toEqual(wake)
+    put('turn-ended')
     await ticks(state)
     expect(state.pendingWake).toBeUndefined()
   })
@@ -1370,7 +1382,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('a session that reported ready without a pin ends quietly', async () => {
     const state = launched('pinned')
     put('ready')
-    put('stopped-at')
+    put('turn-ended')
     await ticks(state)
     expect(state.status).toBe('idle')
     expect(connects).toBe(1)
@@ -1389,8 +1401,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   test('reports a first turn that failed just before the session died', async () => {
     const state = launched()
     put('ready')
+    put('turn-ended')
     put('failure.json', '{"error_type":"server_error"}')
-    put('stopped-at')
     await ticks(state)
     expect(sent).toEqual([lost()])
   })
@@ -1420,7 +1432,39 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(await twice(() => {}, 10)).toBe(2)
     screenText = ''
     // A failure notice that answers a pending wake is not throttled either.
-    expect(await twice(() => { put('failure.json', '{"error_type":"billing_error"}'); put('stopped-at') }, 1)).toBe(2)
+    expect(await twice(() => { put('turn-ended'); put('failure.json', '{"error_type":"billing_error"}') }, 1)).toBe(2)
+  })
+
+  // The real hook, run as the settings file runs it.
+  test('the Stop hook answers the pending DM, with background work still running', async () => {
+    const sentinelDir = process.env.SENTINEL_DIR!
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), join(sentinelDir, 'bot-hook.sh'))
+    liveSession()
+    const state = launched()
+    const settings = buildBotSettings({ sentinelDir, botName: name, approval: false })
+    const command = (settings.hooks.Stop as any[])[0].hooks[0].command
+    expect(spawnSync('bash', ['-c', command], { input: '{"background_tasks":[{}]}' }).status).toBe(0)
+    await ticks(state)
+    expect(existsSync(join(run(), 'stopped-at'))).toBe(false)
+    expect(state.pendingWake).toBeUndefined()
+  })
+
+  test('stops counting a DM as pending after 30 minutes', async () => {
+    const state = newState()
+    markLaunched(state, Date.now() - 29 * 60_000, 'fresh', wake)
+    put('ready')
+    await ticks(state)
+    expect(sent).toEqual([lost()])
+
+    sent = []
+    liveSession()
+    markLaunched(state, Date.now() - 30 * 60_000, 'fresh', wake)
+    await ticks(state)
+    expect(state.pendingWake).toBeUndefined()
+    rmSync(lock())
+    await ticks(state)
+    expect(sent).toEqual([])
+    expect(connects).toBe(2)
   })
 
   test('throttles other failures, each type on its own', async () => {
@@ -1434,6 +1478,12 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     }
     for (const type of ['server_error', 'server_error', 'invalid_request', 'invalid_request']) await fail(type)
     expect(sent).toEqual(['server_error', 'invalid_request'].map(type => renderMessage('failure_other', { label: 'Test Tick', type })))
+    // One notice per failed turn: only a burst of them is held back.
+    for (const [age, total] of [[59_000, 2], [60_000, 3]]) {
+      for (const key of Object.keys(state.notifiedAt!)) state.notifiedAt![key] = Date.now() - age
+      await fail('server_error')
+      expect(sent).toHaveLength(total)
+    }
     expect(state.failureHandledAt).toBeGreaterThan(0)
   })
 
@@ -2440,7 +2490,7 @@ describe('wakeFromPayload', () => {
 })
 
 describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
-  const name = 'test-handle'
+  const name = `test-handle-${process.pid}`
   const data = { channel_id: '1', id: '2', author: { id: '42', username: 'owner' }, content: 'hello', attachments: [] }
   const lock = () => join(process.env.SENTINEL_DIR!, 'locks', `${name}.lock`)
   let replies: string[]

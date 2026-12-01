@@ -102,6 +102,41 @@ describe('claudeLaunchLine model pinning', () => {
   })
 })
 
+describe('claudeLaunchLine effort override', () => {
+  test('omits --effort when the bot has no effort configured', () => {
+    expect(claudeLaunchLine(CLAUDE, false, 'opus')).not.toContain('--effort')
+    expect(claudeLaunchLine(CLAUDE, false, 'opus', '')).not.toContain('--effort')
+  })
+
+  test('passes the configured effort, shell-quoted, after --model and ahead of the channel flags', () => {
+    expect(claudeLaunchLine(CLAUDE, true, 'opus[1m]', 'xhigh')).toBe(
+      "exec '/usr/local/bin/claude' --model 'opus[1m]' --effort 'xhigh' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions --continue"
+    )
+  })
+
+  test('passes --effort on its own when no model is pinned', () => {
+    expect(claudeLaunchLine(CLAUDE, false, undefined, 'high')).toBe(
+      "exec '/usr/local/bin/claude' --effort 'high' --channels plugin:discord@claude-plugins-official --dangerously-skip-permissions"
+    )
+  })
+})
+
+describe('buildSpawnWrapper effort', () => {
+  test('carries the bot effort into the launch line', () => {
+    const script = buildSpawnWrapper({
+      botName: 'agent-1',
+      config: { token: 't', label: 'Agent 1', model: 'opus', effort: 'xhigh' },
+      project: '/home/u/proj',
+      channelDir: '/home/u/.claude/channels/discord-agent-1',
+      claudeBin: CLAUDE,
+      ownerId: '1',
+      lockPath: '/tmp/agent-1.lock',
+      resume: false,
+    })
+    expect(script).toContain("--model 'opus' --effort 'xhigh' --channels")
+  })
+})
+
 // ── Registry parsing ──────────────────────────────────────────────────────────
 const DEFAULTS = { owner_id: '', default_project: '/home/u/Documents' }
 

@@ -66,6 +66,7 @@ interface BotConfig {
   timeout_hours?: number  // Kill the session N hours after it started. Omit or 0 to disable (default)
   auto_recover_rate_limit?: boolean  // Auto-recover when Claude rate-limit prompt blocks the session (default: true)
   model?: string  // Optional: passed to claude --model. Omit to inherit from ~/.claude/settings.json. Examples: "sonnet", "opus", "opusplan", "claude-fable-5"
+  effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
 }
 
 interface PoolConfig {
@@ -599,12 +600,13 @@ export function hasResumableSession(projectDir: string, claudeDir?: string): boo
 }
 
 /**
- * The `exec` line of the spawn wrapper. `--model` is only passed when the bot
- * config pins one; otherwise claude inherits ~/.claude/settings.json.
+ * The `exec` line of the spawn wrapper. `--model` and `--effort` are only passed
+ * when the bot config sets them; otherwise claude inherits ~/.claude/settings.json.
  */
-export function claudeLaunchLine(claudeBin: string, resume: boolean, model?: string): string {
+export function claudeLaunchLine(claudeBin: string, resume: boolean, model?: string, effort?: string): string {
   const flags: string[] = []
   if (model) flags.push(`--model '${sq(model)}'`)
+  if (effort) flags.push(`--effort '${sq(effort)}'`)
   flags.push('--channels plugin:discord@claude-plugins-official', '--dangerously-skip-permissions')
   if (resume) flags.push('--continue')
   return `exec '${sq(claudeBin)}' ${flags.join(' ')}`
@@ -658,7 +660,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
     `mkdir -p '${sq(o.project)}'`,
     `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
     `echo $$ > '${lock}.tmp' && mv '${lock}.tmp' '${lock}'`,
-    claudeLaunchLine(o.claudeBin, o.resume, o.config.model),
+    claudeLaunchLine(o.claudeBin, o.resume, o.config.model, o.config.effort),
   )
   return lines.join('\n') + '\n'
 }
@@ -711,7 +713,7 @@ async function spawnSession(botName: string, config: BotConfig): Promise<number 
 
   // See "Session resume detection" above for why --continue is conditional.
   const resume = hasResumableSession(project)
-  log(`[${botName}] ${resume ? 'Resuming saved conversation (--continue)' : 'No saved conversation for this project — starting fresh'}${config.model ? ` · model ${config.model}` : ''}`)
+  log(`[${botName}] ${resume ? 'Resuming saved conversation (--continue)' : 'No saved conversation for this project — starting fresh'}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''}`)
 
   const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
   writeFileSync(wrapperScript, buildSpawnWrapper({

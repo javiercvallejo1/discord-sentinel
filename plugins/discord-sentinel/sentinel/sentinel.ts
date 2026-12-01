@@ -755,6 +755,18 @@ function killSession(botName: string) {
   quitScreen(screenNameFor(botName))
 }
 
+/**
+ * A lock whose PID is alive but has no screen session is left over: the PID may
+ * since have gone to another process (after a reboot, say), so it is not
+ * signalled. The lock monitor reclaims the gateway on its next tick.
+ */
+function dropStaleLock(botName: string) {
+  const lockPath = getLockPath(botName)
+  log(`[${botName}] Stale lock: PID ${readPid(lockPath)} is alive but there is no screen session — dropping the lock`)
+  try { unlinkSync(lockPath) } catch {}
+  quitScreen(screenNameFor(botName))
+}
+
 function removeLock(botName: string) {
   try {
     unlinkSync(getLockPath(botName))
@@ -1565,7 +1577,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         state.pendingWake = undefined
         state.screenMisses = 0
-        killSession(botName)
+        if (kill === 'stale-screen') dropStaleLock(botName)
+        else killSession(botName)
         if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
       }
       if (notify) notifyBot(botName, state, notify, io)

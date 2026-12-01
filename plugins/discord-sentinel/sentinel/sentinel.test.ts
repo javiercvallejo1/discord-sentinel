@@ -5,7 +5,7 @@
  * SENTINEL_DIR must point at scratch space because sentinel.ts creates its
  * locks/logs/personalities directories as soon as it is imported.
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { spawnSync } from 'child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -1065,14 +1065,29 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     expect(state.screenMisses).toBe(0)
   })
 
-  test('ends a session whose screen is gone on two listings', async () => {
-    const child = liveSession()
-    const state = launched()
-    listing = [`123.claude-${name}0`]
-    await ticks(state, 10)
-    await child.exited
-    expect(existsSync(lock())).toBe(false)
-    expect(logged()).toContain(`[${name}] Ending session: stale-screen`)
+  // The PID in a lock with no screen may by now be anyone's, after a reboot in
+  // particular. process.kill is stubbed: nothing here is a real process.
+  test('drops a lock whose screen is gone on two listings, without signalling its PID', async () => {
+    const pid = 999_999
+    writeFileSync(lock(), `${pid}\n`)
+    const kill = spyOn(process, 'kill').mockImplementation(() => true)
+    try {
+      const state = launched('pinned')
+      listing = [`123.claude-${name}0`]
+      await ticks(state, 9)
+      expect(existsSync(lock())).toBe(true)
+      await ticks(state)
+      expect(existsSync(lock())).toBe(false)
+      expect(kill.mock.calls.length).toBeGreaterThan(0)  // the liveness checks went through the stub
+      expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([])
+      expect(logged()).toContain(`[${name}] Ending session: stale-screen`)
+      expect(logged()).toContain(`[${name}] Stale lock: PID ${pid} is alive but there is no screen session — dropping the lock`)
+      await ticks(state)
+      expect(connects).toBe(1)
+      expect(sent).toEqual([])
+    } finally {
+      kill.mockRestore()
+    }
   })
 
   test('on first readiness drops the wake message, once', async () => {

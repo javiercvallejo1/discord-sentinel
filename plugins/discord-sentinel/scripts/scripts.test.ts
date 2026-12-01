@@ -120,22 +120,25 @@ describe('bot-hook.sh session-start', () => {
     })
   }
 
-  test('first startup without a personality runs the interview', () => {
-    const r = runHook(['session-start', BOT], startInput('startup'))
-    expect(r.code).toBe(0)
-    expect(r.stdout).toContain('=== FIRST-RUN SETUP ===')
-    expect(r.stdout).toContain(`${dir}/personalities/${BOT}.md`)
-    expect(r.stdout).toContain(sessionInstructions())
-    expect(r.stdout).not.toContain('ready message')
-    expect(r.stdout).not.toContain('kill $PPID')
-    expect(hookLog()).toContain('source=startup action=first-run')
-  })
+  for (const source of ['startup', 'resume']) {
+    test(`without a personality, ${source} runs the interview`, () => {
+      const r = runHook(['session-start', BOT], startInput(source))
+      expect(r.code).toBe(0)
+      expect(r.stdout).toContain('=== FIRST-RUN SETUP ===')
+      expect(r.stdout).toContain(`${dir}/personalities/${BOT}.md`)
+      expect(r.stdout).toContain(sessionInstructions())
+      expect(r.stdout).not.toContain('FIRST session')
+      expect(r.stdout).not.toContain('ready message')
+      expect(r.stdout).not.toContain('kill $PPID')
+      expect(hookLog()).toContain(`source=${source} action=first-run`)
+    })
+  }
 
-  for (const source of ['resume', 'compact', 'clear']) {
+  for (const source of ['compact', 'clear', 'something-else']) {
     test(`without a personality, ${source} prints only the session instructions`, () => {
       const r = runHook(['session-start', BOT], startInput(source))
       expect(r.stdout).toBe(sessionInstructions() + '\n')
-      expect(hookLog()).toContain(`source=${source} action=instructions`)
+      expect(hookLog()).toContain('action=instructions')
     })
   }
 
@@ -284,4 +287,183 @@ describe('bot-hook.sh refuses bad input', () => {
     }
     expect(readdirSync(dir)).toEqual(['bot-hook.sh'])
   })
+})
+
+// ── discord-approve.sh ──────────────────────────────────────────────────────
+
+const USER = '4242'
+const APPROVED = JSON.stringify([{ id: USER }])
+
+// Records every call and answers from the environment, by kind of request.
+const FAKE_CURL = `#!/bin/bash
+printf 'CALL %s\\n' "$*" >>"$FAKE_CURL_LOG"
+case "$*" in
+  *"-X POST"*) printf '%s' "$FAKE_SEND"; exit "\${FAKE_SEND_EXIT:-0}" ;;
+  *"-X PUT"* | *"-X PATCH"*) exit "\${FAKE_EDIT_EXIT:-0}" ;;
+  *%F0%9F%91%8D*) sleep "\${FAKE_POLL_SLEEP:-0}"; printf '%s' "$FAKE_UP"; exit "\${FAKE_POLL_EXIT:-0}" ;;
+  *%F0%9F%91%8E*) sleep "\${FAKE_POLL_SLEEP:-0}"; printf '%s' "$FAKE_DOWN"; exit "\${FAKE_POLL_EXIT:-0}" ;;
+esac
+exit 99
+`
+
+describe('discord-approve.sh', () => {
+  function runApprove(stdin: unknown, env: Record<string, string> = {}, opts: { path?: string } = {}) {
+    const script = join(dir, 'discord-approve.sh')
+    copyFileSync(join(import.meta.dir, 'discord-approve.sh'), script)
+    chmodSync(script, 0o755)
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'curl'), FAKE_CURL, { mode: 0o755 })
+    const log = join(outer, 'curl.log')
+    rmSync(log, { force: true })
+    const r = Bun.spawnSync([script], {
+      stdin: Buffer.from(typeof stdin === 'string' ? stdin : JSON.stringify(stdin)),
+      env: {
+        PATH: `${fakeBin}:${opts.path ?? process.env.PATH ?? ''}`,
+        HOME: dir,
+        FAKE_CURL_LOG: log,
+        FAKE_SEND: '{"id":"111"}',
+        FAKE_UP: APPROVED,
+        FAKE_DOWN: '[]',
+        DISCORD_APPROVE_BOT_TOKEN: 'test-token',
+        DISCORD_APPROVE_CHANNEL_ID: '999',
+        DISCORD_APPROVE_USER_ID: USER,
+        DISCORD_APPROVE_TIMEOUT: '1',
+        DISCORD_APPROVE_POLL_INTERVAL: '1',
+        ...env,
+      },
+      cwd: dir,
+      timeout: 15_000, // a hang guard, well above the ~3 s the slowest case needs
+    })
+    const calls = existsSync(log) ? readFileSync(log, 'utf8').split(/^CALL /m).filter(Boolean) : []
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString(), calls }
+  }
+
+  const bash = (command: string) => ({ tool_name: 'Bash', tool_input: { command } })
+  const sent = (calls: string[]) => calls.filter(c => c.includes('-X POST'))
+  const PUSH = bash('git push origin main')
+
+  test('blocks when the send returns no message id', () => {
+    const r = runApprove(PUSH, { FAKE_SEND: '{}' })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('approval request could not be sent')
+    expect(r.calls).toHaveLength(1)
+  })
+
+  for (const [name, env] of [
+    ['curl fails', { FAKE_SEND: '', FAKE_SEND_EXIT: '7' }],
+    ['curl fails after printing an id', { FAKE_SEND_EXIT: '28' }],
+    ['the answer is not JSON', { FAKE_SEND: '<html>502</html>' }],
+    ['the answer is empty', { FAKE_SEND: '' }],
+    ['the answer is an error object', { FAKE_SEND: '{"message":"Missing Access","code":50001}' }],
+    ['the id is not a Discord id', { FAKE_SEND: '{"id":"../../x"}' }],
+  ] as const) {
+    test(`blocks the send when ${name}`, () => {
+      const r = runApprove(PUSH, env)
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('approval request could not be sent')
+    })
+  }
+
+  for (const tool of ['Write', 'Edit', 'MultiEdit', 'NotebookEdit']) {
+    test(`${tool} on a sensitive path requests approval`, () => {
+      const key = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path'
+      const r = runApprove({ tool_name: tool, tool_input: { [key]: '/p/.env' } })
+      expect(r.code).toBe(0)
+      expect(sent(r.calls)).toHaveLength(1)
+      expect(sent(r.calls)[0]).toContain('/channels/999/messages')
+      expect(sent(r.calls)[0]).toContain(tool)
+      expect(sent(r.calls)[0]).toContain('/p/.env')
+    })
+  }
+
+  for (const input of [
+    { tool_name: 'Edit', tool_input: { file_path: '/p/src/app.ts' } },
+    { tool_name: 'Read', tool_input: { file_path: '/p/.env' } },
+    bash('ls -la'),
+  ]) {
+    test(`${input.tool_name} ${JSON.stringify(input.tool_input)} passes without a request`, () => {
+      const r = runApprove(input)
+      expect(r.code).toBe(0)
+      expect(r.calls).toEqual([])
+    })
+  }
+
+  for (const command of ['git push origin main', 'psql -c "DROP TABLE users"', 'echo ok\nrm -rf build',
+    'git push\n' + 'echo filler\n'.repeat(20000)]) {
+    test(`Bash ${JSON.stringify(command.slice(0, 30))} (${command.length} chars) requests approval`, () => {
+      const r = runApprove(bash(command))
+      expect(r.code).toBe(0)
+      expect(sent(r.calls)).toHaveLength(1)
+    })
+  }
+
+  test('a rejection blocks, with the reason on stderr', () => {
+    const r = runApprove(PUSH, { FAKE_UP: '[]', FAKE_DOWN: APPROVED })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('rejected')
+    expect(r.stdout).toBe('')
+  })
+
+  test('a failing message edit changes neither outcome', () => {
+    expect(runApprove(PUSH, { FAKE_EDIT_EXIT: '7' }).code).toBe(0)
+    expect(runApprove(PUSH, { FAKE_EDIT_EXIT: '7', FAKE_UP: '[]', FAKE_DOWN: APPROVED }).code).toBe(2)
+  })
+
+  for (const [name, env] of [
+    ['nobody reacts', { FAKE_UP: '[]' }],
+    ['someone else reacts', { FAKE_UP: '[{"id":"1"}]' }],
+    ['the poll returns nothing', { FAKE_UP: '', FAKE_DOWN: '' }],
+    ['the poll returns an error object', { FAKE_UP: `{"id":"${USER}"}` }],
+    ['the poll fails', { FAKE_UP: '', FAKE_DOWN: '', FAKE_POLL_EXIT: '7' }],
+    ['the timeout is not a number', { DISCORD_APPROVE_TIMEOUT: 'soon', DISCORD_APPROVE_USER_ID: '1' }],
+  ] as const) {
+    test(`blocks when ${name}`, () => {
+      const r = runApprove(PUSH, env)
+      expect(r.code).toBe(2)
+      expect(r.stderr).not.toBe('')
+    })
+  }
+
+  test('slow answers from Discord count against the timeout', () => {
+    const r = runApprove(PUSH, { FAKE_UP: '[]', FAKE_POLL_SLEEP: '1', DISCORD_APPROVE_TIMEOUT: '2' })
+    expect(r.code).toBe(2)
+    expect(r.calls.filter(c => c.includes('/reactions/') && !c.includes('-X PUT'))).toHaveLength(2)
+  }, 20_000)
+
+  test('a zero poll interval still ends', () => {
+    const r = runApprove(PUSH, { FAKE_UP: '[]', DISCORD_APPROVE_POLL_INTERVAL: '0' })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('timed out')
+  }, 20_000)
+
+  for (const [name, input] of [
+    ['malformed input', 'not json {'],
+    ['empty input', ''],
+    ['no tool name', '{}'],
+    ['a Bash call without a command', '{"tool_name":"Bash","tool_input":{}}'],
+    ['an Edit call without a path', '{"tool_name":"Edit","tool_input":{}}'],
+  ]) {
+    test(`blocks on ${name}`, () => {
+      const r = runApprove(input)
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('blocked')
+      expect(r.calls).toEqual([])
+    })
+  }
+
+  test('blocks when jq is missing', () => {
+    const r = runApprove(bash('ls -la'), {}, { path: pathWithoutJq() })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('jq')
+    expect(r.calls).toEqual([])
+  })
+
+  for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {
+    test(`stays inert without ${unset}`, () => {
+      const r = runApprove(PUSH, { [unset]: '' })
+      expect(r.code).toBe(0)
+      expect(r.calls).toEqual([])
+    })
+  }
 })

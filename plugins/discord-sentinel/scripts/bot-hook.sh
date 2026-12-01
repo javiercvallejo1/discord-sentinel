@@ -94,11 +94,12 @@ session_start() {
     echo ""
     echo "=== END BOT IDENTITY ==="
     echo ""
-  elif [ "$source_name" = "startup" ]; then
+  elif [ "$source_name" = "startup" ] || [ "$source_name" = "resume" ]; then
+    # Every spawn is one of these two. compact and clear happen mid-session.
     hooklog "source=${source_name} action=first-run"
     cat <<INTERVIEW
 === FIRST-RUN SETUP ===
-This is your FIRST session — you don't have a personality configured yet.
+You don't have a personality configured yet.
 
 Your first task: ask the user to describe who you should be. Ask something like:
 "Hey! I'm brand new and don't have a personality yet. Can you describe who I should be? Tell me about my role, expertise, tone, and any preferences."

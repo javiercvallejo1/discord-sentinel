@@ -35,7 +35,7 @@ Ask what they want to change:
    - `permission_mode`: `bypass` (default) runs without permission prompts, while `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan` run in that Claude Code permission mode, with prompts sent to the owner's DM as Allow / Deny buttons by the Discord channel plugin (needs Claude Code 2.1.234 or later).
    - `idle_timeout_minutes`: ends the session after that many minutes with no activity, and the next DM resumes the same conversation; 0 or absent disables it.
 
-   All of them apply from the bot's next session; no daemon restart is needed.
+   `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project` and `approval_channel`) apply from the bot's next session. No daemon restart is needed.
 
 For personality changes, read the current personality file, ask what to change, and rewrite it.
 

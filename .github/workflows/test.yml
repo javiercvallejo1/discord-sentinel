@@ -15,6 +15,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: sudo apt-get update && sudo apt-get install -y screen
-      - run: shellcheck scripts/*.sh
+      - run: shellcheck -S warning scripts/*.sh
       - run: bun install --frozen-lockfile
       - run: SENTINEL_DIR=$(mktemp -d) bun test

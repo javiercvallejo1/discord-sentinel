@@ -82,16 +82,27 @@ When `source` is `fallback`, `daemon` is null: the daemon's status is missing or
 
 ### logs
 
-Both services write to files in `~/.claude/discord-sentinel/logs/`. Daily log names use the UTC date. Keep the `sed` filter: it masks bot tokens that may appear in logs. Never show log lines without it.
+Both services write to files in `~/.claude/discord-sentinel/logs/`. The daemon writes one log per UTC day, `sentinel-YYYY-MM-DD.log`; a quiet day may have none, so read the newest one. Keep the `sed` filter: it masks bot tokens that may appear in logs. Never show log lines without it.
 
 **macOS and Linux:**
 ```bash
 L=~/.claude/discord-sentinel/logs
-{ tail -n 50 "$L/sentinel-$(date -u +%Y-%m-%d).log" 2>/dev/null || tail -n 50 "$L/sentinel-stderr.log"; } |
-  sed -E 's/[A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/[redacted token]/g'
+MASK='s/[A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/[redacted token]/g'
+latest=$(ls "$L" 2>/dev/null | grep -E '^sentinel-[0-9]{4}-[0-9]{2}-[0-9]{2}\.log$' | sort | tail -n 1)
+if [ -n "$latest" ]; then
+  echo "== Daemon log: $latest"
+  tail -n 50 "$L/$latest" | sed -E "$MASK"
+else
+  echo "No daemon log"
+fi
+if [ -s "$L/sentinel-stderr.log" ]; then
+  echo "== Crash output captured by the service manager (sentinel-stderr.log, may be old)"
+  ls -l "$L/sentinel-stderr.log"
+  tail -n 20 "$L/sentinel-stderr.log" | sed -E "$MASK"
+fi
 ```
 
-If neither file exists, say there are no logs yet.
+Say which daemon log file you are showing and its date. Present `sentinel-stderr.log` separately, as crash output from the service manager: it is never pruned, so check its modification time before treating it as current. If neither exists, say there are no logs yet.
 
 **Linux only**, if the service fails to start or keeps restarting, also check systemd's own messages:
 ```bash

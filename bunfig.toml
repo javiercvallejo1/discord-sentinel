@@ -1,0 +1,3 @@
+# So that `bun test` from the repo root also gets a scratch SENTINEL_DIR.
+[test]
+preload = ["./plugins/discord-sentinel/test-setup.ts"]

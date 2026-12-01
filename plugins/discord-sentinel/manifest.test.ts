@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'fs'
+import { existsSync, readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 const PLUGIN_ROOT = import.meta.dir
@@ -34,6 +34,19 @@ describe('plugin manifests', () => {
       return !tools || /\bBash\b(?!\()/.test(tools) || /\bWrite\b/.test(tools)
     })
     expect(unsafe).toEqual([])
+  })
+
+  test('the doctor command exists', () => {
+    expect(existsSync(join(COMMANDS_DIR, 'doctor.md'))).toBe(true)
+  })
+
+  test('no command mentions a removed runtime file', () => {
+    const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
+
+    const stale = files.filter(f =>
+      /sentinel-lock\.sh|session-start-hook\.sh/.test(readFileSync(join(COMMANDS_DIR, f), 'utf8')),
+    )
+    expect(stale).toEqual([])
   })
 
   test('plugin.json and package.json carry the same version', () => {

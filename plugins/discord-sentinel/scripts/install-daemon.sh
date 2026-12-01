@@ -255,12 +255,6 @@ PLIST
     SERVICE_NAME="claude-discord-sentinel"
     SERVICE_FILE="${SERVICE_DIR}/${SERVICE_NAME}.service"
 
-    # Stop existing service if present
-    if systemctl --user is-active "${SERVICE_NAME}" &>/dev/null; then
-      echo "Stopping existing sentinel service..."
-      systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
-    fi
-
     mkdir -p "${SERVICE_DIR}"
     cat > "${SERVICE_FILE}" <<SERVICE
 [Unit]
@@ -283,8 +277,17 @@ StandardError=append:${SENTINEL_DIR}/logs/sentinel-stderr.log
 WantedBy=default.target
 SERVICE
 
-    # Reload systemd, enable and start
+    # Load the new unit before stopping a running service: the stop then follows
+    # its KillMode. Under an older unit it would end the bot sessions.
     systemctl --user daemon-reload
+
+    # Stop existing service if present
+    if systemctl --user is-active "${SERVICE_NAME}" &>/dev/null; then
+      echo "Stopping existing sentinel service..."
+      systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
+    fi
+
+    # Enable and start
     systemctl --user enable "${SERVICE_NAME}.service"
     systemctl --user start "${SERVICE_NAME}.service"
 

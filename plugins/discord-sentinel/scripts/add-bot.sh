@@ -62,17 +62,17 @@ TOKEN_FILE=""
 case "$1" in
   --token-file)
     [ $# -ge 2 ] || usage
-    TOKEN_SOURCE=file
+    TOKEN_SOURCE="file"
     TOKEN_FILE="$2"
     shift 2
     ;;
   -)
-    TOKEN_SOURCE=stdin
+    TOKEN_SOURCE="stdin"
     shift
     ;;
   --*) usage ;;
   *)
-    TOKEN_SOURCE=argument
+    TOKEN_SOURCE="argument"
     TOKEN="$1"
     shift
     echo "Note: the token was visible in the process list while this command ran; next time use --token-file <path>." >&2

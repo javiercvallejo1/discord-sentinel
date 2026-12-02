@@ -3879,3 +3879,138 @@ describe('parseIdleCommand', () => {
   })
 })
 
+
+// ── Independent review of the 2.1 daemon work ────────────────────────────────
+// Each test below describes behaviour the 2.1 document asks for, or that an owner
+// would expect, and fails against the code as merged. They are on a review branch
+// and are not meant to be merged as they are.
+describe('REVIEW 2.1 daemon', () => {
+  const rv = `test-rv-${process.pid}`
+  const PIN_UUID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
+  const run = () => runDirFor(rv)
+  const sent: string[] = []
+  let children: Array<{ kill: () => void }> = []
+  const pinFile = () => join(run(), 'session.json')
+  const writePin = () => {
+    mkdirSync(run(), { recursive: true, mode: 0o700 })
+    writeFileSync(pinFile(), JSON.stringify({ session_id: PIN_UUID, transcript_path: join(run(), 't.jsonl'), source: 'startup' }))
+  }
+
+  beforeEach(() => {
+    sent.length = 0
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(join(SENTINEL_DIR_FOR_REVIEW(), 'locks'), { recursive: true })
+    rmSync(join(SENTINEL_DIR_FOR_REVIEW(), 'locks', `${rv}.lock`), { force: true })
+  })
+  afterEach(() => {
+    for (const c of children) c.kill()
+    children = []
+    quitScreen(`claude-${rv}`)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(join(SENTINEL_DIR_FOR_REVIEW(), 'locks', `${rv}.lock`), { force: true })
+  })
+
+  function SENTINEL_DIR_FOR_REVIEW() { return dirname(dirname(run())) }
+
+  test('F1: a reset that fails half way still leaves a pin file (never --continue)', () => {
+    writePin()
+    // The marker is written through "<file>.tmp-<pid>": make that impossible once
+    // the pin has been moved aside.
+    const blocker = join(run(), `session.json.tmp-${process.pid}`)
+    mkdirSync(blocker)
+    writeFileSync(join(blocker, 'x'), '')
+    try { resetConversation(rv) } catch {}
+    // The file's absence is what permits `--continue`, which resumes whichever
+    // conversation is newest in the folder: the one the owner asked to leave.
+    expect(existsSync(pinFile())).toBe(true)
+  })
+
+  test('F2: a /new asked for by a session that is gone is still honoured after a daemon restart', async () => {
+    writePin()
+    writeFileSync(join(run(), 'new'), '')  // the model asked; the daemon was killed before the reclaim
+    const state = newBotState({ token: 't', label: 'Review' } as any)
+    const client = { login: async () => {}, destroy: () => {} } as any
+    await connectBot(rv, state, { createClient: () => client, isRegistered: () => true })
+    // Nothing else ever looks at that file: the next launch deletes it as stale.
+    expect(conversationState(run())).toBe('new-on-next-message')
+  })
+
+  test('F5: a bare /new that cannot be carried out is answered, not dropped', async () => {
+    mkdirSync(join(run(), '..'), { recursive: true })
+    writeFileSync(run(), 'not a directory')  // run/<bot> cannot be created
+    const state = newBotState({ token: 't', label: 'Review' } as any)
+    state.status = 'idle'
+    const replies: string[] = []
+    const io: any = {
+      isRegistered: () => true, disconnect: async () => {}, connect: async () => {}, notify: async () => {},
+      spawn: async () => null, reply: async (_: any, text: string) => { replies.push(text) },
+    }
+    await handleWake(rv, state, { channel_id: '1', id: '2', author: { id: '1', username: 'o' }, content: '/new', attachments: [] }, io)
+    expect(replies.length).toBeGreaterThan(0)
+  })
+
+  test('F6: the owner is not told "new conversation" when the reset failed', async () => {
+    writePin()
+    // renaming the pin onto a directory fails, so the reset cannot happen
+    mkdirSync(join(run(), 'session.json.previous', 'keep'), { recursive: true })
+    const child = Bun.spawn(['sleep', '20']); children.push(child)
+    writeFileSync(join(SENTINEL_DIR_FOR_REVIEW(), 'locks', `${rv}.lock`), String(child.pid))
+    const state = newBotState({ token: 't', label: 'Review' } as any)
+    markLaunched(state, Date.now() - 5000, 'fresh')
+    state.expectReady = false
+    writeFileSync(join(run(), 'new'), '')
+    const io: any = {
+      listScreenIds: () => [`1.claude-${rv}`], captureScreen: async () => '', connect: async () => {},
+      isRegistered: () => true, notify: async (message: string) => { sent.push(message) },
+    }
+    await monitorTick(rv, state, io)   // ends the session
+    await child.exited
+    await monitorTick(rv, state, io)   // reclaims it
+    expect(conversationState(run())).toBe('pinned')   // the reset did not happen...
+    expect(sent.some(m => m.includes('will start a new conversation'))).toBe(false)  // ...so do not say it did
+  })
+
+  test('F3: a plugins list holding something that is not a name restricts nothing (section 1: invalid)', async () => {
+    const config: any = { token: 't', label: 'Review', plugins: ['tools', 3] }
+    const state = newBotState(config)
+    const status = buildStatus({
+      version: 'x', pid: 1, startedAt: 0, now: 1, bots: new Map([[rv, state]]), defaultProject: '/p', conversationOf: () => 'none',
+    })
+    expect(status.bots[rv].plugins).toBeNull()
+  })
+
+  test('F8 (low): an entry with a line break cannot forge a log line', async () => {
+    const root = SENTINEL_DIR_FOR_REVIEW()
+    mkdirSync(join(root, 'logs'), { recursive: true })
+    const installed = join(root, 'installed-rv8.json')
+    writeFileSync(installed, JSON.stringify({ plugins: { 'discord@claude-plugins-official': [] } }))
+    const fake = join(root, `fake-claude8-${process.pid}`)
+    writeFileSync(fake, '#!/bin/bash\nexec sleep 20\n', { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = fake
+    const entry = 'x\n[2026-01-01T00:00:00.000Z] [other-bot] Session ready'
+    const launched = await spawnSession(rv, { token: 't', label: 'Review', plugins: [entry], project: join(root, 'rv-project8') } as any, undefined, { installedPluginsPath: installed })
+    if (launched) children.push({ kill: () => { try { process.kill(launched.pid, 'SIGKILL') } catch {} } })
+    const log = readdirSync(join(root, 'logs')).map(f => readFileSync(join(root, 'logs', f), 'utf8')).join('')
+    expect(log.split('\n').filter(l => l.startsWith('[2026-01-01T00:00:00.000Z] [other-bot]'))).toEqual([])
+    rmSync(installed, { force: true })
+    rmSync(fake, { force: true })
+  }, 30000)
+
+  test('F3b: and the settings file does not disable anything for it', async () => {
+    const config: any = { token: 't', label: 'Review', plugins: ['tools', 3] }
+    const installed = join(SENTINEL_DIR_FOR_REVIEW(), 'installed-rv.json')
+    writeFileSync(installed, JSON.stringify({ plugins: { 'discord@claude-plugins-official': [], 'remember@m': [], 'tools@m': [] } }))
+    const fake = join(SENTINEL_DIR_FOR_REVIEW(), `fake-claude-${process.pid}`)
+    writeFileSync(fake, '#!/bin/bash\nexec sleep 20\n', { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = fake
+    const launched = await spawnSession(rv, { ...config, project: join(SENTINEL_DIR_FOR_REVIEW(), 'rv-project') }, undefined, { installedPluginsPath: installed })
+    if (launched) children.push({ kill: () => { try { process.kill(launched.pid, 'SIGKILL') } catch {} } })
+    expect(launched).not.toBeNull()
+    const settings = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8'))
+    // 'remember' is disabled today although the list is not a valid one.
+    expect(settings).not.toHaveProperty('enabledPlugins')
+    rmSync(installed, { force: true })
+    rmSync(fake, { force: true })
+  }, 30000)
+})

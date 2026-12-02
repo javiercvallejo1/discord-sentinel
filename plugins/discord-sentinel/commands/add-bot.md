@@ -94,7 +94,7 @@ The project directory is created if it doesn't exist. `add-bot` deletes the toke
 
 If the `add-bot` script is missing, the install is incomplete: delete the token file, point to `/install` or `/update`, and stop.
 
-For the other per-bot options (effort, permission mode, idle timeout), point to `/configure`.
+For the other per-bot options (effort, permission mode, idle timeout, plugins, new conversations), point to `/configure`.
 
 The sentinel watches bots.json and will automatically:
 1. Provision channel config

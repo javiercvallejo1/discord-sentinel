@@ -3487,7 +3487,7 @@ describe('buildStatus', () => {
       .toMatchObject({ plugins: ['remember', 'tools@m'], new_conversation_after_hours: 12 })
     expect(entry({ plugins: 'remember', new_conversation_after_hours: '6' })).toMatchObject({ plugins: null, new_conversation_after_hours: null })
     expect(entry({ plugins: ['a', 7] }).plugins).toBeNull()
-    for (const nonsense of [0, -1, 'soon', null, NaN]) {
+    for (const nonsense of [0, -1, -0, 'soon', null, NaN, Infinity, Number.MAX_VALUE]) {
       expect(entry({ new_conversation_after_hours: nonsense }).new_conversation_after_hours).toBeNull()
     }
     for (const conversation of ['pinned', 'new-on-next-message', 'none'] as const) {

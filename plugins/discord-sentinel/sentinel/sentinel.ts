@@ -1655,7 +1655,8 @@ export function conversationExpired(transcriptMtime: number, hours: unknown, now
 
 /** A bot's new_conversation_after_hours when it is a finite number above zero; null (never) otherwise. */
 function conversationLimit(hours: unknown): number | null {
-  return typeof hours === 'number' && Number.isFinite(hours) && hours > 0 ? hours : null
+  // The largest double and above is not a limit (the doctor reads it the same way).
+  return typeof hours === 'number' && hours > 0 && hours < Number.MAX_VALUE ? hours : null
 }
 
 /**

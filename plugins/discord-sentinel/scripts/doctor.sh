@@ -127,20 +127,34 @@ service_is_ours() {
   [ "$(resolve_path "$1")" = "$(resolve_path "${HOME}/.claude/discord-sentinel")" ]
 }
 
-# Where a bot's conversation stands, from run/<bot>/session.json: pinned (a
-# resumable pin), new-on-next-message (the reset marker) or none.
+# What the bot's next message does, from run/<bot>/session.json alone: pinned (a
+# valid pin whose transcript exists), new-on-next-message (a pin file that will
+# not be resumed: the reset marker, an unusable file, a transcript that is gone)
+# or none (no pin file). The daemon also knows the folder and the age limit; its
+# own value wins when it is running.
 conversation_state() {
-  local file="${SENTINEL_DIR}/run/$1/session.json" state=""
-  if [ -f "$file" ]; then
-    state="$(jq -r '
-      if type == "object" and .reset == true then "new-on-next-message"
-      elif type == "object"
-        and (.session_id | type) == "string"
-        and (.session_id | test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
-        and (.transcript_path | type) == "string" and .transcript_path != "" then "pinned"
-      else "none" end' "$file" 2>/dev/null)"
+  local file="${SENTINEL_DIR}/run/$1/session.json" verdict=""
+  if [ ! -e "$file" ]; then
+    printf none
+    return
   fi
-  printf '%s' "${state:-none}"
+  verdict="$(jq -r '
+    if type == "object"
+      and (.session_id | type) == "string"
+      and (.session_id | test("\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z"))
+      and (.transcript_path | type) == "string" and .transcript_path != ""
+      and (.reset != true)
+    then "pin\t\(.transcript_path)"
+    else "unusable" end' "$file" 2>/dev/null)"
+  case "$verdict" in
+    pin$'\t'*)
+      if [ -e "${verdict#pin$'\t'}" ]; then
+        printf pinned
+        return
+      fi
+      ;;
+  esac
+  printf new-on-next-message
 }
 
 # running, stopped or unknown.

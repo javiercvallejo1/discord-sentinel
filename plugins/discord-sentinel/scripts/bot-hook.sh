@@ -123,7 +123,9 @@ project_instructions() {
   done <<<"$names"
   [ "$other" = "true" ] || return 0
 
-  if [ -f "$cur_file" ] && [ -r "$cur_file" ]; then
+  # A name is short: a bigger file is not one, and is not read (bash reads a line
+  # byte by byte, which is very slow on a large one).
+  if [ -f "$cur_file" ] && [ -r "$cur_file" ] && [ "$(($(wc -c <"$cur_file" 2>/dev/null || echo 99999)))" -le 4096 ]; then
     IFS= read -r cur <"$cur_file" 2>/dev/null || true
     cur="${cur#"${cur%%[! $'\t']*}"}"
     cur="${cur%"${cur##*[! $'\t']}"}"

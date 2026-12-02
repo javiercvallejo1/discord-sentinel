@@ -805,6 +805,33 @@ describe('bot-hook.sh contract', () => {
     expect(settings.permissions.allow).toEqual(told.map(command => `Bash(${command})`))
   })
 
+  // The daemon writes projects.txt; the hook prints a switch command for each name in it; the
+  // settings allow exactly those commands, character for character.
+  test('the allowed switch commands are the ones the hook tells the model to run, for every name listed', () => {
+    const names = ['default', 'work', 'side-project_2']
+    const runDir = join(dir, 'run', 'test-hook')
+    mkdirSync(runDir, { recursive: true })
+    writeFileSync(join(runDir, 'projects.txt'), names.join('\n') + '\n')
+    const settings = buildBotSettings({ sentinelDir: dir, botName: 'test-hook', approval: false, projectNames: names })
+    const command = (settings.hooks.SessionStart as any[])[0].hooks[0].command
+    const output = spawnSync('bash', ['-c', command], { input: JSON.stringify({ source: 'startup' }) }).stdout.toString()
+    const told = [...output.matchAll(/then run exactly: (.*)$/gm)].map(match => match[1])
+    const switches = told.filter(c => c.includes('/switch/'))
+    expect(switches).toEqual(names.map(n => `touch '${join(runDir, 'switch', n).replaceAll("'", "'\\''")}'`))
+    expect(settings.permissions.allow).toEqual(told.map(c => `Bash(${c})`))
+  })
+
+  test('a bot with no projects is told no switch command and allowed none', () => {
+    const runDir = join(dir, 'run', 'test-hook')
+    mkdirSync(runDir, { recursive: true })
+    writeFileSync(join(runDir, 'projects.txt'), 'default\n')
+    const settings = buildBotSettings({ sentinelDir: dir, botName: 'test-hook', approval: false, projectNames: [] })
+    const command = (settings.hooks.SessionStart as any[])[0].hooks[0].command
+    const output = spawnSync('bash', ['-c', command], { input: JSON.stringify({ source: 'startup' }) }).stdout.toString()
+    expect(output).not.toContain('/switch/')
+    expect(settings.permissions.allow.filter(a => a.includes('/switch/'))).toEqual([])
+  })
+
   test.skipIf(!hasJq)('the session.json the hook writes is read back as the pin', () => {
     sessionStart({ session_id: UUID, transcript_path: '/t.jsonl', source: 'startup' })
     const pin = readSessionPin(runDirFor('test-hook', dir))

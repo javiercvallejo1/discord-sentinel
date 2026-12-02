@@ -18,7 +18,7 @@ Before asking anything, run exactly this:
 ```
 If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, stop: if the command reported that `bots.json` is not valid JSON, point to `/doctor`; otherwise the sentinel is not set up, so point to `/install`.
 
-Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins`, `new_conversation_after_hours`, `conversation` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass`, `project` is `config.default_project`, `plugins` means every plugin and `new_conversation_after_hours` means never. `conversation` says what the next message does: `pinned` (the saved conversation will be resumed), `new-on-next-message` (a saved-conversation file exists but will not be resumed: `/new` was sent, it is gone or unusable, or, with the daemon running, it is expired or from another folder) or `none` (no saved conversation yet); a `plugins` that is not a list of text, or a `new_conversation_after_hours` that is not a number, shows as `null` and is ignored; if `installed_plugins` is missing from the output, the install is older than 2.1 and ignores `plugins` and `new_conversation_after_hours`: point to `/update` and do not write them. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins`, `new_conversation_after_hours`, `projects`, `current_project`, `conversation` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass`, `project` is `config.default_project`, `plugins` means every plugin and `new_conversation_after_hours` means never. `conversation` says what the next message does: `pinned` (the saved conversation will be resumed), `new-on-next-message` (a saved-conversation file exists but will not be resumed: `/new` was sent, it is gone or unusable, or, with the daemon running, it is expired or from another folder) or `none` (no saved conversation yet); a `plugins` that is not a list of text, or a `new_conversation_after_hours` that is not a number, shows as `null` and is ignored; if `installed_plugins` is missing from the output, the install is older than 2.1 and ignores `plugins` and `new_conversation_after_hours`: point to `/update` and do not write them. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
 
 ## Choose what to change
 
@@ -38,7 +38,8 @@ Ask what they want to change:
    - `new_conversation_after_hours`: a number; a wake starts a new conversation when the saved one was last written more than that many hours ago; omit it to never do so (text such as "8" is ignored). A long-lived conversation grows with every wake, so this keeps costs down; the previous conversation stays on disk.
 
    `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project`, `approval_channel`, `plugins` and `new_conversation_after_hours`) apply from the bot's next session. No daemon restart is needed.
-7. **Bot token** — replace a token that was reset in the Discord Developer Portal: follow "Replace a bot token" below
+7. **Projects** — add, change or remove the extra project folders of a bot (`projects`); see "Edit a bot's projects" below
+8. **Bot token** — replace a token that was reset in the Discord Developer Portal: follow "Replace a bot token" below
 
 For personality changes, read the current personality file, ask what to change, and rewrite it.
 
@@ -73,6 +74,26 @@ Use the `installed_plugins` array (sorted plugin ids) of the `doctor --status` o
 Tell the user, before writing: the Discord channel plugin is always kept; plugins left out do not load in that bot's sessions, so their hooks stop running there (nothing is uninstalled and their own sessions are unaffected); and if `remember` is installed but left out, memory capture is off for that bot. It applies from the bot's next session. If `installed_plugins` is empty, the plugin list could not be read or nothing is installed: a `plugins` setting has no effect until it can (an entry that matches nothing is ignored, and `/doctor` warns about it).
 
 For `new_conversation_after_hours`, ask for a number of hours above 0 (digits and at most one decimal point; pass it with `--argjson` as in the "Set a number" template), or remove the key to turn it off.
+
+## Edit a bot's projects
+
+`projects` maps a project name to an absolute folder, for the bots that switch with `/project`. `current_project` (from `doctor --status`) is the name the bot works in now; `default` is the bot's own `project`. Show the current entries first, then ask what to change:
+
+- **Name**: lowercase letters, digits, `-` and `_`, 1 to 32 characters, starting with a letter or digit (`^[a-z0-9][a-z0-9_-]{0,31}$`). `default` is reserved and cannot be used. Refuse any other name.
+- **Folder**: an absolute path (it starts with `/`). Check that it exists with `ls -d '<folder>'` and warn if it does not: the bot does not create a project's folder, and a switch to it is refused until it exists. Remind the user that Claude Code must trust the folder (a subfolder of one already used with Claude Code is fine, or run `claude` there once and accept).
+- **Changing a folder** that has a saved conversation: that conversation belongs to the old folder, so the project's next conversation starts new.
+- **Removing** the project the bot works in now sends the bot back to `default` the next time the daemon looks. To change the project a bot works in, the owner sends `/project <name>` in Discord; `/configure` does not switch.
+- The change shows at once for a sleeping bot's `/project`, and in a running session from its next launch.
+
+```bash
+cd ~/.claude/discord-sentinel
+# Add or change a project (the name and folder as --arg values, never pasted into the filter)
+( umask 077; jq --arg name "<name>" --arg project "<project-name>" --arg folder "<folder>" '.[$name].projects[$project] = $folder' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
+# Remove a project (and the key itself when it was the last one)
+( umask 077; jq --arg name "<name>" --arg project "<project-name>" 'del(.[$name].projects[$project]) | if (.[$name].projects | length) == 0 then del(.[$name].projects) else . end' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
+```
+
+If `projects` exists but is not an object, the daemon ignores it: replace it with an object (remove the key first, then add the entries).
 
 ## Replace a bot token
 

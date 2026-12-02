@@ -1320,7 +1320,7 @@ const activeBase: TickInput = {
   now: t0 + 10 * minute, sessionStartedAt: t0, readyAt: t0 + 5000, notReadyNotified: false,
   expectReady: true, launchedPinned: false, freshRetried: false, wakePending: false,
   transcriptStill: false, turnEndedAt: undefined,
-  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, newRequested: false, failureHandledAt: 0,
+  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, newRequested: false, switchRequested: false, failureHandledAt: 0,
 }
 const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
 const dead = { sessionActive: false, readyAt: undefined, now: t0 + minute }
@@ -1375,6 +1375,13 @@ describe('decideTick', () => {
     expect(tick({ newRequested: true, sleepRequested: true })).toEqual({ kill: 'new' })
     expect(tick({ newRequested: true, screenMisses: 2 })).toEqual({ kill: 'stale-screen' })
     expect(tick({ newRequested: true, screen: 'trust-prompt' })).toEqual({ kill: 'new' })
+    // A switch is checked right after new.
+    expect(tick({ switchRequested: true })).toEqual({ kill: 'switch' })
+    expect(tick({ switchRequested: true, newRequested: true })).toEqual({ kill: 'new' })
+    expect(tick({ switchRequested: true, sleepRequested: true })).toEqual({ kill: 'sleep' })
+    expect(tick({ switchRequested: true, screenMisses: 2 })).toEqual({ kill: 'stale-screen' })
+    expect(tick({ switchRequested: true, screen: 'trust-prompt' })).toEqual({ kill: 'switch' })
+    expect(tick({ switchRequested: true, status: 'idle', sessionActive: false })).toEqual({})
   })
 
   test('5: ends a session stuck on the trust prompt and says so', () => {
@@ -1795,6 +1802,176 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await child.exited
       expect(logged()).toContain(`[${name}] Ending session: new`)
     })
+  })
+
+  // The model touches run/<bot>/switch/<name>; the daemon ends the session, then switches.
+  describe('/project in a session', () => {
+    let work: string
+    let play: string
+    const ask = (project: string) => {
+      mkdirSync(join(run(), 'switch'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(run(), 'switch', project), '')
+    }
+    const asked = () => { try { return readdirSync(join(run(), 'switch')) } catch { return [] } }
+    const withProjects = (extra = {}) => ({ projects: { work, play }, ...extra })
+    const here = () => readCurrentProject(name)
+    const switchedMessage = (project: string, path: string, what = 'starts a new conversation') =>
+      `**Test Tick** now works in **${project}** (\`${path}\`). Your next message ${what} there.`
+
+    let logStart = 0
+    const loggedNow = () => { try { return logged().slice(logStart) } catch { return '' } }  // this test's lines only
+    beforeEach(() => {
+      try { logStart = logged().length } catch { logStart = 0 }  // no log directory yet
+      work = join(dir, 'work'); play = join(dir, 'play')
+      mkdirSync(work); mkdirSync(play)
+    })
+
+    test('ends the session, then switches and says so once the bot is idle, in that order and once', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      ask('work')
+      const order: string[] = []
+      const ordered = { ...io, connect: async (n: string, s: any) => { order.push('connect'); await io.connect(n, s) },
+        notify: async (m: string) => { order.push('notify'); await io.notify(m) } }
+      await monitorTick(name, state, ordered)
+      await child.exited
+      expect(loggedNow()).toContain(`[${name}] Ending session: switch`)
+      expect(here()).toBe('default')  // not before the session has ended
+      await monitorTick(name, state, ordered)  // reclaims
+      await monitorTick(name, state, ordered)  // idle again: nothing left to honour
+      await monitorTick(name, state, ordered)
+      expect(here()).toBe('work')
+      expect(asked()).toEqual([])
+      expect(sent).toEqual([switchedMessage('work', work)])
+      expect(order).toEqual(['connect', 'notify'])
+    })
+
+    test('keeps the conversation of the project it leaves, and resumes it on the way back', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      put('ready')
+      pinNow()
+      const before = readFileSync(join(run(), 'session.json'), 'utf8')
+      ask('work')
+      await ticks(state, 2)
+      await child.exited
+      expect(readFileSync(join(run(), 'pins', 'default.json'), 'utf8')).toBe(before)
+      expect(JSON.parse(readFileSync(join(run(), 'session.json'), 'utf8')).reset).toBe(true)
+    })
+
+    test('says it does not switch when the folder is gone, once, and does not ask again', async () => {
+      rmSync(work, { recursive: true })
+      const state = newState(withProjects())
+      state.status = 'idle'
+      ask('work')
+      await ticks(state, 3)
+      expect(sent).toEqual([`⚠️ **Test Tick** could not switch to **work**: its folder does not exist. It is still working in **default**.`])
+      expect(asked()).toEqual([])
+      expect(here()).toBe('default')
+    })
+
+    test('a request for the project the bot is already in is dropped without ending the session', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      ask('default')
+      await monitorTick(name, state, io)
+      expect(loggedNow()).not.toContain(`[${name}] Ending session: switch`)
+      expect(asked()).toEqual([])
+      expect(pids).toContain(child.pid)
+      expect(sent).toEqual([])
+    })
+
+    test('files that are not a configured project or default are deleted and ignored', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      for (const bad of ['nope', 'Work', 'x'.repeat(40), 'work.bak']) ask(bad)
+      await monitorTick(name, state, io)
+      expect(asked()).toEqual([])
+      expect(loggedNow()).not.toContain(`[${name}] Ending session: switch`)
+      expect(child.killed).toBe(false)
+    })
+
+    test('with several valid requests, the most recently modified one wins and all are cleared', async () => {
+      const state = newState(withProjects())
+      state.status = 'idle'
+      ask('work'); ask('play')
+      utimesSync(join(run(), 'switch', 'work'), new Date(hourAgo), new Date(hourAgo))
+      await ticks(state)
+      expect(here()).toBe('play')
+      expect(asked()).toEqual([])
+      expect(sent).toEqual([switchedMessage('play', play)])
+    })
+
+    test('lets /new win over a switch for the session, then switches first and resets the project it reaches, with one notice', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      ask('work'); put('new')
+      await monitorTick(name, state, io)
+      await child.exited
+      expect(loggedNow()).toContain(`[${name}] Ending session: new`)
+      await ticks(state, 2)
+      expect(here()).toBe('work')
+      expect(JSON.parse(readFileSync(join(run(), 'session.json'), 'utf8')).reset).toBe(true)
+      expect(existsSync(join(run(), 'new'))).toBe(false)
+      expect(sent).toEqual([switchedMessage('work', work)])
+    })
+
+    test('a request the session left behind is honoured when the bot is found idle', async () => {
+      const state = newState(withProjects())
+      state.status = 'idle'
+      listing = []
+      ask('play')
+      await ticks(state, 2)
+      expect(here()).toBe('play')
+      expect(sent).toEqual([switchedMessage('play', play)])
+    })
+
+    test('is honoured when the daemon connects at start-up, and once only across connect and the monitor', async () => {
+      const state = newState(withProjects())
+      ask('work')
+      const client = { login: async () => {}, destroy: () => {} } as any
+      const deps = { createClient: () => client, isRegistered: () => true, notify: async (m: string) => { sent.push(m) } }
+      await connectBot(name, state, deps)
+      state.status = 'idle'
+      await ticks(state, 2)
+      state.status = 'idle'
+      await connectBot(name, state, deps)
+      expect(here()).toBe('work')
+      expect(sent).toEqual([switchedMessage('work', work)])
+    })
+
+    // One request, one notice: nothing may fire while a launch is in progress.
+    for (const request of ['new', 'switch'] as const) {
+      test(`a ${request} request is left alone while a launch is in progress, by the monitor and by connect`, async () => {
+        const state = newState(withProjects())
+        state.status = 'spawning'
+        if (request === 'new') put('new'); else ask('work')
+        listing = []
+        await ticks(state, 2)
+        const client = { login: async () => { throw new Error('must not connect') }, destroy: () => {} } as any
+        await connectBot(name, state, { createClient: () => client, isRegistered: () => true, notify: async m => { sent.push(m) } })
+        expect(sent).toEqual([])
+        expect(request === 'new' ? existsSync(join(run(), 'new')) : asked()).toBeTruthy()
+        expect(here()).toBe('default')
+      })
+
+      test(`a ${request} request found at start-up gives one notice across connect and the next ticks`, async () => {
+        const state = newState(withProjects())
+        if (request === 'new') { pinNow(); put('new') } else ask('work')
+        const client = { login: async () => {}, destroy: () => {} } as any
+        const deps = { createClient: () => client, isRegistered: () => true, notify: async (m: string) => { sent.push(m) } }
+        await connectBot(name, state, deps)
+        state.status = 'idle'
+        listing = []
+        await ticks(state, 3)
+        state.status = 'idle'
+        await connectBot(name, state, deps)
+        expect(sent).toHaveLength(1)
+      })
+    }
   })
 
   describe('ending a session', () => {
@@ -3800,6 +3977,16 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       expect(current()).toBe('default')
     })
 
+    test('a launch refused because the project folder is gone says so, not that the message was lost', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work'), io)
+      rmSync(workFolder, { recursive: true })
+      replies = []
+      await handleWake(name, state, say('hello'), { ...io, spawn: async () => null })
+      expect(sent).toEqual(['⚠️ **Test Handle** could not switch to **work**: its folder does not exist. It is still working in **work**.'])
+      expect(state.status).toBe('idle')
+    })
+
     test('does nothing for a bot that is not idle', async () => {
       const state = projectsState()
       state.status = 'active'
@@ -4288,6 +4475,60 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /new request is neve
     pid = launched?.pid ?? null
     expect(existsSync(join(run(), 'sleep'))).toBe(false)
     expect(launched?.resume).toBe('pinned')
+  }, 20000)
+})
+
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /project request is never lost', () => {
+  const rv = `test-lostp-${process.pid}`
+  const run = () => runDirFor(rv)
+  let dir: string
+  let pid: number | null
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-lostp-')))
+    pid = null
+    mkdirSync(join(dir, 'work'))
+    mkdirSync(join(run(), 'switch'), { recursive: true })
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+  })
+  afterEach(() => {
+    quitAndKill(`claude-${rv}`, pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const config = () => ({ token: 't', label: 'Lost', project: join(dir, 'default'), projects: { work: join(dir, 'work') } })
+
+  test('is honoured at launch: switch first, then the launch is in the new project, fresh, and the directory is empty', async () => {
+    writeFileSync(join(run(), 'switch', 'work'), '')
+    const launched = await spawnSession(rv, config())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    const args = await recordedArgs(dir)
+    expect(args).not.toContain('--continue')
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'work'))
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
+    expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('work')
+  }, 20000)
+
+  test('with a switch and a new request, the reset applies to the project switched to', async () => {
+    writeFileSync(join(run(), 'switch', 'work'), '')
+    writeFileSync(join(run(), 'new'), '')
+    const launched = await spawnSession(rv, config())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    expect(existsSync(join(run(), 'new'))).toBe(false)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'work'))
+  }, 20000)
+
+  test('a switch that cannot be done still launches in the project the bot is in, and the request is spent', async () => {
+    rmSync(join(dir, 'work'), { recursive: true })
+    writeFileSync(join(run(), 'switch', 'work'), '')
+    const launched = await spawnSession(rv, config())
+    pid = launched?.pid ?? null
+    expect(launched).not.toBeNull()
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'default'))
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
   }, 20000)
 })
 

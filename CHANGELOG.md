@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] - Unreleased
+
+Updating from 2.0 needs nothing in `bots.json`: `/update`, and every key below is optional.
+
+### Added
+
+- `/new`, sent to a bot, starts a new conversation. While the bot is asleep it is answered at once and the bot stays asleep; `/new some text` starts the new conversation with that text. While the bot is awake it answers with a line, ends the session, and tells you when the next message will start a new conversation. The previous conversation is kept on disk and the bot's memory files are untouched.
+- `/sleep` sent to a bot that is already asleep is answered ("already asleep") instead of starting a session just to end it.
+- Per-bot `new_conversation_after_hours`: a wake starts a new conversation when the saved one was last written more than that many hours ago. A long-lived conversation grows with every wake, and this keeps it from doing so for ever.
+- Per-bot `plugins`: the plugins a bot's sessions keep, besides the Discord channel plugin. Absent keeps every plugin, as in 2.0; `[]` keeps only Discord. A plugin left out does not load in that bot's sessions, so its hooks do not run there. Leaving out `remember` turns off memory capture for that bot.
+- `/configure` sets `plugins` (offering the installed plugins) and `new_conversation_after_hours`. `/bots` shows each bot's conversation state and kept plugins.
+- `/doctor` warns about a `plugins` entry that matches no installed plugin, and notes when `remember` is installed but not kept.
+
+### Changed
+
+- A saved conversation is resumed only if it was made in the bot's current project folder. After you change a bot's `project`, its next message starts a new conversation, and the old one stays on disk. Conversations saved by 2.0 carry no folder and keep resuming.
+- `/doctor` reads the marker left by `/new` as healthy: a new conversation starts on the next message.
+
 ## [2.0.0] - 2026-12-01
 
 Upgrading from 1.x? Read [Upgrading from 1.x](README.md#upgrading-from-1x).

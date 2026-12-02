@@ -12,7 +12,7 @@ function frontmatter(markdown: string): string {
   return markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
 }
 
-const { MESSAGES, renderMessage } = await import('./sentinel/sentinel.ts')
+const { renderMessage } = await import('./sentinel/sentinel.ts')
 
 describe('plugin manifests', () => {
   test('no command uses the ignored allowed_tools key', () => {
@@ -173,8 +173,7 @@ describe('plugin manifests', () => {
     expect(replies.filter(reply => !readme.includes(reply))).toEqual([])
   })
 
-  // Pending until the daemon has project_missing: the test skips itself while MESSAGES does not.
-  test.skipIf(!('project_missing' in MESSAGES))('the README quotes the project_missing reply as the daemon sends it', () => {
+  test('the README quotes the project_missing reply as the daemon sends it', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     const reply = renderMessage('project_missing', { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs' })
     expect(readme).toContain(reply)

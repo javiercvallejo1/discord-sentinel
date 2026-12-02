@@ -2852,6 +2852,51 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toHaveLength(1)
     })
 
+    describe('REVIEW: the fallback judges the conversation as the daemon does', () => {
+      const folder = (name: string) => { const p = sibling(`projects/${name}`); mkdirSync(p, { recursive: true }); return p }
+      const transcript = () => { put(inTarget('t.jsonl'), '{}\n'); return inTarget('t.jsonl') }
+      const pin = (cwd?: string) => ({ session_id: SESSION_ID, transcript_path: transcript(), ...(cwd === undefined ? {} : { cwd }) })
+      const conversation = () => status().bots['test-one'].conversation
+      // alpha was the current project and is no longer configured; the next launch moves the bot
+      // back to default and resumes default's own, parked, conversation (or none if nothing is parked).
+      const removed = (parked: unknown | null, current: unknown) => {
+        oneBot({ project, projects: { beta: folder('beta') } })
+        put(inTarget('run/test-one/project'), 'alpha\n')
+        put(inTarget('run/test-one/session.json'), JSON.stringify(current))
+        if (parked !== null) put(inTarget('run/test-one/pins/default.json'), JSON.stringify(parked))
+      }
+
+      test('REVIEW: a project that is no longer configured: the parked conversation of default is what the next launch resumes', () => {
+        removed(pin(project), pin(folder('alpha')))
+        expect(conversation()).toBe('pinned')
+      })
+
+      test('REVIEW: a project that is no longer configured, with a reset marker in place: still default\'s parked conversation', () => {
+        removed(pin(project), { reset: true, at: '2026-12-02T00:00:00.000Z' })
+        expect(conversation()).toBe('pinned')
+      })
+
+      test('REVIEW: a project that is no longer configured and nothing parked: the next launch has no pin file', () => {
+        removed(null, pin(folder('alpha')))
+        expect(conversation()).toBe('none')
+      })
+
+      test('REVIEW: a pin made in the default folder is pinned although the folder is gone (the launch makes it again)', () => {
+        const gone = sibling('projects/gone-default')
+        oneBot({ project: gone })
+        put(inTarget('run/test-one/session.json'), JSON.stringify(pin(gone)))
+        expect(conversation()).toBe('pinned')
+      })
+
+      test('REVIEW: a session.json that is a FIFO does not make --status hang', () => {
+        oneBot({ project })
+        mkdirSync(inTarget('run/test-one'), { recursive: true })
+        Bun.spawnSync(['mkfifo', inTarget('run/test-one/session.json')])
+        const r = doctor(['--status'])  // the helper gives up after 15 s: a hang shows as no exit code
+        expect(r.code).toBe(0)
+      }, 30000)
+    })
+
     test('a bot the daemon does not list yet comes from its lock', () => {
       daemonStatus(5)
       writeBots({ 'test-one': { token: TOKEN }, 'test-two': { token: TOKEN } })

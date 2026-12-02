@@ -36,7 +36,7 @@ One table, one row per bot:
 | Name | Label | Status | Session | Conversation | Project | Model | Effort | Permission mode | Plugins | Personality |
 
 - **Session**: `—` if `session` is null. Otherwise `ready since <started_at>` if `ready` is true, `starting since <started_at>` if false, and `active (PID <pid>), readiness unknown` if `ready` is null.
-- **Conversation**: `pinned` is `resumes next wake`, `new-on-next-message` is `new on next message`, `none` is `none yet`; `—` when the field is missing.
+- **Conversation**: `pinned` is `saved` (a conversation is saved; the next wake resumes it unless it has expired or belongs to another folder), `new-on-next-message` is `new on next message`, `none` is `none yet`; `—` when the field is missing.
 - **Plugins**: `plugins` null or missing is `all`; `[]` is `Discord only`; otherwise the entries as written, followed by `+ Discord`.
 - **Project**: when null, `default (<config.default_project>)`, or `default (~/Documents)` if that is empty or null.
 - **Model** / **Effort**: `default` when null.

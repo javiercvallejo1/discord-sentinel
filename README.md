@@ -93,7 +93,7 @@ stateDiagram-v2
 
 **A wake is not lost silently.** If the session exits before answering, the bot tells you. If you DM again within 15 seconds of the previous wake, it asks you to resend in a moment. Every failed turn is reported (repeats in quick succession are held back).
 
-The next DM resumes the same conversation, unless you started a new one with `/new`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the bot's current `project`. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. A conversation that is replaced is never deleted: it stays on disk.
+The next DM resumes the same conversation, unless you started a new one with `/new`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the bot's current `project`. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. When a conversation is replaced, the sentinel does not delete it: it stays on disk until Claude Code's own cleanup removes it.
 
 The daemon also DMs you when it starts, when it updates itself, and when a session [needs attention](#messages-the-bot-sends-you).
 
@@ -156,7 +156,7 @@ Run these inside Claude Code.
 | `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation. | The bot tells you at once that your next message starts a new conversation. No session starts. |
 | `/new some text` | Send `/new` first, then your message. | Starts a new conversation with `some text` as its first message, like any other wake. |
 
-The command word is not case sensitive. The previous conversation is kept on disk and the bot's memory files are untouched.
+`/new` is not case sensitive when the bot is asleep. The previous conversation is kept on disk and the bot's memory files are untouched.
 
 **Why start new conversations.** A bot resumes its saved conversation on every wake, and that conversation grows with every wake: each one re-attaches the whole conversation's context before your message is read, so a long-lived conversation costs more to wake than a new one. Send `/new` when a topic is finished, or set `new_conversation_after_hours` so that a conversation that has been quiet for that long is replaced at the next wake by itself. Limiting a bot's plugins trims the start-up of a session, but does not stop the growth.
 
@@ -226,8 +226,8 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | A turn failed, with the error type, and the session has ended | DM the bot again. |
 | Sentinel started, managing N bots | Nothing: the daemon started or restarted. |
 | Updated to a version, restarting | Nothing. |
-| Will start a new conversation with your next message | Nothing: that is the answer to `/new`. |
-| Already asleep | Nothing: that is the answer to `/sleep` sent to a sleeping bot. Send any message to wake it. |
+| *Label* will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
+| *Label* is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |

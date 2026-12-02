@@ -24,7 +24,7 @@ It prints one JSON object:
 - `service`: `running`, `stopped` or `unknown`;
 - `daemon`: `version`, `pid`, `started_at`, `updated_at` (UTC), or `null` in a fallback;
 - `config`: `owner_id`, `default_project`;
-- `bots`: per bot, `personality`, `status`, `session`, and its settings exactly as written in `bots.json`, `null` when unset: `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins` (an array, or `null` for every plugin, also when the setting is not a list of text), `new_conversation_after_hours` (`null` when unset or not a number) and `conversation` (`pinned`, `new-on-next-message` or `none`); an install older than 2.1 does not report these three or `installed_plugins`;
+- `bots`: per bot, `personality`, `status`, `session`, and its settings exactly as written in `bots.json`, `null` when unset: `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins` (an array, or `null` for every plugin, also when the setting is not a list of text), `new_conversation_after_hours` (`null` when unset or not a number), `projects` (an object of name to folder, or `null`), `current_project` (the name the bot works in now; `default` is its own `project`) and `conversation` (`pinned`, `new-on-next-message` or `none`); an install older than 2.1 does not report these three or `installed_plugins`;
 - `installed_plugins`: the sorted ids of the installed plugins (not shown here).
 
 If `config` is null, there are no settings to show: if the command reported that `bots.json` is not valid JSON, point to `/doctor`, otherwise suggest `/install`; stop. If `bots` is empty, say no bots are registered and suggest `/add-bot`.
@@ -38,7 +38,7 @@ One table, one row per bot:
 - **Session**: `—` if `session` is null. Otherwise `ready since <started_at>` if `ready` is true, `starting since <started_at>` if false, and `active (PID <pid>), readiness unknown` if `ready` is null.
 - **Conversation**: what the next message does. `pinned` is `resumes` (the saved conversation will be resumed), `new-on-next-message` is `new on next message` (a saved-conversation file exists but will not be resumed: `/new` was sent, the conversation is gone or unusable, or, while the daemon is running, it is older than `new_conversation_after_hours` or was made in another folder), `none` is `none yet`; `—` when the field is missing. When `source` is `fallback` the daemon is down: the doctor cannot see the age limit or the folder, so `resumes` may still turn out to be a new conversation.
 - **Plugins**: `plugins` null or missing is `all`; `[]` is `Discord only`; otherwise the entries as written, followed by `+ Discord`.
-- **Project**: when null, `default (<config.default_project>)`, or `default (~/Documents)` if that is empty or null.
+- **Project**: the folder the bot works in now. When `current_project` is a name other than `default`, show `<name> (<folder from projects>)`; otherwise, when null, `default (<config.default_project>)`, or `default (~/Documents)` if that is empty or null.
 - **Model** / **Effort**: `default` when null.
 - **Permission mode**: `bypass (default)` when null.
 - **Personality**: yes / no.

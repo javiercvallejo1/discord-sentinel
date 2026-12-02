@@ -12,6 +12,8 @@ function frontmatter(markdown: string): string {
   return markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
 }
 
+const { MESSAGES, renderMessage } = await import('./sentinel/sentinel.ts')
+
 describe('plugin manifests', () => {
   test('no command uses the ignored allowed_tools key', () => {
     const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
@@ -92,7 +94,7 @@ describe('plugin manifests', () => {
     const keys = [
       'token', 'label', 'project', 'model', 'effort', 'permission_mode',
       'idle_timeout_minutes', 'timeout_hours', 'approval_channel', 'auto_recover_rate_limit',
-      'plugins', 'new_conversation_after_hours',
+      'plugins', 'new_conversation_after_hours', 'projects',
     ]
     expect(keys.filter(key => !readme.includes(`\`${key}\``))).toEqual([])
   })
@@ -114,7 +116,7 @@ describe('plugin manifests', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
     expect(section).toBeDefined()
-    expect(['/sleep', '/new'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
+    expect(['/sleep', '/new', '/project'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
   })
 
   test('the README has a section on limiting a bot\'s plugins', () => {
@@ -126,28 +128,51 @@ describe('plugin manifests', () => {
 
   test('/configure offers the plugins and the conversation setting, from doctor --status', () => {
     const configure = readFileSync(join(COMMANDS_DIR, 'configure.md'), 'utf8')
-    for (const needle of ['plugins', 'new_conversation_after_hours', 'installed_plugins']) {
+    for (const needle of ['plugins', 'new_conversation_after_hours', 'installed_plugins', 'projects', 'current_project']) {
       expect(configure).toContain(needle)
     }
   })
 
   test('/bots shows the conversation state and the kept plugins', () => {
     const bots = readFileSync(join(COMMANDS_DIR, 'bots.md'), 'utf8')
-    for (const needle of ['conversation', 'plugins']) expect(bots).toContain(needle)
+    for (const needle of ['conversation', 'plugins', 'current_project']) expect(bots).toContain(needle)
   })
 
   // The plugin list comes from `doctor --status`; only /update reads that file, for installPath.
   // The replies are quoted from the daemon, so that a change there shows up here.
   test('the README quotes the /new and /sleep replies as the daemon sends them', async () => {
-    const { renderMessage } = await import('./sentinel/sentinel.ts')
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     for (const key of ['new_done', 'already_idle', 'new_failed']) {
       expect(readme).toContain(renderMessage(key, { label: 'Agent 1' }))
     }
   })
 
-  test('/doctor lists the plugins check', () => {
-    expect(readFileSync(join(COMMANDS_DIR, 'doctor.md'), 'utf8')).toMatch(/^\| `plugins` \|/m)
+  test('/doctor lists the plugins, conversation and projects checks', () => {
+    const doctor = readFileSync(join(COMMANDS_DIR, 'doctor.md'), 'utf8')
+    for (const id of ['plugins', 'conversation', 'projects']) expect(doctor).toMatch(new RegExp(`^\\| \`${id}\` \\|`, 'm'))
+  })
+
+  test('the README has a section on several projects for one bot', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const section = readme.split(/^## /m).find(s => s.startsWith('One bot, several projects'))
+    expect(section).toBeDefined()
+    for (const needle of ['projects', '/project', 'default', 'one bot per project']) expect(section).toContain(needle)
+  })
+
+  // The five /project replies. Pending until the daemon has them: the test skips
+  // itself while MESSAGES does not.
+  test.skipIf(!('project_switched' in MESSAGES))('the README quotes the /project replies as the daemon sends them', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const base = { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs', current: 'default' }
+    const replies = [
+      renderMessage('project_switched', { ...base, conversation: 'Your next message continues its conversation there.' }),
+      renderMessage('project_switched', { ...base, conversation: 'Your next message starts a new conversation there.' }),
+      renderMessage('project_list', { ...base, names: 'default, docs, api' }),
+      renderMessage('project_unknown', { ...base, name: 'docz', names: 'default, docs, api' }),
+      renderMessage('project_none', { ...base, path: '/home/me/code/app' }),
+      renderMessage('project_failed', { ...base, reason: 'its folder does not exist' }),
+    ]
+    expect(replies.filter(reply => !readme.includes(reply))).toEqual([])
   })
 
   test('/configure and /bots never read the plugins file', () => {

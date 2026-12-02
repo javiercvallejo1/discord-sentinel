@@ -8,6 +8,7 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [Commands](#commands)
 - [Commands you can send a bot](#commands-you-can-send-a-bot)
 - [Limiting a bot's plugins](#limiting-a-bots-plugins)
+- [One bot, several projects](#one-bot-several-projects)
 - [Permissions and security](#permissions-and-security)
 - [When a bot is silent](#when-a-bot-is-silent)
 - [Trusting the project folder](#trusting-the-project-folder)
@@ -93,13 +94,13 @@ stateDiagram-v2
 
 **A wake is not lost silently.** If the session exits before answering, the bot tells you. If you DM again within 15 seconds of the previous wake, it asks you to resend in a moment. Every failed turn is reported (repeats in quick succession are held back).
 
-The next DM resumes the same conversation, unless you started a new one with `/new`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the bot's current `project`. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. When a conversation is replaced, the sentinel does not delete it: it stays on disk until Claude Code's own cleanup removes it.
+The next DM resumes the same conversation, unless you started a new one with `/new`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the one the bot works in now. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. When a conversation is replaced, the sentinel does not delete it: it stays on disk until Claude Code's own cleanup removes it.
 
 The daemon also DMs you when it starts, when it updates itself, and when a session [needs attention](#messages-the-bot-sends-you).
 
 ## Settings: `bots.json`
 
-Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project`, `approval_channel`, `plugins` and `new_conversation_after_hours` apply from the bot's next session.
+Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project`, `approval_channel`, `plugins`, `new_conversation_after_hours` and `projects` apply from the bot's next session (a sleeping bot sees a changed `projects` at once).
 
 ```json
 {
@@ -125,6 +126,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `approval_channel` | string | unset (off) | ID of your DM channel with the bot; turns on the [approval hook](#approval-hook). |
 | `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. See the limit below. |
 | `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin. `[]` keeps only Discord. A value that is not a list of text entries is ignored. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
+| `projects` | object (name to absolute folder) | absent | More project folders the bot can switch between with `/project`, each with its own conversation. Names are lowercase letters, digits, `-` and `_` (up to 32, starting with a letter or digit); `default` is reserved for the bot's own `project`. See [One bot, several projects](#one-bot-several-projects). |
 | `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago. Text such as `"8"` is ignored. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
 
 The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
@@ -140,21 +142,29 @@ Run these inside Claude Code.
 | `/install` | Set up the daemon and your owner ID. |
 | `/add-bot [name]` | Register a bot, its personality and approval hook. |
 | `/remove-bot <name>` | Unregister a bot and end its session. |
-| `/bots` | Table of bots: status, session, conversation, kept plugins and settings. |
-| `/configure` | Show and change settings (including `plugins` and `new_conversation_after_hours`) and personalities, or replace a bot's token. |
+| `/bots` | Table of bots: status, session, current project, conversation, kept plugins and settings. |
+| `/configure` | Show and change settings (including `plugins`, `new_conversation_after_hours` and `projects`) and personalities, or replace a bot's token. |
 | `/sentinel start\|stop\|status\|logs` | Manage the daemon. |
 | `/doctor [--online]` | Check the install and explain problems; `--online` also validates tokens with Discord. |
 | `/update` | Update the plugin, the daemon and, if needed, the service unit. |
 
 ## Commands you can send a bot
 
-`/sleep` and `/new` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new` and `/project` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
 | `/sleep` | The bot says goodbye and the session ends within a few seconds. | The bot answers that it is already asleep. No session starts. |
 | `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation; that holds even if the daemon restarts in between. Only the command does this: if you ask in words, the bot tells you to send `/new`. | The bot tells you at once that your next message starts a new conversation. No session starts. |
 | `/new some text` | The bot says that your next message starts a new conversation and asks you to send the text again, and the session ends. | Starts a new conversation with `some text` as its first message, like any other wake. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is reset. |
+
+`/project` is for bots with [several projects](#one-bot-several-projects); `/projects` works the same.
+
+| You send | Bot awake | Bot asleep |
+|---|---|---|
+| `/project` | The bot answers from its list of projects and does nothing else. | The bot lists its projects and says which one it works in. No session starts. |
+| `/project docs` | The bot replies with one line and the session ends; once it is back to idle it tells you which project it now works in. Only the command does this: if you ask in words, the bot tells you to send `/project docs`. | The bot switches at once and tells you. No session starts. An unknown name is answered with the list. |
+| `/project docs some text` | The bot says that your next message goes to that project and asks you to send the text again, and the session ends. | Switches, then wakes the bot in that project with `some text` as its first message. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is switched. If the switch fails, you are told and the bot is not woken. |
 
 The previous conversation is kept on disk and the bot's memory files are untouched.
 
@@ -179,6 +189,26 @@ What to know before you use it:
 - **Leaving out `remember` turns off memory capture for that bot.** If the bot should keep its memory, keep the plugin in the list.
 - The change applies from the bot's next session, and `/configure` lists the installed plugins to choose from.
 - If the list of installed plugins cannot be read, the bot is not limited at all; the daemon logs it and `/doctor` warns.
+
+## One bot, several projects
+
+A bot works in the folder of its `project`. If you use one Discord chat for several codebases, give the bot more folders in `projects` and switch between them with `/project`, instead of registering a bot for each:
+
+```json
+"agent-1": {
+  "token": "<token>", "label": "Agent 1", "project": "/home/me/code/app",
+  "projects": { "docs": "/home/me/code/docs", "api": "/home/me/code/api" }
+}
+```
+
+- **`default` is the bot's own `project`** (or `_config.default_project`). Send `/project docs` to move to `docs`, `/project default` to move back, `/project` to see the list. An entry called `default` in `projects` is ignored.
+- **Each project keeps its own conversation.** Switching puts the current project's conversation aside and brings the other one back when you return. `/new` and `new_conversation_after_hours` apply to the project the bot works in at that moment.
+- **A project's first conversation always starts new.** It never picks up conversations you had in that folder yourself.
+- **The bot works in one project at a time.** A switch ends the session if one is running. For real parallel work, keep one bot per project.
+- **The folder must exist and be trusted.** The bot does not create a project's folder: if it is missing, the switch is refused and the bot stays where it was. Trust each folder as described in [Trusting the project folder](#trusting-the-project-folder).
+- **Names and mistakes.** A name that does not fit the rule, or a value that is not an absolute path, is ignored, and `/doctor` warns about it. If you remove the project the bot is working in from `projects`, the bot goes back to `default` the next time it looks.
+
+`/configure` adds, changes and removes projects, and `/bots` shows each bot's current project.
 
 ## Permissions and security
 
@@ -229,7 +259,13 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | Updated to a version, restarting | Nothing. |
 | **Agent 1** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
 | **Agent 1** is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
-| ⚠️ **Agent 1** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor. | Run `/doctor`. Your `/new` had no effect, and a `/new some text` did not wake the bot. |
+| ⚠️ **Agent 1** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor. | Run `/doctor`. The conversation was not reset, and if the bot was awake its session has ended. A `/new some text` sent to a sleeping bot did not wake it. |
+| **Agent 1** now works in **docs** (`/home/me/code/docs`). Your next message continues its conversation there. | Nothing: the answer to `/project docs`. |
+| **Agent 1** now works in **docs** (`/home/me/code/docs`). Your next message starts a new conversation there. | Nothing: the answer to `/project docs` for a project without a saved conversation. |
+| **Agent 1** is working in **docs** (`/home/me/code/docs`). Projects: default, docs, api. Send **/project <name>** to switch. | Nothing: the answer to `/project`. |
+| **Agent 1** has no project named **docz**. Projects: default, docs, api. | Check the name. |
+| **Agent 1** has one project folder, `/home/me/code/app`. More can be added with /configure. | Nothing: the answer to `/project` when the bot has no `projects`. |
+| ⚠️ **Agent 1** could not switch to **docs**: its folder does not exist. It is still working in **default**. | Create the folder, or fix the path with `/configure`. The other reason is "its saved conversation files could not be updated": run `/doctor`. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |
@@ -264,7 +300,7 @@ Claude Code asks you to trust a folder before working in it, even in `bypass` mo
 - Put the bot's project inside a folder you already use with Claude Code; a new subfolder of a trusted folder is not prompted.
 - Run `claude` in the project folder once and accept the prompt.
 
-If a bot hits the prompt anyway, the daemon ends the session and DMs you.
+If a bot hits the prompt anyway, the daemon ends the session and DMs you. The same goes for every folder in a bot's [`projects`](#one-bot-several-projects).
 
 ## Updating
 

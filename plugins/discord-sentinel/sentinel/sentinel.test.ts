@@ -48,6 +48,7 @@ import {
   projectSessionsDir,
   pruneLogs,
   quitScreen,
+  readInstalledPluginIds,
   readSessionPin,
   readWhenComplete,
   reconcileRuntimeFiles,
@@ -55,6 +56,7 @@ import {
   redactSecrets,
   renderMessage,
   resolveClaudeBin,
+  resolvePlugins,
   runDirFor,
   runPluginSync,
   selfCheckDaemon,
@@ -491,7 +493,7 @@ describe('buildBotSettings', () => {
     const hook = (command: string) => [{ type: 'command', command }]
     const failure = (type: string) => ({ matcher: type, hooks: hook(`'/s/bot-hook.sh' stop-failure 'agent-1' ${type}`) })
     expect(buildBotSettings({ sentinelDir: '/s', botName: 'agent-1', approval: true })).toEqual({
-      permissions: { allow: ["Bash(touch '/s/run/agent-1/sleep')"] },
+      permissions: { allow: ["Bash(touch '/s/run/agent-1/sleep')", "Bash(touch '/s/run/agent-1/new')"] },
       hooks: {
         SessionStart: [{ matcher: '', hooks: hook("'/s/bot-hook.sh' session-start 'agent-1'") }],
         Stop: [{ hooks: hook("'/s/bot-hook.sh' stop 'agent-1'") }],
@@ -500,6 +502,51 @@ describe('buildBotSettings', () => {
         // Explicit: a hook that Claude Code cancels does not block the tool.
         PreToolUse: [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: "'/s/discord-approve.sh'", timeout: 300 }] }],
       },
+    })
+  })
+
+  describe('plugins', () => {
+    const installed = [
+      'discord@claude-plugins-official', 'remember@claude-plugins-official', 'remember@other-market',
+      'databricks@market', 'superpowers@claude-plugins-official',
+    ]
+    const settings = (plugins: string[] | null | undefined, ids: string[] | null = installed) =>
+      buildBotSettings({ sentinelDir: '/s', botName: 'a', approval: false, plugins, installedPlugins: ids })
+
+    test('writes no enabledPlugins unless the bot restricts them', () => {
+      expect(settings(undefined)).not.toHaveProperty('enabledPlugins')
+      expect(settings(null)).not.toHaveProperty('enabledPlugins')
+    })
+
+    test('keeps only Discord for an empty list, and never writes true', () => {
+      const { enabledPlugins } = settings([]) as any
+      expect(enabledPlugins).toEqual({
+        'remember@claude-plugins-official': false, 'remember@other-market': false,
+        'databricks@market': false, 'superpowers@claude-plugins-official': false,
+      })
+      expect(Object.values(enabledPlugins).every(v => v === false)).toBe(true)
+    })
+
+    test('keeps a plugin by full id, and by bare name in every marketplace', () => {
+      expect((settings(['databricks@market']) as any).enabledPlugins).not.toHaveProperty('databricks@market')
+      expect((settings(['remember']) as any).enabledPlugins).toEqual({
+        'databricks@market': false, 'superpowers@claude-plugins-official': false,
+      })
+      expect((settings(['remember@other-market']) as any).enabledPlugins).toHaveProperty('remember@claude-plugins-official')
+      expect((settings(['remember@other-market']) as any).enabledPlugins).not.toHaveProperty('remember@other-market')
+    })
+
+    test('keeps Discord even when its entry is missing or it is not installed', () => {
+      expect((settings([], ['remember@m']) as any).enabledPlugins).toEqual({ 'remember@m': false })
+    })
+
+    test('ignores an entry that matches nothing', () => {
+      expect((settings(['nothing', 'nothing@market']) as any).enabledPlugins).toEqual(
+        (settings([]) as any).enabledPlugins)
+    })
+
+    test('writes no enabledPlugins when the installed list is unknown', () => {
+      expect(settings([], null)).not.toHaveProperty('enabledPlugins')
     })
   })
 
@@ -512,6 +559,42 @@ describe('buildBotSettings', () => {
 
 // The deployed hook script and the daemon have to agree on paths and formats.
 const hasJq = spawnSync('jq', ['--version']).error === undefined
+
+describe('resolvePlugins', () => {
+  const installed = ['discord@claude-plugins-official', 'remember@a', 'remember@b', 'tools@a']
+
+  test('says what is kept, what to disable and which entries match nothing', () => {
+    expect(resolvePlugins(['remember@b', 'tools', 'ghost', 'ghost@a'], installed)).toEqual({
+      disabled: ['remember@a'], unmatched: ['ghost', 'ghost@a'],
+    })
+  })
+
+  test('ignores entries that are not text', () => {
+    expect(resolvePlugins(['tools', 7, null, {}] as any, installed).disabled).toEqual(['remember@a', 'remember@b'])
+  })
+})
+
+describe('readInstalledPluginIds', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-installed-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  const write = (text: string) => { writeFileSync(join(dir, 'p.json'), text); return join(dir, 'p.json') }
+
+  test('lists the ids of the plugins object, sorted', () => {
+    expect(readInstalledPluginIds(write('{"version":2,"plugins":{"b@m":[{}],"a@m":[{}],"c@m":[]}}'))).toEqual(['a@m', 'b@m', 'c@m'])
+  })
+
+  test('is null for a file that is missing, unreadable or not what it should be', () => {
+    expect(readInstalledPluginIds(join(dir, 'missing.json'))).toBeNull()
+    for (const text of ['', 'not json', 'null', '{}', '{"plugins":[]}', '{"plugins":"x"}']) {
+      expect(readInstalledPluginIds(write(text))).toBeNull()
+    }
+  })
+
+  test('is empty for a file with no plugins', () => {
+    expect(readInstalledPluginIds(write('{"plugins":{}}'))).toEqual([])
+  })
+})
 
 describe('bot-hook.sh contract', () => {
   let root: string
@@ -534,7 +617,11 @@ describe('bot-hook.sh contract', () => {
   test('the allowed command is the one the hook tells the model to run for /sleep', () => {
     const { settings, output } = sessionStart({ source: 'startup' })
     const told = output.match(/then run exactly: (.*)$/m)![1]
-    expect(settings.permissions.allow).toEqual([`Bash(${told})`])
+    const [sleep, fresh] = settings.permissions.allow
+    expect(sleep).toBe(`Bash(${told})`)
+    // /new is allowed the same way: the same quoting, the file next to it.
+    expect(fresh).toBe(sleep.replace(/sleep'\)$/, "new')"))
+    expect(settings.permissions.allow).toHaveLength(2)
   })
 
   test.skipIf(!hasJq)('the session.json the hook writes is read back as the pin', () => {
@@ -834,6 +921,35 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
       .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true }))
   }, 20000)
+
+  describe('plugins', () => {
+    const installedFile = () => join(dir, 'installed_plugins.json')
+    const settingsOnDisk = () => JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8'))
+    const launch = async (extra: object, installedPluginsPath = installedFile()) => {
+      const launched = await spawnSession(WAKE_BOT, config(extra), undefined, { installedPluginsPath })
+      pid = launched?.pid ?? null
+      expect(launched).not.toBeNull()
+    }
+    beforeEach(() => {
+      writeFileSync(installedFile(), JSON.stringify({ version: 2, plugins: {
+        'discord@claude-plugins-official': [], 'remember@claude-plugins-official': [], 'tools@market': [],
+      } }))
+    })
+
+    test('disables the plugins a bot does not keep, and says which entries match nothing', async () => {
+      await launch({ plugins: ['remember', 'ghost'] })
+      expect(settingsOnDisk().enabledPlugins).toEqual({ 'tools@market': false })
+      expect(logged()).toContain(`[${WAKE_BOT}] plugins: 'ghost' is not installed`)
+    }, 20000)
+
+    test('leaves plugins alone for a bot with no list, and when installed_plugins.json cannot be read', async () => {
+      await launch({})
+      expect(settingsOnDisk()).not.toHaveProperty('enabledPlugins')
+      await launch({ plugins: [] }, join(dir, 'missing.json'))
+      expect(settingsOnDisk()).not.toHaveProperty('enabledPlugins')
+      expect(logged()).toContain(`[${WAKE_BOT}] plugins: installed_plugins.json cannot be read — not limiting plugins`)
+    }, 40000)
+  })
 
   test('resumes the pinned conversation and keeps the pin', async () => {
     const transcript = join(dir, `${UUID}.jsonl`)
@@ -3312,9 +3428,14 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a registry reload', ()
     expect(bots.get(name)).toBe(state)  // the same state: no reconnect
     expect(state.config).toEqual(after)
 
-    await handleWake(name, state, data, wakeIo(bots))
+    const installed = join(dir, 'installed_plugins.json')
+    writeFileSync(installed, JSON.stringify({ plugins: { 'discord@claude-plugins-official': [], 'a@m': [], 'remember@m': [] } }))
+    await handleWake(name, state, data, {
+      ...wakeIo(bots), spawn: (n, c, w) => spawnSession(n, c, w, { installedPluginsPath: installed }),
+    })
     pid = state.sessionPid ?? null
     const args = await recordedArgs(dir)
+    expect(JSON.parse(readFileSync(join(runDirFor(name), 'settings.json'), 'utf8')).enabledPlugins).toEqual({ 'a@m': false })
     expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 4)).toEqual(['--model', 'sonnet', '--effort', 'high'])
     expect(args).not.toContain('opus')
   }, 20000)

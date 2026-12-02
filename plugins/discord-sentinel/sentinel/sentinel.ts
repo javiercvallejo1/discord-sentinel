@@ -98,6 +98,7 @@ interface BotConfig {
   effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
   permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
   idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
+  plugins?: string[]  // Plugins the bot's sessions keep besides Discord: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only Discord.
 }
 
 interface PoolConfig {
@@ -1286,10 +1287,48 @@ export const FAILURE_TYPES = [
   'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown',
 ] as const
 
+/** The plugin that carries the Discord channel: a bot session always keeps it. */
+const DISCORD_PLUGIN_ID = 'discord@claude-plugins-official'
+
+/**
+ * The ids in Claude Code's installed_plugins.json, sorted; null when the file is
+ * missing or is not what it should be.
+ */
+export function readInstalledPluginIds(path = join(PLUGINS_DIR, 'installed_plugins.json')): string[] | null {
+  try {
+    const plugins = JSON.parse(readFileSync(path, 'utf8'))?.plugins
+    if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) return null
+    return Object.keys(plugins).sort()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * What a bot's plugin list means for the installed plugins: the ids to disable,
+ * and the entries that match nothing. An entry is a full id, or a bare name that
+ * matches that plugin in every marketplace.
+ */
+export function resolvePlugins(plugins: unknown[], installed: string[]): { disabled: string[]; unmatched: string[] } {
+  const entries = plugins.filter((entry): entry is string => typeof entry === 'string')
+  const matches = (entry: string, id: string) => entry.includes('@') ? entry === id : entry === id.split('@')[0]
+  return {
+    disabled: installed.filter(id => id !== DISCORD_PLUGIN_ID && !entries.some(entry => matches(entry, id))),
+    unmatched: entries.filter(entry => !installed.some(id => matches(entry, id))),
+  }
+}
+
 /** The settings file a bot session is started with (`claude --settings`). */
-export function buildBotSettings(i: { sentinelDir: string; botName: string; approval: boolean }): {
+export function buildBotSettings(i: {
+  sentinelDir: string
+  botName: string
+  approval: boolean
+  plugins?: string[] | null  // The bot's own list; null or undefined for no restriction
+  installedPlugins?: string[] | null  // What is installed; null when that is not known
+}): {
   permissions: { allow: string[] }
   hooks: Record<string, unknown[]>
+  enabledPlugins?: Record<string, false>
 } {
   const script = (name: string) => `'${sq(join(i.sentinelDir, name))}'`
   const run = (command: string) => [{ type: 'command', command }]
@@ -1310,10 +1349,19 @@ export function buildBotSettings(i: { sentinelDir: string; botName: string; appr
     }]
   }
 
-  // Byte for byte the command bot-hook.sh tells the model to run for /sleep, so
-  // a bot that asks for permissions does not ask for this one.
-  const sleepFile = join(runDirFor(i.botName, i.sentinelDir), 'sleep')
-  return { permissions: { allow: [`Bash(touch '${sq(sleepFile)}')`] }, hooks }
+  // Byte for byte the commands bot-hook.sh tells the model to run for /sleep and
+  // /new, so a bot that asks for permissions does not ask for these.
+  const runDir = runDirFor(i.botName, i.sentinelDir)
+  const allow = ['sleep', 'new'].map(name => `Bash(touch '${sq(join(runDir, name))}')`)
+  const settings = { permissions: { allow }, hooks }
+
+  // Only ever false: the file may switch a plugin off for this session, and
+  // never on, which would override the owner's own choice elsewhere.
+  if (i.plugins && i.installedPlugins) {
+    const { disabled } = resolvePlugins(i.plugins, i.installedPlugins)
+    return { ...settings, enabledPlugins: Object.fromEntries(disabled.map(id => [id, false as const])) }
+  }
+  return settings
 }
 
 /** The conversation a bot's last session reported through its SessionStart hook. */
@@ -1525,18 +1573,26 @@ function writePrivateFile(path: string, content: string, mode = 0o600) {
  * Set up run/<bot>/ for a new session: drop what the last one left and write the
  * settings file. session.json, the pin, stays.
  */
-function prepareRunDir(botName: string, config: BotConfig) {
+function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?: string) {
   const runDir = runDirFor(botName)
   ensurePrivateDir(RUN_DIR)
   ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
+  for (const name of ['sleep', 'new', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
   const settingsPath = join(runDir, 'settings.json')
-  const settings = buildBotSettings({ sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel })
+  const plugins = Array.isArray(config.plugins) ? config.plugins : null
+  const installedPlugins = plugins ? readInstalledPluginIds(installedPluginsPath) : null
+  if (plugins && !installedPlugins) log(`[${botName}] plugins: installed_plugins.json cannot be read — not limiting plugins`)
+  if (plugins && installedPlugins) {
+    for (const entry of resolvePlugins(plugins, installedPlugins).unmatched) log(`[${botName}] plugins: '${entry}' is not installed`)
+  }
+  const settings = buildBotSettings({
+    sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
+  })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
 }
@@ -1551,6 +1607,7 @@ export async function spawnSession(
   botName: string,
   config: BotConfig,
   wake?: WakeMessage,
+  options: { installedPluginsPath?: string } = {},  // Where to read the installed plugins from (tests)
 ): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
   const project = config.project || poolConfig.default_project
   const permissionMode = normalizePermissionMode(config.permission_mode)
@@ -1559,7 +1616,7 @@ export async function spawnSession(
   }
 
   try {
-    const { runDir, settingsPath } = prepareRunDir(botName, config)
+    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`

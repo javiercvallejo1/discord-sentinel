@@ -150,13 +150,54 @@ current_project_name() {
   fi
 }
 
-# What the bot's next message does, from run/<bot>/session.json alone: pinned (a
-# valid pin whose transcript exists), new-on-next-message (a pin file that will
-# not be resumed: the reset marker, an unusable file, a transcript that is gone)
-# or none (no pin file). The daemon also knows the folder and the age limit; its
-# own value wins when it is running.
+# The folder the daemon starts a bot in.
+bot_project() {
+  local project
+  project="$(jq -r --arg b "$1" \
+    '[.[$b].project, ._config.default_project] | map(strings | select(length > 0)) | first // empty' \
+    "$BOTS_FILE" 2>/dev/null)"
+  printf '%s' "${project:-${HOME}/Documents}"
+}
+
+# The folder of the bot's current project: the configured folder of a named one,
+# else the bot's own (project, _config.default_project, ~/Documents). $1 is the
+# bot, $2 the current project name from run/<bot>/project ("-" for none). Prints
+# "named" or "default", a tab, and the folder.
+current_folder() {
+  local folder=""
+  if [ "$2" != "-" ] && [ "$2" != "default" ]; then
+    folder="$(jq -r --arg b "$1" --arg n "$2" \
+      '.[$b] | objects | .projects | objects | .[$n] | strings | select(startswith("/"))' "$BOTS_FILE" 2>/dev/null)"
+  fi
+  if [ -n "$folder" ]; then
+    printf 'named\t%s' "$folder"
+  else
+    printf 'default\t%s' "$(bot_project "$1")"
+  fi
+}
+
+# True when absolute paths $1 and $2 are the same directory: both exist, and are
+# the same after links are resolved. A path that is missing or relative is a
+# different one.
+same_directory() {
+  local a b
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$2" in /*) ;; *) return 1 ;; esac
+  a="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  b="$(cd "$2" 2>/dev/null && pwd -P)" || return 1
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+# What the bot's next message does, from the files alone: pinned (a valid pin
+# whose transcript exists, made in the folder of the current project), new-on-
+# next-message (a pin file that will not be resumed: the reset marker, an
+# unusable file, a transcript that is gone, a pin from another folder) or none (no
+# pin file). $2 is the folder of the current project and $3 "named" or "default".
+# A pin that records no folder is a 2.0 pin: the default project resumes it, a
+# named project does not. The daemon also knows the age limit; its own value wins
+# when it is running.
 conversation_state() {
-  local file="${SENTINEL_DIR}/run/$1/session.json" verdict=""
+  local file="${SENTINEL_DIR}/run/$1/session.json" verdict="" pin_folder=""
   if [ ! -e "$file" ]; then
     printf none
     return
@@ -172,8 +213,13 @@ conversation_state() {
   case "$verdict" in
     pin$'\t'*)
       if [ -e "${verdict#pin$'\t'}" ]; then
-        printf pinned
-        return
+        pin_folder="$(jq -r '.cwd | strings' "$file" 2>/dev/null)"
+        if [ -z "$pin_folder" ]; then
+          [ "$3" = "named" ] || { printf pinned; return; }
+        elif same_directory "$pin_folder" "$2"; then
+          printf pinned
+          return
+        fi
       fi
       ;;
   esac
@@ -210,7 +256,7 @@ service_state() {
 
 # ── --status ────────────────────────────────────────────────────────────────
 print_status() {
-  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation current
+  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation current kind folder
 
   if ! have jq; then
     echo "doctor: jq is required for --status" >&2
@@ -223,8 +269,9 @@ print_status() {
       pid="$(live_lock_pid "$name")" || pid="-"
       personality=false
       [ -f "${SENTINEL_DIR}/personalities/${name}.md" ] && personality=true
-      conversation="$(conversation_state "$name")"
       current="$(current_project_name "$name")"
+      IFS=$'\t' read -r kind folder <<<"$(current_folder "$name" "$current")"
+      conversation="$(conversation_state "$name" "$folder" "$kind")"
       rows="${rows}${name} ${pid} ${personality} ${conversation} ${current}"$'\n'
     done < <(valid_bot_names)
   elif [ -e "$BOTS_FILE" ]; then
@@ -279,7 +326,7 @@ print_status() {
                      idle_timeout_minutes, timeout_hours, auto_recover_rate_limit,
                      plugins: (.plugins | if type == "array" and all(.[]; type == "string") then . else null end),
                      new_conversation_after_hours:
-                       (.new_conversation_after_hours | if type == "number" and . > 0 then . else null end)})
+                       (.new_conversation_after_hours | if type == "number" and . > 0 and . < 1.7976931348623157e308 then . else null end)})
               + {projects: $projects,
                  current_project: ((($d // {}).current_project
                    | select(type == "string" and test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")))
@@ -501,14 +548,6 @@ check_registry() {
   fi
 }
 
-# The folder the daemon starts a bot in.
-bot_project() {
-  local project
-  project="$(jq -r --arg b "$1" \
-    '[.[$b].project, ._config.default_project] | map(strings | select(length > 0)) | first // empty' \
-    "$BOTS_FILE" 2>/dev/null)"
-  printf '%s' "${project:-${HOME}/Documents}"
-}
 
 # True if Claude Code trusts folder $1 or one of its ancestors.
 is_trusted() {
@@ -720,7 +759,7 @@ check_conversation() {
     | if has("new_conversation_after_hours") then
         (.new_conversation_after_hours
          | if . == null then "never"
-           elif type == "number" and . > 0 then "\(.)"
+           elif type == "number" and . > 0 and . < 1.7976931348623157e308 then "\(.)"
            else "invalid" end)
       else "never" end' "$BOTS_FILE" 2>/dev/null)"
   case "$hours" in

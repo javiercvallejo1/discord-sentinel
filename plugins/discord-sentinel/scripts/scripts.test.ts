@@ -290,6 +290,28 @@ describe('bot-hook.sh session-start', () => {
       expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
     })
 
+    test('a run/<bot>/project just over 4096 bytes is not a name, even when it starts with one', () => {
+      writeProjects('alpha\ndefault\n')
+      writeCurrent(`alpha${' '.repeat(4100)}\n`)
+      expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
+    })
+
+    test('a run/<bot>/project of exactly 4096 bytes is still read', () => {
+      writeProjects('alpha\ndefault\n')
+      writeCurrent('alpha'.padEnd(4095, ' ') + '\n')
+      expect(instructions()).toBe(block(['alpha', 'default'], 'alpha'))
+    })
+
+    test('a very large run/<bot>/project does not stall session start', () => {
+      writeProjects('alpha\ndefault\n')
+      writeFileSync(join(runDir(), 'project'), 'a'.repeat(30_000_000))  // no newline: `read` takes it byte by byte
+      const started = Date.now()
+      // A real session has a UTF-8 locale, where bash reads a line far more slowly than in the C locale.
+      const out = runHook(['session-start', BOT], startInput('compact'), { env: { LANG: 'en_US.UTF-8' } }).stdout
+      expect(Date.now() - started).toBeLessThan(5000)
+      expect(out).toBe(block(['alpha', 'default'], 'default'))
+    }, 30000)
+
     describe('a projects.txt that cannot be trusted', () => {
       test('lines that are not names are left out, the rest is used', () => {
         writeProjects([
@@ -2598,7 +2620,7 @@ describe('doctor.sh', () => {
           test('a pin with its transcript means a pinned conversation', () => {
             arrange()
             put(join(outer, 'transcript-1.jsonl'), '')
-            pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'transcript-1.jsonl'), cwd: '/p' })
+            pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'transcript-1.jsonl'), cwd: project })
             expect(states(status()).conversation).toBe('pinned')
           })
 
@@ -2680,6 +2702,154 @@ describe('doctor.sh', () => {
         writeBots({ '../x': { token: TOKEN } })
         expect(status().bots['../x']).toMatchObject({ conversation: 'none', plugins: null })
       })
+    })
+
+    describe('the fallback follows the launch rule as far as the files allow', () => {
+      const alpha = () => { const p = sibling('projects/alpha'); mkdirSync(p, { recursive: true }); return p }
+      const transcript = () => { put(inTarget('t.jsonl'), '{}\n'); return inTarget('t.jsonl') }
+      const conversation = (pin: Record<string, unknown>) => {
+        oneBot({ projects: { alpha: alpha() } })
+        put(inTarget('run/test-one/project'), 'alpha\n')
+        pinFile({ session_id: SESSION_ID, transcript_path: transcript(), ...pin })
+        return status().bots['test-one'].conversation
+      }
+
+      test('a pin made in another folder is not "pinned" in a named project', () => {
+        expect(conversation({ cwd: project })).toBe('new-on-next-message')
+      })
+
+      test('a pin that does not say where it ran is not "pinned" in a named project', () => {
+        expect(conversation({})).toBe('new-on-next-message')
+      })
+
+      test('a pin made in the project folder is "pinned"', () => {
+        expect(conversation({ cwd: alpha() })).toBe('pinned')
+      })
+
+      describe('which folder the pin has to come from', () => {
+        const folderAt = (name: string) => { const p = sibling(`folders/${name}`); mkdirSync(p, { recursive: true }); return p }
+        const withPin = (extra: Record<string, unknown>, pin: Record<string, unknown>, current?: string) => {
+          oneBot(extra)
+          if (current !== undefined) put(inTarget('run/test-one/project'), `${current}\n`)
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), ...pin })
+          return status().bots['test-one'].conversation
+        }
+
+        test('the default project: the pin of its own folder is pinned', () => {
+          expect(withPin({}, { cwd: project })).toBe('pinned')
+        })
+        test('the default project: the folder is compared as a directory, not as text', () => {
+          const link = sibling('link-to-project')
+          symlinkSync(project, link)
+          expect(withPin({}, { cwd: link })).toBe('pinned')
+          expect(withPin({}, { cwd: `${project}/` })).toBe('pinned')
+          expect(withPin({}, { cwd: `${project}/../app` })).toBe('pinned')
+        })
+        test('the default project: a pin made in another folder is not resumed', () => {
+          expect(withPin({}, { cwd: folderAt('elsewhere') })).toBe('new-on-next-message')
+        })
+        test('the default project: a pin from before 2.1, with no folder, is resumed', () => {
+          expect(withPin({}, {})).toBe('pinned')
+        })
+        for (const [name, cwd] of [['a folder that does not exist', '/no/such/folder'], ['a relative path', 'projects/app'], ['an empty path', ''], ['a number', 5]] as const) {
+          test(`the default project: ${name} as the pin's folder is a different folder`, () => {
+            const expected = cwd === '' || typeof cwd === 'number' ? 'pinned' : 'new-on-next-message'  // no usable cwd = a 2.0 pin
+            expect(withPin({}, { cwd })).toBe(expected)
+          })
+        }
+        test('the default project: its folder missing makes the pin a different folder', () => {
+          expect(withPin({ project: sibling('not-there') }, { cwd: sibling('not-there') })).toBe('new-on-next-message')
+        })
+        test('without "project" the folder is _config.default_project', () => {
+          const main = folderAt('main')
+          writeBots({ 'test-one': { token: TOKEN, label: 'One' } }, { owner_id: '123456789', default_project: main })
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: main })
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: project })
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+        })
+        test('without either it is ~/Documents', () => {
+          mkdirSync(join(home, 'Documents'), { recursive: true })
+          writeBots({ 'test-one': { token: TOKEN, label: 'One' } })
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: join(home, 'Documents') })
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+        })
+        test('a named project: the pin of its folder, even through a link, is pinned', () => {
+          const a = folderAt('alpha')
+          const link = sibling('link-to-alpha')
+          symlinkSync(a, link)
+          expect(withPin({ projects: { alpha: a } }, { cwd: link }, 'alpha')).toBe('pinned')
+        })
+        test('a named project: the default folder is another folder', () => {
+          expect(withPin({ projects: { alpha: folderAt('alpha') } }, { cwd: project }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a named project: another project\'s folder is another folder', () => {
+          expect(withPin({ projects: { alpha: folderAt('alpha'), beta: folderAt('beta') } }, { cwd: folderAt('beta') }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a named project: a pin with no folder is not resumed', () => {
+          expect(withPin({ projects: { alpha: folderAt('alpha') } }, {}, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a named project whose folder is missing: nothing is resumed', () => {
+          const gone = sibling('folders/gone')
+          expect(withPin({ projects: { alpha: gone } }, { cwd: gone }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a current project that is not configured is the default project', () => {
+          expect(withPin({ projects: { beta: folderAt('beta') } }, { cwd: project }, 'alpha')).toBe('pinned')
+          expect(withPin({ projects: { beta: folderAt('beta') } }, { cwd: folderAt('alpha') }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a reset marker and a missing transcript still win', () => {
+          oneBot({})
+          pinFile({ reset: true })
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+          pinFile({ session_id: SESSION_ID, transcript_path: sibling('gone.jsonl'), cwd: project })
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+        })
+        test('the daemon\'s own value still wins when it is running', () => {
+          daemonStatus(5)
+          put(inTarget('status.json'), JSON.stringify({
+            version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+            bots: { 'test-one': { status: 'idle', session: null, conversation: 'pinned' } },
+          }))
+          oneBot({})
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: folderAt('elsewhere') })
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+        })
+      })
+
+      for (const [name, projects] of [['an empty object', {}], ['only invalid entries', { Bad: '/x', rel: 'x/y' }]] as const) {
+        test(`projects is null for ${name}, as the daemon reports it`, () => {
+          oneBot({ projects })
+          expect(status().bots['test-one'].projects).toBeNull()
+        })
+      }
+
+      test('a token pasted as a project folder is not printed by the projects check', () => {
+        oneBot({ projects: { alpha: TOKEN, beta: SHAPED } })
+        doctor()  // the helper fails the test if the output holds either secret
+      })
+
+      test('a token pasted as a project name is not printed by the projects check', () => {
+        oneBot({ projects: { [TOKEN]: '/x', [SHAPED]: '/y' } })
+        doctor()
+      })
+    })
+
+    test('a very large finite number of hours is still a limit', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","project":"${project}","new_conversation_after_hours":1e300}}`)
+      const r = doctor()
+      expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toEqual([])
+      expect(status().bots['test-one'].new_conversation_after_hours).toBe(1e300)
+    })
+
+    test('a number too large for a double is no limit in --status either', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","project":"${project}","new_conversation_after_hours":1e999}}`)
+      expect(status().bots['test-one'].new_conversation_after_hours).toBeNull()
+    })
+
+    test('1e999 hours is invalid, as the daemon reads it, and the doctor says it is ignored', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","new_conversation_after_hours":1e999}}`)
+      const r = doctor()
+      expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toHaveLength(1)
     })
 
     test('a bot the daemon does not list yet comes from its lock', () => {

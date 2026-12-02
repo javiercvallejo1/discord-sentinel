@@ -1989,11 +1989,12 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   const { projects, problems } = parseProjects(config.projects)
   for (const problem of problems) log(`[${botName}] ${problem}`)
   const configured = Object.keys(projects)
-  writePrivateFile(join(runDir, 'projects.txt'), ['default', ...configured].join('\n') + '\n')
+  const listed = ['default', ...configured]
+  writePrivateFile(join(runDir, 'projects.txt'), listed.join('\n') + '\n')
   ensurePrivateDir(join(runDir, 'switch'))
   const settings = buildBotSettings({
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
-    projectNames: configured.length ? ['default', ...configured] : [],
+    projectNames: listed,  // The same list as the file: the hook prints a switch command for each of these
   })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
@@ -2636,7 +2637,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   let switchRequested = false
   const asked = pendingSwitch(botName, state.config)
   if (asked) {
-    if (asked === resolveProject(botName, state.config).name) clearSwitchRequests(botName)
+    if (asked === readCurrentProject(botName)) clearSwitchRequests(botName)
     else switchRequested = true
   }
 

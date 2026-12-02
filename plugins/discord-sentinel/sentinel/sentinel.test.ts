@@ -1100,7 +1100,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
-      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true }))
+      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true, projectNames: ['default'] }))
   }, 20000)
 
   describe('what the pin on disk allows', () => {
@@ -1880,7 +1880,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await monitorTick(name, state, io)
       expect(loggedNow()).not.toContain(`[${name}] Ending session: switch`)
       expect(asked()).toEqual([])
-      expect(pids).toContain(child.pid)
+      expect(child.exitCode).toBeNull()  // still running
       expect(sent).toEqual([])
     })
 
@@ -1891,7 +1891,32 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await monitorTick(name, state, io)
       expect(asked()).toEqual([])
       expect(loggedNow()).not.toContain(`[${name}] Ending session: switch`)
-      expect(child.killed).toBe(false)
+      expect(child.exitCode).toBeNull()  // still running
+    })
+
+    test('a pin restored after a fresh launch that never became ready is parked under its own project, never put back under another', async () => {
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      state.freshRetried = true  // the pinned launch died; the fresh one did too, before it was ready
+      state.readyAt = undefined
+      const defaultsPin = JSON.stringify({ session_id: UUID, transcript_path: join(dir, 't.jsonl'), cwd: join(dir, 'project') })
+      put('session.json.rejected', defaultsPin)
+      ask('work')
+      await ticks(state, 2)
+      expect(readFileSync(join(run(), 'pins', 'default.json'), 'utf8')).toBe(defaultsPin)
+      expect(JSON.parse(readFileSync(join(run(), 'session.json'), 'utf8')).reset).toBe(true)
+      expect(existsSync(join(run(), 'session.json.rejected'))).toBe(false)
+      expect(here()).toBe('work')
+    })
+
+    test('a request for default is honoured when the file still names a project that is no longer configured', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      put('project', 'removed\n')
+      ask('default')
+      await monitorTick(name, state, io)
+      await child.exited
+      expect(loggedNow()).toContain(`[${name}] Ending session: switch`)
     })
 
     test('with several valid requests, the most recently modified one wins and all are cleared', async () => {
@@ -4044,6 +4069,26 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       expect(state.status).toBe('idle')
     })
 
+    test('a request that appears during the launch is left alone by the monitor and by connect until the session is over', async () => {
+      const state = projectsState()
+      const probes: string[] = []
+      const monitorIo: any = { listScreenIds: () => [], captureScreen: () => '', notify: async (m: string) => { probes.push(m) }, connect: async () => {}, isRegistered: () => true }
+      const spawnWithRequest = async () => {
+        mkdirSync(join(run(), 'switch'), { recursive: true })
+        writeFileSync(join(run(), 'switch', 'work'), '')
+        writeFileSync(join(run(), 'new'), '')
+        await monitorTick(name, state, monitorIo)
+        const client = { login: async () => { throw new Error('must not connect') }, destroy: () => {} } as any
+        await connectBot(name, state, { createClient: () => client, isRegistered: () => true, notify: async m => { probes.push(m) } })
+        return result
+      }
+      await handleWake(name, state, say('hello'), { ...io, spawn: spawnWithRequest })
+      expect(probes).toEqual([])
+      expect(existsSync(join(run(), 'switch', 'work'))).toBe(true)
+      expect(existsSync(join(run(), 'new'))).toBe(true)
+      expect(current()).toBe('default')
+    })
+
     test('does nothing for a bot that is not idle', async () => {
       const state = projectsState()
       state.status = 'active'
@@ -4970,6 +5015,15 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named p
       expect(allow).toContain(`Bash(touch '${join(run(), 'switch', name)}')`)
     }
     expect(allow).toHaveLength(5)
+  }, 20000)
+
+  test('allows exactly the names in projects.txt, also for a bot with no projects', async () => {
+    const launched = await spawnSession(rv, configFor({ projects: undefined }))
+    pid = launched?.pid ?? null
+    const listed = readFileSync(join(run(), 'projects.txt'), 'utf8').trim().split('\n')
+    const allow = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
+    expect(listed).toEqual(['default'])
+    expect(allow.filter((entry: string) => entry.includes('/switch/'))).toEqual(listed.map(n => `Bash(touch '${join(run(), 'switch', n)}')`))
   }, 20000)
 
   test('creates the switch directory, privately', async () => {

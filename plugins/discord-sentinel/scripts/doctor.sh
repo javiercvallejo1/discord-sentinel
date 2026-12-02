@@ -632,6 +632,31 @@ check_plugins() {
   report PASS plugins "${bot}: ${kept}"
 }
 
+# new_conversation_after_hours: absent or null means a saved conversation never
+# expires; a number above 0 is the limit; anything else is ignored, as the daemon
+# does, and the owner should know that it is.
+check_conversation() {
+  local bot="$1" hours
+  hours="$(jq -r --arg b "$bot" '.[$b] | objects
+    | if has("new_conversation_after_hours") then
+        (.new_conversation_after_hours
+         | if . == null then "never"
+           elif type == "number" and . > 0 then "\(.)"
+           else "invalid" end)
+      else "never" end' "$BOTS_FILE" 2>/dev/null)"
+  case "$hours" in
+    never | "")
+      report PASS conversation "${bot}: a saved conversation never expires"
+      ;;
+    invalid)
+      report WARN conversation "${bot}: new_conversation_after_hours is not a number above 0, so it is ignored and the conversation never expires"
+      ;;
+    *)
+      report PASS conversation "${bot}: a saved conversation unused for more than ${hours} hours starts a new one"
+      ;;
+  esac
+}
+
 check_relay() {
   local bot relaying="" version
   if [ "$REGISTRY_OK" != "true" ]; then
@@ -733,6 +758,7 @@ for bot in "${BOTS[@]}"; do
   check_lock "$bot"
   check_pin "$bot"
   check_plugins "$bot"
+  check_conversation "$bot"
   if [ "$ONLINE" = "true" ]; then
     check_online "$bot"
   fi

@@ -1351,7 +1351,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
-      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'relay', 'logs']) {
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'conversation', 'relay', 'logs']) {
         expect([id, r.find('PASS', id).length]).toEqual([id, 1])
       }
       expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
@@ -1540,6 +1540,53 @@ describe('doctor.sh', () => {
       const r = doctor()
       expect(r.find('WARN', 'pin')[0]).toContain('fresh conversation')
       expect(r.code).toBe(0)
+    })
+
+    describe('the conversation check', () => {
+      const lines = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / conversation — /.test(l))
+
+      for (const [name, value] of [
+        ['text', '8'], ['text that holds a token', TOKEN], ['zero', 0], ['a negative number', -2], ['a list', [8]],
+        ['an object', { hours: 8 }], ['true', true], ['false', false], ['empty text', ''],
+      ] as const) {
+        test(`warns that ${name} is ignored and the conversation never expires`, () => {
+          oneBot({ new_conversation_after_hours: value })
+          const r = doctor()
+          expect(r.find('WARN', 'conversation')).toEqual([
+            'WARN conversation — test-one: new_conversation_after_hours is not a number above 0, so it is ignored and the conversation never expires',
+          ])
+          expect(r.code).toBe(0)
+        })
+      }
+
+      for (const [name, extra] of [['absent', {}], ['null', { new_conversation_after_hours: null }]] as const) {
+        test(`${name} is not a warning, and says the conversation never expires`, () => {
+          oneBot(extra)
+          const r = doctor()
+          expect(r.find('WARN', 'conversation')).toEqual([])
+          expect(lines(r)).toEqual(['PASS conversation — test-one: a saved conversation never expires'])
+        })
+      }
+
+      for (const hours of [8, 0.5, 1e6]) {
+        test(`${hours} hours is accepted and stated`, () => {
+          oneBot({ new_conversation_after_hours: hours })
+          const r = doctor()
+          expect(r.find('WARN', 'conversation')).toEqual([])
+          expect(lines(r)).toEqual([`PASS conversation — test-one: a saved conversation unused for more than ${hours} hours starts a new one`])
+        })
+      }
+
+      test('each bot is judged on its own, and an invalid name is left to the registry check', () => {
+        writeBots({
+          'test-one': { token: TOKEN, project, new_conversation_after_hours: 'x' },
+          'test-two': { token: TOKEN, project, new_conversation_after_hours: 4 },
+        })
+        const r = doctor()
+        expect(r.find('WARN', 'conversation')).toHaveLength(1)
+        expect(r.find('WARN', 'conversation')[0]).toContain('test-one')
+        expect(r.find('PASS', 'conversation')).toEqual([expect.stringContaining('test-two')])
+      })
     })
 
     describe('the plugins check', () => {

@@ -3487,7 +3487,7 @@ describe('buildStatus', () => {
       .toMatchObject({ plugins: ['remember', 'tools@m'], new_conversation_after_hours: 12 })
     expect(entry({ plugins: 'remember', new_conversation_after_hours: '6' })).toMatchObject({ plugins: null, new_conversation_after_hours: null })
     expect(entry({ plugins: ['a', 7] }).plugins).toBeNull()
-    for (const nonsense of [0, -1, 'soon', null, NaN]) {
+    for (const nonsense of [0, -1, -0, 'soon', null, NaN, Infinity, Number.MAX_VALUE]) {
       expect(entry({ new_conversation_after_hours: nonsense }).new_conversation_after_hours).toBeNull()
     }
     for (const conversation of ['pinned', 'new-on-next-message', 'none'] as const) {
@@ -5430,7 +5430,7 @@ describe('independent review of the slice 2 daemon work', () => {
   // the pin on disk is the removed project's. However the bot gets settled, the status then
   // says what the next launch does, and the owner is told once.
   describe('a project removed from the configuration', () => {
-    const removedMessage = '**Review** went back to its main folder: its project **alpha** is no longer configured. Its conversation there is kept and returns if the project is configured again.'
+    const removedMessage = '**Review** went back to its main folder: its project **alpha** is no longer configured. Its conversation there is kept; add the project again and send **/project alpha** to return to it.'
     let main: string
     let cfg: any
     const arrange = () => {
@@ -5599,7 +5599,7 @@ describe('projects after the review', () => {
   const folder = (name: string) => { const p = join(work, name); mkdirSync(p, { recursive: true }); return p }
   const config = (projects: Record<string, string>): any => ({ token: 't', label: 'After', project: folder('main'), projects })
   const ask = (name: string) => { mkdirSync(join(run(), 'switch'), { recursive: true }); writeFileSync(join(run(), 'switch', name), '') }
-  const removedText = (project: string) => `**After** went back to its main folder: its project **${project}** is no longer configured. Its conversation there is kept and returns if the project is configured again.`
+  const removedText = (project: string) => `**After** went back to its main folder: its project **${project}** is no longer configured. Its conversation there is kept; add the project again and send **/project ${project}** to return to it.`
   const loggedAll = () => {
     const logs = join(process.env.SENTINEL_DIR!, 'logs')
     try { return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('') } catch { return '' }

@@ -42,7 +42,7 @@ import {
 } from 'fs'
 import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { join, resolve } from 'path'
+import { isAbsolute, join, resolve } from 'path'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
 /** SENTINEL_DIR as an absolute path; unset or empty means the default install. */
@@ -101,6 +101,7 @@ interface BotConfig {
   idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
   new_conversation_after_hours?: number  // A wake starts a new conversation when the saved one was last written more than this many hours ago. Omit for never.
   plugins?: string[]  // Plugins the bot's sessions keep besides Discord: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only Discord.
+  projects?: Record<string, string>  // More project folders the bot can work in, one at a time: name to absolute folder. "default" is the bot's `project`.
 }
 
 interface PoolConfig {
@@ -1352,6 +1353,7 @@ export function buildBotSettings(i: {
   approval: boolean
   plugins?: string[] | null  // The bot's own list; null or undefined for no restriction
   installedPlugins?: string[] | null  // What is installed; null when that is not known
+  projectNames?: string[]  // The names a switch can be requested for (projects.txt); none when the bot has no projects
 }): {
   permissions: { allow: string[] }
   hooks: Record<string, unknown[]>
@@ -1379,7 +1381,10 @@ export function buildBotSettings(i: {
   // Byte for byte the commands bot-hook.sh tells the model to run for /sleep and
   // /new, so a bot that asks for permissions does not ask for these.
   const runDir = runDirFor(i.botName, i.sentinelDir)
-  const allow = ['sleep', 'new'].map(name => `Bash(touch '${sq(join(runDir, name))}')`)
+  const allow = [
+    ...['sleep', 'new'].map(name => `Bash(touch '${sq(join(runDir, name))}')`),
+    ...(i.projectNames ?? []).map(name => `Bash(touch '${sq(join(runDir, 'switch', name))}')`),
+  ]
   const settings = { permissions: { allow }, hooks }
 
   // Only ever false: the file may switch a plugin off for this session, and
@@ -1430,13 +1435,71 @@ export function readSessionPin(runDir: string): SessionPin | null {
 }
 
 /** A path as the file system sees it: links resolved, or just made absolute when it is not there. */
+function isDirectory(path: string): boolean {
+  try { return statSync(path).isDirectory() } catch { return false }
+}
+
 function realPath(path: string): string {
   try { return realpathSync(path) } catch { return resolve(path) }
 }
 
-/** Whether a conversation that ran in `pinFolder` belongs to `launchFolder`. A pin without a folder does. */
-export function sameFolder(pinFolder: string | undefined, launchFolder: string): boolean {
-  return !pinFolder || realPath(pinFolder) === realPath(launchFolder)
+/**
+ * Whether a conversation that ran in `pinFolder` belongs to `launchFolder`. A pin
+ * without a folder does, unless `requireFolder`: a named project has only ever
+ * had pins that say where they ran, so one that does not is another project's.
+ */
+export function sameFolder(pinFolder: string | undefined, launchFolder: string, requireFolder = false): boolean {
+  if (!pinFolder) return !requireFolder
+  return realPath(pinFolder) === realPath(launchFolder)
+}
+
+// ── Projects ───────────────────────────────────────────────────────────────────
+/** The rule for a project name, shared with the hook, the approval script and the doctor. */
+export const PROJECT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+
+/**
+ * The valid entries of a bot's `projects`, and one line for each thing ignored.
+ * Values are never shown in the lines: they are folders from a config file.
+ */
+export function parseProjects(value: unknown): { projects: Record<string, string>; problems: string[] } {
+  const projects: Record<string, string> = {}
+  const problems: string[] = []
+  if (value === undefined || value === null) return { projects, problems }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { projects, problems: ['projects: must be an object of names and folders — ignored'] }
+  }
+  for (const [name, folder] of Object.entries(value as Record<string, unknown>)) {
+    if (name === 'default') problems.push('projects: "default" is reserved for the bot\'s own project — ignored')
+    else if (!PROJECT_NAME_RE.test(name)) problems.push(`projects: ${JSON.stringify(name)} is not a valid project name — ignored`)
+    else if (typeof folder !== 'string' || !isAbsolute(folder)) problems.push(`projects: ${JSON.stringify(name)} must be an absolute folder — ignored`)
+    else projects[name] = folder
+  }
+  return { projects, problems }
+}
+
+/** The name in run/<bot>/project: its first line, if it is a name; otherwise `default`. Whether it is configured is resolveProject's business. */
+export function readCurrentProject(botName: string, sentinelDir = SENTINEL_DIR): string {
+  try {
+    const first = readFileSync(join(runDirFor(botName, sentinelDir), 'project'), 'utf8').split('\n')[0].trim()
+    return PROJECT_NAME_RE.test(first) ? first : 'default'
+  } catch {
+    return 'default'
+  }
+}
+
+export interface ResolvedProject {
+  name: string  // `default` or a configured name
+  folder: string
+  named: boolean
+  projects: Record<string, string>  // The valid configured entries
+}
+
+/** Where the bot works now. A name that is no longer configured resolves to the default project. Silent: callers run often. */
+export function resolveProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject {
+  const { projects } = parseProjects(config.projects)
+  const name = readCurrentProject(botName, sentinelDir)
+  if (name !== 'default' && Object.hasOwn(projects, name)) return { name, folder: projects[name], named: true, projects }
+  return { name: 'default', folder: config.project || poolConfig.default_project, named: false, projects }
 }
 
 /**
@@ -1556,8 +1619,9 @@ export function chooseResume(i: {
   reset?: boolean  // The pin file is a reset marker
   sameFolder?: boolean  // The pin's folder is the one this launch runs in (default: yes)
   expired?: boolean  // The conversation is older than the bot's limit
+  namedProject?: boolean  // A project other than the default: its folder holds conversations of the owner's own, so never --continue
 }): ResumeMode {
-  if (!i.pinFileExists) return { kind: i.projectHasSessions ? 'continue' : 'fresh' }
+  if (!i.pinFileExists) return { kind: i.projectHasSessions && !i.namedProject ? 'continue' : 'fresh' }
   if (i.reset) return { kind: 'fresh', why: 'reset' }
   if (!i.pin || !i.transcriptExists) return { kind: 'fresh' }
   if (i.sameFolder === false) return { kind: 'fresh', why: 'folder' }
@@ -1608,6 +1672,7 @@ export interface SpawnWrapperOptions {
   resume: ResumeMode
   settingsPath?: string
   wake?: boolean
+  createProject?: boolean  // Make the folder if it is missing (default). Never for a named project.
 }
 
 /**
@@ -1645,7 +1710,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
   // to a temp name and renamed so the lock monitor never reads a half-written file.
   const lock = sq(o.lockPath)
   lines.push(
-    `mkdir -p '${sq(o.project)}'`,
+    ...(o.createProject === false ? [] : [`mkdir -p '${sq(o.project)}'`]),
     `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
     // The umask stays in the subshell, so claude's own files do not get it.
     `( umask 077; echo $$ > '${lock}.tmp' ) && mv '${lock}.tmp' '${lock}'`,
@@ -1741,8 +1806,15 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   if (plugins && installedPlugins) {
     for (const entry of resolvePlugins(plugins, installedPlugins).unmatched) log(`[${botName}] plugins: ${JSON.stringify(entry)} is not installed`)
   }
+  // The names the hook and the approval script know: default, then what is configured.
+  const { projects, problems } = parseProjects(config.projects)
+  for (const problem of problems) log(`[${botName}] ${problem}`)
+  const configured = Object.keys(projects)
+  writePrivateFile(join(runDir, 'projects.txt'), ['default', ...configured].join('\n') + '\n')
+  ensurePrivateDir(join(runDir, 'switch'))
   const settings = buildBotSettings({
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
+    projectNames: configured.length ? ['default', ...configured] : [],
   })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
@@ -1760,13 +1832,20 @@ export async function spawnSession(
   wake?: WakeMessage,
   options: { installedPluginsPath?: string } = {},  // Where to read the installed plugins from (tests)
 ): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
-  const project = config.project || poolConfig.default_project
   const permissionMode = normalizePermissionMode(config.permission_mode)
   if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
     log(`[${botName}] Unrecognised permission_mode ${JSON.stringify(config.permission_mode)} — using "manual"`)
   }
 
   try {
+    const current = resolveProject(botName, config)
+    const project = current.folder
+    // A named project's folder holds the owner's own work: it is never created.
+    if (current.named && !isDirectory(project)) {
+      log(`[${botName}] Not launching in project ${current.name}: its folder does not exist`)
+      return null
+    }
+
     // A /new request that nothing has honoured yet comes first, whatever the
     // pin says. If it cannot be honoured the launch is still fresh: the owner asked.
     const wantsNew = newRequestExists(botName)
@@ -1781,7 +1860,7 @@ export async function spawnSession(
         : resume.why === 'folder' ? 'fresh (saved conversation belongs to another folder)'
         : resume.why === 'expired' ? `fresh (conversation older than ${config.new_conversation_after_hours} h)`
         : 'fresh'
-      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
+      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}${current.named ? ` · project ${current.name}` : ''}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
       // Written for every launch: the hook of a failed one may have consumed it.
@@ -1798,6 +1877,7 @@ export async function spawnSession(
         resume,
         settingsPath,
         wake: !!wake,
+        createProject: !current.named,
       }), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
@@ -1810,8 +1890,9 @@ export async function spawnSession(
       transcriptExists: !!pin && existsSync(pin.transcriptPath),
       projectHasSessions: hasResumableSession(project),
       reset: isResetMarker(runDir),
-      sameFolder: sameFolder(pin?.cwd, project),
+      sameFolder: sameFolder(pin?.cwd, project, current.named),
       expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), config.new_conversation_after_hours),
+      namedProject: current.named,
     })
     // The pin itself is not resumable now. Moving it aside is what makes the
     // next launch fresh too, if this one dies before its session starts.

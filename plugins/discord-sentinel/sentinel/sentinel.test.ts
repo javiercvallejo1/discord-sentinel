@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
-import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
@@ -45,6 +45,7 @@ import {
   monitorTick,
   newBotState,
   parseIdleCommand,
+  parseProjects,
   validPlugins,
   normalizePermissionMode,
   parseRegistry,
@@ -53,6 +54,7 @@ import {
   projectSessionsDir,
   pruneLogs,
   quitScreen,
+  readCurrentProject,
   readInstalledPluginIds,
   readSessionPin,
   readWhenComplete,
@@ -64,6 +66,7 @@ import {
   resolveClaudeBin,
   sameFolder,
   resolvePlugins,
+  resolveProject,
   runDirFor,
   runPluginSync,
   selfCheckDaemon,
@@ -4243,3 +4246,264 @@ describe('cross-lane review of the 2.1 daemon work', () => {
     rmSync(fake, { force: true })
   }, 30000)
 })
+
+// ── Projects: configuration, state files and the launch ───────────────────────
+describe('parseProjects', () => {
+  test('keeps the entries with a valid name and an absolute folder', () => {
+    expect(parseProjects({ work: '/srv/work', 'a-b_c9': '/x', '0lead': '/y' }))
+      .toEqual({ projects: { work: '/srv/work', 'a-b_c9': '/x', '0lead': '/y' }, problems: [] })
+  })
+
+  test('ignores, with a line each, an invalid name, the reserved one and a folder that is not absolute', () => {
+    const { projects, problems } = parseProjects({
+      work: '/srv/work', Work: '/a', '-x': '/a', 'a b': '/a', ['x'.repeat(33)]: '/a', '': '/a',
+      default: '/a', rel: 'relative/dir', num: 7, nil: null, empty: '',
+    })
+    expect(projects).toEqual({ work: '/srv/work' })
+    expect(problems).toHaveLength(10)
+    expect(problems.join('\n')).toContain('"default" is reserved')
+    expect(problems.every(line => line.startsWith('projects: '))).toBe(true)
+  })
+
+  test('a name is shown JSON-quoted in its line, and a value never', () => {
+    const { problems } = parseProjects({ 'bad\nname': '/a', ok: 'secret-relative-value' })
+    expect(problems).toHaveLength(2)
+    expect(problems[0]).toContain('"bad\\nname"')
+    expect(problems.join()).not.toContain('secret-relative-value')
+  })
+
+  test('ignores a value that is not an object, saying so, but not an absent one', () => {
+    for (const bad of [[], 'work', 7, true]) {
+      const { projects, problems } = parseProjects(bad)
+      expect(projects).toEqual({})
+      expect(problems).toEqual(['projects: must be an object of names and folders — ignored'])
+    }
+    for (const none of [undefined, null]) expect(parseProjects(none)).toEqual({ projects: {}, problems: [] })
+  })
+})
+
+describe('the current project', () => {
+  const rv = `test-cur-${process.pid}`
+  const run = () => runDirFor(rv)
+  const config = { token: 't', label: 'Cur', project: '/srv/default', projects: { work: '/srv/work', play: '/srv/play' } }
+  const say = (text: string) => { mkdirSync(run(), { recursive: true }); writeFileSync(join(run(), 'project'), text) }
+  beforeEach(() => rmSync(run(), { recursive: true, force: true }))
+  afterEach(() => rmSync(run(), { recursive: true, force: true }))
+
+  test('is the default project when nothing is written, or the name is default or empty', () => {
+    for (const text of [null, '', '\n', 'default\n', '  default  ']) {
+      if (text !== null) say(text)
+      expect(resolveProject(rv, config)).toMatchObject({ name: 'default', folder: '/srv/default', named: false })
+    }
+  })
+
+  test('is the named project, read from the first line, with its folder', () => {
+    say('  work \nignored\n')
+    expect(resolveProject(rv, config)).toEqual({
+      name: 'work', folder: '/srv/work', named: true, projects: { work: '/srv/work', play: '/srv/play' },
+    })
+    expect(readCurrentProject(rv)).toBe('work')
+  })
+
+  test('is the default for a name that is not configured, and for text that is not a name', () => {
+    for (const text of ['gone', 'Work', '../x', 'a b', 'x'.repeat(40), 'default/../work']) {
+      say(text)
+      expect(resolveProject(rv, config)).toMatchObject({ name: 'default', named: false })
+    }
+    expect(readCurrentProject(rv)).toBe('default')
+  })
+
+  test('falls back to the default folder of the daemon for a bot with no project of its own', () => {
+    expect(resolveProject(rv, { token: 't', label: 'Cur' }).folder).toBe(resolveProject(rv, { token: 't', label: 'Cur' }).folder)
+    expect(resolveProject(rv, { token: 't', label: 'Cur' }).named).toBe(false)
+  })
+})
+
+describe('chooseResume in a named project', () => {
+  const pin = { sessionId: UUID, transcriptPath: '/t.jsonl', source: 'startup', at: 1 }
+
+  test('never continues: no pin file means fresh, whatever the folder holds', () => {
+    const none = { pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true }
+    expect(chooseResume({ ...none, namedProject: true })).toEqual({ kind: 'fresh' })
+    expect(chooseResume({ ...none, namedProject: false })).toEqual({ kind: 'continue' })
+    expect(chooseResume(none)).toEqual({ kind: 'continue' })
+  })
+
+  test('resumes a pin that is in order', () => {
+    expect(chooseResume({ pinFileExists: true, pin, transcriptExists: true, projectHasSessions: true, namedProject: true }))
+      .toEqual({ kind: 'pinned', sessionId: UUID })
+  })
+})
+
+describe('sameFolder when the pin must say where it ran', () => {
+  test('a pin without a folder matches the default project only', () => {
+    expect(sameFolder(undefined, '/srv/work')).toBe(true)
+    expect(sameFolder(undefined, '/srv/work', true)).toBe(false)
+    expect(sameFolder('/srv/work', '/srv/work', true)).toBe(true)
+    expect(sameFolder('/srv/play', '/srv/work', true)).toBe(false)
+  })
+})
+
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named project', () => {
+  const rv = `test-launch-${process.pid}`
+  const run = () => runDirFor(rv)
+  let dir: string
+  let pid: number | null
+  const allLogs = () => {
+    const logs = join(process.env.SENTINEL_DIR!, 'logs')
+    try { return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('') } catch { return '' }
+  }
+  let logStart = 0
+  const logged = () => allLogs().slice(logStart)
+  const configFor = (extra: object = {}) => ({
+    token: 't', label: 'Launch', project: join(dir, 'default'),
+    projects: { work: join(dir, 'work'), play: join(dir, 'play') }, ...extra,
+  })
+  const choose = (name: string) => { mkdirSync(run(), { recursive: true }); writeFileSync(join(run(), 'project'), `${name}\n`) }
+
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-launch-')))
+    pid = null
+    logStart = allLogs().length
+    mkdirSync(join(dir, 'work'))
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+    rmSync(run(), { recursive: true, force: true })
+  })
+  afterEach(() => {
+    quitAndKill(`claude-${rv}`, pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('starts claude in the project folder, and says which project in the log', async () => {
+    choose('work')
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    await recordedArgs(dir)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'work'))
+    expect(logged()).toMatch(new RegExp(`\\[${rv}\\] Launch: fresh · permission bypass · project work`))
+  }, 20000)
+
+  test('does not say a project for the default one, which keeps creating its folder', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    await recordedArgs(dir)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'default'))
+    expect(logged()).not.toContain(`[${rv}] Launch: fresh · permission bypass · project`)
+  }, 20000)
+
+  test('neither launches nor creates a named project whose folder is gone', async () => {
+    choose('play')
+    const launched = await spawnSession(rv, configFor())
+    expect(launched).toBeNull()
+    expect(existsSync(join(dir, 'play'))).toBe(false)
+    expect(existsSync(join(dir, 'done'))).toBe(false)
+    expect(logged()).toContain(`[${rv}] Not launching in project play: its folder does not exist`)
+  }, 20000)
+
+  test('does not launch in a named project whose folder is a file', async () => {
+    writeFileSync(join(dir, 'play'), 'not a folder')
+    choose('play')
+    expect(await spawnSession(rv, configFor())).toBeNull()
+  }, 20000)
+
+  test('writes projects.txt, privately: default first, then the configured names', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    const file = join(run(), 'projects.txt')
+    expect(readFileSync(file, 'utf8')).toBe('default\nwork\nplay\n')
+    expect(mode(file)).toBe(0o600)
+  }, 20000)
+
+  test('writes only default for a bot with no projects, and ignores an invalid entry', async () => {
+    const launched = await spawnSession(rv, configFor({ projects: { Bad: '/x', work: join(dir, 'work') } }))
+    pid = launched?.pid ?? null
+    expect(readFileSync(join(run(), 'projects.txt'), 'utf8')).toBe('default\nwork\n')
+    expect(logged()).toContain(`[${rv}] projects: "Bad" is not a valid project name — ignored`)
+  }, 20000)
+
+  test('allows the touch of a switch request for every listed name, exactly', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    const allow = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
+    for (const name of ['default', 'work', 'play']) {
+      expect(allow).toContain(`Bash(touch '${join(run(), 'switch', name)}')`)
+    }
+    expect(allow).toHaveLength(5)
+  }, 20000)
+
+  test('creates the switch directory, privately', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    expect(mode(join(run(), 'switch'))).toBe(0o700)
+  }, 20000)
+})
+
+// The two launches differ only in the project; the folder holds a conversation of
+// its own. Runs in a child with a temp HOME, where Claude Code would look for it.
+describe.skipIf(!hasScreen)('a named project never continues the conversation its folder already holds', () => {
+  const rv = `test-nocont-${process.pid}`
+  let dir: string
+  let pid: number | null
+  beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-nocont-'))); pid = null })
+  afterEach(() => { quitAndKill(`claude-${rv}`, pid); rmSync(dir, { recursive: true, force: true }) })
+
+  const launchIn = async (current: string) => {
+    const home = join(dir, 'home')
+    const sentinelDir = join(dir, 'sentinel')
+    const work = join(dir, 'work')
+    const other = join(dir, 'other')
+    for (const folder of [work, other]) {
+      mkdirSync(folder, { recursive: true })
+      mkdirSync(projectSessionsDir(folder, join(home, '.claude')), { recursive: true })
+      writeFileSync(join(projectSessionsDir(folder, join(home, '.claude')), 'earlier.jsonl'), '{}\n')
+    }
+    mkdirSync(runDirFor(rv, sentinelDir), { recursive: true })
+    writeFileSync(join(runDirFor(rv, sentinelDir), 'project'), `${current}\n`)
+    rmSync(join(dir, 'done'), { force: true })
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    writeFileSync(join(dir, 'spawn.ts'), `
+      import { spawnSession } from ${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}
+      const launched = await spawnSession(${JSON.stringify(rv)}, { token: 't', label: 'N', project: ${JSON.stringify(other)}, projects: { work: ${JSON.stringify(work)} } })
+      console.log(JSON.stringify(launched))
+      process.exit(0)
+    `)
+    const child = spawnSync(process.execPath, [join(dir, 'spawn.ts')], {
+      cwd: join(import.meta.dir, '..'),
+      env: { ...process.env, HOME: home, SENTINEL_DIR: sentinelDir, SENTINEL_CLAUDE_BIN: join(dir, 'fake-claude') },
+      timeout: 25000,
+    })
+    const launched = JSON.parse(child.stdout.toString())
+    pid = launched?.pid ?? null
+    return { launched, args: await recordedArgs(dir) }
+  }
+
+  test('the default project does continue it, as before', async () => {
+    const { launched, args } = await launchIn('default')
+    expect(launched.resume).toBe('continue')
+    expect(args).toContain('--continue')
+  }, 40000)
+
+  test('the named project starts fresh', async () => {
+    const { launched, args } = await launchIn('work')
+    expect(launched.resume).toBe('fresh')
+    expect(args).not.toContain('--continue')
+    expect(args).not.toContain('--resume')
+  }, 40000)
+})
+
+describe('buildSpawnWrapper for a named project', () => {
+  test('goes into the folder without creating it', () => {
+    const lines = buildSpawnWrapper(wrapperOptions({ project: '/srv/work', createProject: false })).split('\n')
+    expect(lines.some(l => l.startsWith('mkdir -p'))).toBe(false)
+    expect(lines.some(l => l.startsWith("cd '/srv/work' ||"))).toBe(true)
+  })
+
+  test('still creates the folder of the default project', () => {
+    expect(buildSpawnWrapper(wrapperOptions({ project: '/srv/app' })).split('\n')).toContain("mkdir -p '/srv/app'")
+  })
+})
+

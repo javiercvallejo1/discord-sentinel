@@ -735,14 +735,15 @@ describe('bot-hook.sh contract', () => {
     return { settings, output: spawnSync('bash', ['-c', command], { input: JSON.stringify(input) }).stdout.toString() }
   }
 
-  test('the allowed command is the one the hook tells the model to run for /sleep', () => {
+  // The run directory has a space and an apostrophe in it: both lines must quote it alike.
+  test('the allowed commands are the ones the hook tells the model to run for /sleep and /new', () => {
     const { settings, output } = sessionStart({ source: 'startup' })
-    const told = output.match(/then run exactly: (.*)$/m)![1]
-    const [sleep, fresh] = settings.permissions.allow
-    expect(sleep).toBe(`Bash(${told})`)
-    // /new is allowed the same way: the same quoting, the file next to it.
-    expect(fresh).toBe(sleep.replace(/sleep'\)$/, "new')"))
-    expect(settings.permissions.allow).toHaveLength(2)
+    const told = [...output.matchAll(/then run exactly: (.*)$/gm)].map(match => match[1])
+    expect(told).toEqual([
+      `touch '${join(dir, 'run', 'test-hook', 'sleep').replaceAll("'", "'\\''")}'`,
+      `touch '${join(dir, 'run', 'test-hook', 'new').replaceAll("'", "'\\''")}'`,
+    ])
+    expect(settings.permissions.allow).toEqual(told.map(command => `Bash(${command})`))
   })
 
   test.skipIf(!hasJq)('the session.json the hook writes is read back as the pin', () => {

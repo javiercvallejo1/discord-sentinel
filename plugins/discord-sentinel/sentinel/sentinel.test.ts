@@ -1100,7 +1100,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
-      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true, projectNames: ['default'] }))
+      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true }))
   }, 20000)
 
   describe('what the pin on disk allows', () => {
@@ -4059,14 +4059,27 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       expect(current()).toBe('default')
     })
 
-    test('a launch refused because the project folder is gone says so, not that the message was lost', async () => {
+    test('a wake while the current project folder is gone says so, launches nothing and starts no cooldown', async () => {
       const state = projectsState()
       await handleWake(name, state, say('/project work'), io)
       rmSync(workFolder, { recursive: true })
       replies = []
-      await handleWake(name, state, say('hello'), { ...io, spawn: async () => null })
-      expect(sent).toEqual(['⚠️ **Test Handle** could not switch to **work**: its folder does not exist. It is still working in **work**.'])
-      expect(state.status).toBe('idle')
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      await handleWake(name, state, say('hello again'), io, 1_000_001)
+      const missing = `⚠️ **Test Handle** cannot start: the folder of its project **work** (\`${workFolder}\`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.`
+      expect(replies).toEqual([missing, missing])
+      expect(sent).toEqual([])
+      noWake(state)
+      await handleWake(name, state, say('/project default'), io)  // the way out still works
+      expect(current()).toBe('default')
+    })
+
+    test('a wake with /project <name> <text> is judged by the project it goes to', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work'), io)
+      rmSync(workFolder, { recursive: true })
+      await handleWake(name, state, say('/project default hello'), io)
+      expect(spawned).toHaveLength(1)
     })
 
     test('a request that appears during the launch is left alone by the monitor and by connect until the session is over', async () => {
@@ -5017,13 +5030,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named p
     expect(allow).toHaveLength(5)
   }, 20000)
 
-  test('allows exactly the names in projects.txt, also for a bot with no projects', async () => {
+  test('allows no switch for a bot with no projects, though projects.txt still lists default', async () => {
     const launched = await spawnSession(rv, configFor({ projects: undefined }))
     pid = launched?.pid ?? null
     const listed = readFileSync(join(run(), 'projects.txt'), 'utf8').trim().split('\n')
     const allow = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
     expect(listed).toEqual(['default'])
-    expect(allow.filter((entry: string) => entry.includes('/switch/'))).toEqual(listed.map(n => `Bash(touch '${join(run(), 'switch', n)}')`))
+    expect(allow.filter((entry: string) => entry.includes('/switch/'))).toEqual([])
   }, 20000)
 
   test('creates the switch directory, privately', async () => {

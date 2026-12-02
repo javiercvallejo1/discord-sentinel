@@ -290,6 +290,16 @@ describe('bot-hook.sh session-start', () => {
       expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
     })
 
+    test('REVIEW: a very large run/<bot>/project does not stall session start', () => {
+      writeProjects('alpha\ndefault\n')
+      writeFileSync(join(runDir(), 'project'), 'a'.repeat(30_000_000))  // no newline: `read` takes it byte by byte
+      const started = Date.now()
+      // A real session has a UTF-8 locale, where bash reads a line far more slowly than in the C locale.
+      const out = runHook(['session-start', BOT], startInput('compact'), { env: { LANG: 'en_US.UTF-8' } }).stdout
+      expect(Date.now() - started).toBeLessThan(5000)
+      expect(out).toBe(block(['alpha', 'default'], 'default'))
+    }, 30000)
+
     describe('a projects.txt that cannot be trusted', () => {
       test('lines that are not names are left out, the rest is used', () => {
         writeProjects([
@@ -2680,6 +2690,52 @@ describe('doctor.sh', () => {
         writeBots({ '../x': { token: TOKEN } })
         expect(status().bots['../x']).toMatchObject({ conversation: 'none', plugins: null })
       })
+    })
+
+    describe('REVIEW: the fallback and the daemon say the same about the same files', () => {
+      const alpha = () => { const p = sibling('projects/alpha'); mkdirSync(p, { recursive: true }); return p }
+      const transcript = () => { put(inTarget('t.jsonl'), '{}\n'); return inTarget('t.jsonl') }
+      const conversation = (pin: Record<string, unknown>) => {
+        oneBot({ projects: { alpha: alpha() } })
+        put(inTarget('run/test-one/project'), 'alpha\n')
+        pinFile({ session_id: SESSION_ID, transcript_path: transcript(), ...pin })
+        return status().bots['test-one'].conversation
+      }
+
+      test('REVIEW: a pin made in another folder is not "pinned" in a named project', () => {
+        expect(conversation({ cwd: project })).toBe('new-on-next-message')
+      })
+
+      test('REVIEW: a pin that does not say where it ran is not "pinned" in a named project', () => {
+        expect(conversation({})).toBe('new-on-next-message')
+      })
+
+      test('REVIEW: a pin made in the project folder is "pinned"', () => {
+        expect(conversation({ cwd: alpha() })).toBe('pinned')
+      })
+
+      for (const [name, projects] of [['an empty object', {}], ['only invalid entries', { Bad: '/x', rel: 'x/y' }]] as const) {
+        test(`REVIEW: projects is null for ${name}, as the daemon reports it`, () => {
+          oneBot({ projects })
+          expect(status().bots['test-one'].projects).toBeNull()
+        })
+      }
+
+      test('REVIEW: a token pasted as a project folder is not printed by the projects check', () => {
+        oneBot({ projects: { alpha: TOKEN, beta: SHAPED } })
+        doctor()  // the helper fails the test if the output holds either secret
+      })
+
+      test('REVIEW: a token pasted as a project name is not printed by the projects check', () => {
+        oneBot({ projects: { [TOKEN]: '/x', [SHAPED]: '/y' } })
+        doctor()
+      })
+    })
+
+    test('REVIEW: 1e999 hours is invalid, as the daemon reads it, and the doctor says it is ignored', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","new_conversation_after_hours":1e999}}`)
+      const r = doctor()
+      expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toHaveLength(1)
     })
 
     test('a bot the daemon does not list yet comes from its lock', () => {

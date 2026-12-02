@@ -2757,8 +2757,8 @@ describe('doctor.sh', () => {
             expect(withPin({}, { cwd })).toBe(expected)
           })
         }
-        test('the default project: its folder missing makes the pin a different folder', () => {
-          expect(withPin({ project: sibling('not-there') }, { cwd: sibling('not-there') })).toBe('new-on-next-message')
+        test('the default project: a folder that is missing is made again at launch, so the same path is the same folder', () => {
+          expect(withPin({ project: sibling('not-there') }, { cwd: sibling('not-there') })).toBe('pinned')
         })
         test('without "project" the folder is _config.default_project', () => {
           const main = folderAt('main')
@@ -2793,9 +2793,14 @@ describe('doctor.sh', () => {
           const gone = sibling('folders/gone')
           expect(withPin({ projects: { alpha: gone } }, { cwd: gone }, 'alpha')).toBe('new-on-next-message')
         })
-        test('a current project that is not configured is the default project', () => {
-          expect(withPin({ projects: { beta: folderAt('beta') } }, { cwd: project }, 'alpha')).toBe('pinned')
-          expect(withPin({ projects: { beta: folderAt('beta') } }, { cwd: folderAt('alpha') }, 'alpha')).toBe('new-on-next-message')
+        test('a current project that is not configured is the default project: its parked pin is what is judged', () => {
+          oneBot({ projects: { beta: folderAt('beta') } })
+          put(inTarget('run/test-one/project'), 'alpha\n')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify({ session_id: SESSION_ID, transcript_path: inTarget('t.jsonl'), cwd: project }))
+          put(inTarget('t.jsonl'), '{}\n')
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify({ session_id: SESSION_ID, transcript_path: inTarget('t.jsonl'), cwd: folderAt('alpha') }))
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
         })
         test('a reset marker and a missing transcript still win', () => {
           oneBot({})
@@ -2852,7 +2857,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toHaveLength(1)
     })
 
-    describe('REVIEW: the fallback judges the conversation as the daemon does', () => {
+    describe('the fallback judges the conversation as the daemon does', () => {
       const folder = (name: string) => { const p = sibling(`projects/${name}`); mkdirSync(p, { recursive: true }); return p }
       const transcript = () => { put(inTarget('t.jsonl'), '{}\n'); return inTarget('t.jsonl') }
       const pin = (cwd?: string) => ({ session_id: SESSION_ID, transcript_path: transcript(), ...(cwd === undefined ? {} : { cwd }) })
@@ -2866,35 +2871,164 @@ describe('doctor.sh', () => {
         if (parked !== null) put(inTarget('run/test-one/pins/default.json'), JSON.stringify(parked))
       }
 
-      test('REVIEW: a project that is no longer configured: the parked conversation of default is what the next launch resumes', () => {
+      test('a project that is no longer configured: the parked conversation of default is what the next launch resumes', () => {
         removed(pin(project), pin(folder('alpha')))
         expect(conversation()).toBe('pinned')
       })
 
-      test('REVIEW: a project that is no longer configured, with a reset marker in place: still default\'s parked conversation', () => {
+      test('a project that is no longer configured, with a reset marker in place: still default\'s parked conversation', () => {
         removed(pin(project), { reset: true, at: '2026-12-02T00:00:00.000Z' })
         expect(conversation()).toBe('pinned')
       })
 
-      test('REVIEW: a project that is no longer configured and nothing parked: the next launch has no pin file', () => {
+      test('a project that is no longer configured and nothing parked: the next launch has no pin file', () => {
         removed(null, pin(folder('alpha')))
         expect(conversation()).toBe('none')
       })
 
-      test('REVIEW: a pin made in the default folder is pinned although the folder is gone (the launch makes it again)', () => {
+      test('a pin made in the default folder is pinned although the folder is gone (the launch makes it again)', () => {
         const gone = sibling('projects/gone-default')
         oneBot({ project: gone })
         put(inTarget('run/test-one/session.json'), JSON.stringify(pin(gone)))
         expect(conversation()).toBe('pinned')
       })
 
-      test('REVIEW: a session.json that is a FIFO does not make --status hang', () => {
+      // A FIFO opened for reading waits for a writer. Whatever is stuck on it is let go
+      // by opening it for both reading and writing once, so no process outlives the test.
+      const release = (path: string) => Bun.spawnSync(['bash', '-c', 'exec 3<>"$1"', 'x', path], { timeout: 5000 })
+
+      test('a session.json that is a FIFO does not make --status hang, and is a file that will not be resumed', () => {
         oneBot({ project })
         mkdirSync(inTarget('run/test-one'), { recursive: true })
-        Bun.spawnSync(['mkfifo', inTarget('run/test-one/session.json')])
-        const r = doctor(['--status'])  // the helper gives up after 15 s: a hang shows as no exit code
-        expect(r.code).toBe(0)
+        const fifo = inTarget('run/test-one/session.json')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          const r = doctor(['--status'])  // the helper gives up after 15 s: a hang shows as no exit code
+          expect(r.code).toBe(0)
+          expect(JSON.parse(r.stdout).bots['test-one'].conversation).toBe('new-on-next-message')
+        } finally {
+          release(fifo)
+        }
       }, 30000)
+
+      test('the checks do not hang on a session.json that is a FIFO either', () => {
+        oneBot({ project })
+        mkdirSync(inTarget('run/test-one'), { recursive: true })
+        const fifo = inTarget('run/test-one/session.json')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          const r = doctor()
+          expect(r.code).toBe(0)
+          expect(r.find('WARN', 'pin')).toEqual([expect.stringContaining('not an ordinary file')])
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      test('a lock file that is a FIFO does not make --status hang', () => {
+        oneBot({ project })
+        mkdirSync(inTarget('locks'), { recursive: true })
+        const fifo = inTarget('locks/test-one.lock')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          expect(doctor(['--status']).code).toBe(0)
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      test('a parked pin that is a FIFO does not hang either, and is a pin file that will not be resumed', () => {
+        removed(null, pin(folder('alpha')))
+        mkdirSync(inTarget('run/test-one/pins'), { recursive: true })
+        const fifo = inTarget('run/test-one/pins/default.json')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          const r = doctor(['--status'])
+          expect(r.code).toBe(0)
+          expect(JSON.parse(r.stdout).bots['test-one'].conversation).toBe('new-on-next-message')
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      describe('a current project that is no longer configured: what the next launch resumes is default\'s parked pin', () => {
+        test('a parked pin of another folder is not resumed', () => {
+          removed(pin(folder('elsewhere')), pin(folder('alpha')))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a parked pin with no folder (2.0) is resumed in the default project', () => {
+          removed(pin(), pin(folder('alpha')))
+          expect(conversation()).toBe('pinned')
+        })
+        test('a parked reset marker, an unusable file and a missing transcript are pins that will not be resumed', () => {
+          removed({ reset: true }, pin(folder('alpha')))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/pins/default.json'), '{')
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify({ ...pin(project), transcript_path: sibling('gone.jsonl') }))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a parked pin that is a directory is a pin file that will not be resumed', () => {
+          removed(null, pin(folder('alpha')))
+          mkdirSync(inTarget('run/test-one/pins/default.json'), { recursive: true })
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('session.json is not consulted at all', () => {
+          removed(pin(project), pin(project))
+          rmSync(inTarget('run/test-one/session.json'))
+          expect(conversation()).toBe('pinned')
+        })
+        test('a current project that is still configured is judged by session.json, not by the parked default', () => {
+          oneBot({ project, projects: { alpha: folder('alpha') } })
+          put(inTarget('run/test-one/project'), 'alpha\n')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify(pin(project)))
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(folder('beta'))))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(folder('alpha'))))
+          expect(conversation()).toBe('pinned')
+        })
+        test('the project name "default" and a missing project file are the default project too', () => {
+          oneBot({ project })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(project)))
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify(pin(folder('elsewhere'))))
+          expect(conversation()).toBe('pinned')
+          put(inTarget('run/test-one/project'), 'default\n')
+          expect(conversation()).toBe('pinned')
+        })
+      })
+
+      describe('the default folder is made again at launch, so a missing one still counts', () => {
+        test('the same path written with a trailing slash', () => {
+          const gone = sibling('projects/gone-default')
+          oneBot({ project: gone })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}/`)))
+          expect(conversation()).toBe('pinned')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}//`)))
+          expect(conversation()).toBe('pinned')
+        })
+        test('another path is another folder', () => {
+          const gone = sibling('projects/gone-default')
+          oneBot({ project: gone })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(sibling('projects/gone-other'))))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}x`)))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a folder that exists is compared as a directory, a missing one as text', () => {
+          oneBot({ project: sibling('projects/not-yet') })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(project)))  // an existing directory against a missing one
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a named project with a missing folder is never launched, so nothing is resumed', () => {
+          const gone = sibling('projects/gone-named')
+          oneBot({ projects: { alpha: gone } })
+          put(inTarget('run/test-one/project'), 'alpha\n')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(gone)))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}/`)))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+      })
     })
 
     test('a bot the daemon does not list yet comes from its lock', () => {

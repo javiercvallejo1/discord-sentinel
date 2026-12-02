@@ -8,11 +8,11 @@ Updating from 2.0 needs nothing in `bots.json`: `/update`, and every key below i
 
 ### Added
 
-- `/new`, sent to a bot, starts a new conversation. While the bot is asleep it is answered at once and the bot stays asleep; `/new some text` starts the new conversation with that text. While the bot is awake it answers with a line, ends the session, and tells you when the next message will start a new conversation. The previous conversation is kept on disk and the bot's memory files are untouched.
+- `/new`, sent to a bot, starts a new conversation. While the bot is asleep it is answered at once and the bot stays asleep; `/new some text` starts the new conversation with that text. While the bot is awake it answers with a line, ends the session, and tells you when the next message will start a new conversation, even if the daemon restarts in between; with extra text it asks you to send the text again. Only the command does this, not a request in words. If a new conversation cannot be started, the bot says so (`/new some text` then does not wake it). The previous conversation is kept on disk and the bot's memory files are untouched.
 - `/sleep` sent to a bot that is already asleep is answered ("already asleep") instead of starting a session just to end it.
-- Per-bot `new_conversation_after_hours`: a wake starts a new conversation when the saved one was last written more than that many hours ago. A long-lived conversation grows with every wake, and this keeps it from doing so for ever.
-- Per-bot `plugins`: the plugins a bot's sessions keep, besides the Discord channel plugin. Absent keeps every plugin, as in 2.0; `[]` keeps only Discord. A plugin left out does not load in that bot's sessions, so its hooks do not run there. Matching is exact and case sensitive. Leaving out `remember` turns off memory capture for that bot.
-- `/configure` sets `plugins` (offering the installed plugins) and `new_conversation_after_hours`. `/bots` shows each bot's conversation state and kept plugins.
+- Per-bot `new_conversation_after_hours` (a number; text such as `"8"` is ignored): a wake starts a new conversation when the saved one was last written more than that many hours ago. A long-lived conversation grows with every wake, and this keeps it from doing so for ever.
+- Per-bot `plugins`: the plugins a bot's sessions keep, besides the Discord channel plugin. Absent keeps every plugin, as in 2.0; `[]` keeps only Discord; anything that is not a list of text entries is ignored, and `/doctor` warns. A plugin left out does not load in that bot's sessions, so its hooks do not run there. Matching is exact and case sensitive. Leaving out `remember` turns off memory capture for that bot.
+- `/configure` sets `plugins` (offering the installed plugins) and `new_conversation_after_hours`. `/bots` shows each bot's conversation state (whether the next message resumes the saved conversation or starts a new one) and kept plugins.
 - `/doctor` warns about a `plugins` entry that matches no installed plugin, and notes when `remember` is installed but not kept.
 
 ### Changed

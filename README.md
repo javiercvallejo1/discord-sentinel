@@ -124,8 +124,8 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `timeout_hours` | number | `0` (off) | Ends the session this many hours after it started, busy or not. |
 | `approval_channel` | string | unset (off) | ID of your DM channel with the bot; turns on the [approval hook](#approval-hook). |
 | `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. See the limit below. |
-| `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin. `[]` keeps only Discord. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
-| `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
+| `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin. `[]` keeps only Discord. A value that is not a list of text entries is ignored. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
+| `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago. Text such as `"8"` is ignored. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
 
 The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
 
@@ -153,8 +153,8 @@ Run these inside Claude Code.
 | You send | Bot awake | Bot asleep |
 |---|---|---|
 | `/sleep` | The bot says goodbye and the session ends within a few seconds. | The bot answers that it is already asleep. No session starts. |
-| `/new` | The bot replies with one line and the session ends; asking in words to start a new conversation works too. Once the bot is back to idle, it tells you that your next message starts a new conversation. | The bot tells you at once that your next message starts a new conversation. No session starts. |
-| `/new some text` | Send `/new` first, then your message. | Starts a new conversation with `some text` as its first message, like any other wake. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is reset. |
+| `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation; that holds even if the daemon restarts in between. Only the command does this: if you ask in words, the bot tells you to send `/new`. | The bot tells you at once that your next message starts a new conversation. No session starts. |
+| `/new some text` | The bot says that your next message starts a new conversation and asks you to send the text again, and the session ends. | Starts a new conversation with `some text` as its first message, like any other wake. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is reset. |
 
 The previous conversation is kept on disk and the bot's memory files are untouched.
 
@@ -171,7 +171,7 @@ By default a bot's session loads every plugin you have installed, with their hoo
 | `["remember"]` | Discord, and every installed plugin named `remember`. |
 | `["remember@claude-plugins-official"]` | Discord, and exactly that plugin. |
 
-Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Matching is exact and case sensitive. The Discord channel plugin is always kept, whatever the list says. An entry that matches no installed plugin is ignored, and `/doctor` warns about it. A plugin you install later is left out of that bot until you add it to the list.
+Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Matching is exact and case sensitive. The Discord channel plugin is always kept, whatever the list says. An entry that matches no installed plugin is ignored, and `/doctor` warns about it. If `plugins` is not a list whose entries are all text, the whole setting is ignored and the bot is not limited: the daemon logs it and `/doctor` warns. A plugin you install later is left out of that bot until you add it to the list.
 
 What to know before you use it:
 
@@ -229,6 +229,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | Updated to a version, restarting | Nothing. |
 | **Agent 1** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
 | **Agent 1** is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
+| ⚠️ **Agent 1** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor. | Run `/doctor`. Your `/new` had no effect, and a `/new some text` did not wake the bot. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |

@@ -101,8 +101,20 @@ is_own_control_command() {
   # sleep is the longest of the words.
   expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
   [ ${#command} -le $((${#expected} + 256)) ] || return 1
-  command="${command#"${command%%[![:space:]]*}"}"
-  command="${command%"${command##*[![:space:]]}"}"
+  # Only what the shell skips: space, tab and newline. \r, \f and \v are part of a
+  # word for bash, so a command that has one is a different command.
+  while :; do
+    case "$command" in
+      ' '* | $'\t'* | $'\n'*) command="${command#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$command" in
+      *' ' | *$'\t' | *$'\n') command="${command%?}" ;;
+      *) break ;;
+    esac
+  done
   for word in sleep new; do
     expected="touch $(shell_quote "${dir}/run/${bot}/${word}")"
     if [ "$command" = "$expected" ]; then

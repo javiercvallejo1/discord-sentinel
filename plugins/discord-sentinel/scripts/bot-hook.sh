@@ -90,14 +90,24 @@ session_start() {
 
   if command -v jq >/dev/null 2>&1; then
     source_name="$(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null)"
-    # cwd, when it is a non-empty string, tells the daemon which folder the
-    # conversation belongs to. A pin without it stays valid.
-    pin="$(printf '%s' "$INPUT" | jq -c --arg at "$NOW" '
+    # cwd tells the daemon which folder the conversation belongs to: the folder the
+    # session was launched in. The directory in the input is where the session is
+    # NOW, and the model may have moved into a subfolder before a /compact or
+    # /clear. So, in this order: the launch folder the environment names; the
+    # input's directory, but only at a start (startup, resume); the folder the
+    # existing pin records. Otherwise none: a pin without it stays valid.
+    prev_cwd="$(jq -r '.cwd | strings | select(length > 0)' "${RUN_DIR}/session.json" 2>/dev/null)"
+    pin="$(printf '%s' "$INPUT" | jq -c --arg at "$NOW" --arg launch "${CLAUDE_PROJECT_DIR:-}" --arg prev "$prev_cwd" '
       . as $in
       | select((.session_id | type) == "string" and .session_id != ""
         and (.transcript_path | type) == "string" and .transcript_path != "")
-      | {session_id, transcript_path, source: (.source // ""), at: $at}
-        + (if ($in.cwd | type) == "string" and $in.cwd != "" then {cwd: $in.cwd} else {} end)
+      | ($in.source // "") as $source
+      | (if $launch != "" then $launch
+         elif ($source == "startup" or $source == "resume") and ($in.cwd | type) == "string" and $in.cwd != "" then $in.cwd
+         elif $prev != "" then $prev
+         else null end) as $cwd
+      | {session_id, transcript_path, source: $source, at: $at}
+        + (if $cwd != null then {cwd: $cwd} else {} end)
     ' 2>/dev/null)"
     if [ -n "$pin" ]; then
       printf '%s\n' "$pin" | write_atomic "${RUN_DIR}/session.json"
@@ -119,7 +129,8 @@ session_start() {
 === SESSION INSTRUCTIONS ===
 You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.
 If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
-If the user sends '/new', with or without more text, or asks to start a new conversation: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch $(shell_quote "${RUN_DIR}/new")
+If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch $(shell_quote "${RUN_DIR}/new")
+If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.
 The sentinel ends the session a few seconds later. Do not run anything else after that.
 === END SESSION INSTRUCTIONS ===
 INSTRUCTIONS

@@ -5,6 +5,8 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+// What the hook writes has to be what the daemon reads back.
+import { readSessionPin, sameFolder } from '../sentinel/sentinel.ts'
 
 const BOT = 'test-agent'
 const SESSION_ID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
@@ -31,13 +33,13 @@ afterEach(() => {
   rmSync(outer, { recursive: true, force: true })
 })
 
-function runHook(args: string[], stdin: unknown, opts: { sentinelDir?: string; path?: string } = {}) {
+function runHook(args: string[], stdin: unknown, opts: { sentinelDir?: string; path?: string; env?: Record<string, string> } = {}) {
   const sentinelDir = opts.sentinelDir ?? dir
   const input = typeof stdin === 'string' ? stdin : JSON.stringify(stdin)
   const r = Bun.spawnSync([join(sentinelDir, 'bot-hook.sh'), ...args], {
     stdin: Buffer.from(input),
     // HOME points inside the temp tree: the hook must never need the real one.
-    env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: sentinelDir },
+    env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: sentinelDir, ...opts.env },
     cwd: sentinelDir,
   })
   return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
@@ -69,7 +71,8 @@ function sessionInstructions(sentinelDir = dir): string {
     '=== SESSION INSTRUCTIONS ===',
     `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
-    `If the user sends '/new', with or without more text, or asks to start a new conversation: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
+    `If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
+    'If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.',
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
@@ -113,16 +116,100 @@ describe('bot-hook.sh session-start', () => {
     expect(JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8')).cwd).toBe(odd)
   })
 
-  test('the new-conversation line covers a /new that comes with text', () => {
+  test('the new-conversation line covers a /new that comes with text, and only /new', () => {
     const r = runHook(['session-start', BOT], startInput('resume'))
     const line = r.stdout.split('\n').find(l => l.includes("'/new'"))!
     // The session ends, so the daemon never sees what else was typed: say so.
-    expect(line).toContain("'/new', with or without more text")
+    expect(line.startsWith("If the user sends '/new', with or without more text: ")).toBe(true)
     expect(line).toContain('their next message starts a new conversation')
     expect(line).toContain('ask them to send it again as that next message')
     expect(line.endsWith(`then run exactly: touch '${dir}/run/${BOT}/new'`)).toBe(true)
-    // The /sleep line is unchanged.
+    // Asking in words does not reset: the bot points to the command instead.
+    expect(line).not.toContain('asks')
+    expect(r.stdout).toContain('If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.\n')
+    // Only the /sleep line still accepts a request in words.
     expect(r.stdout).toContain(`If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${dir}/run/${BOT}/sleep'\n`)
+    expect(r.stdout.match(/run exactly: touch/g)).toHaveLength(2)
+  })
+
+  // Claude Code's hook input carries the directory the session is in at that
+  // moment. SessionStart fires again after /compact and /clear, and the model may
+  // have changed into a subfolder by then; the pin it leaves must still be the
+  // bot's conversation the next time the bot wakes in its own project folder.
+  describe('the folder written into the pin is the launch folder', () => {
+    const project = () => join(outer, 'project')
+    const pin = () => JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8'))
+    const launch = (extra: Record<string, string> = {}) =>
+      runHook(['session-start', BOT], { ...startInput('startup'), cwd: project() }, { env: { CLAUDE_PROJECT_DIR: project(), ...extra } })
+    beforeEach(() => mkdirSync(join(project(), 'sub'), { recursive: true }))
+
+    for (const source of ['compact', 'clear', 'resume', 'startup']) {
+      test(`${source} from a subfolder keeps the launch folder when the environment names it`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: join(project(), 'sub') }, { env: { CLAUDE_PROJECT_DIR: project() } })
+        expect(pin().cwd).toBe(project())
+        expect(sameFolder(readSessionPin(runDir())!.cwd, project())).toBe(true)
+      })
+    }
+
+    test('the environment wins over the input, odd characters and all', () => {
+      const odd = `/p/it's "quoted" and has spaces\\and a backslash`
+      runHook(['session-start', BOT], { ...startInput('startup'), cwd: '/elsewhere' }, { env: { CLAUDE_PROJECT_DIR: odd } })
+      expect(pin().cwd).toBe(odd)
+    })
+
+    for (const source of ['startup', 'resume']) {
+      test(`without the environment, a ${source} takes the folder from the input`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: project() })
+        expect(pin().cwd).toBe(project())
+      })
+      test(`an empty environment value is the same as none (${source})`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: project() }, { env: { CLAUDE_PROJECT_DIR: '' } })
+        expect(pin().cwd).toBe(project())
+      })
+    }
+
+    for (const source of ['compact', 'clear']) {
+      test(`without the environment, a ${source} does not trust the input and keeps the folder already pinned`, () => {
+        runHook(['session-start', BOT], { ...startInput('startup'), cwd: project() })
+        runHook(['session-start', BOT], { ...startInput(source), session_id: '1111aaaa-0000-4000-8000-000000000000', cwd: join(project(), 'sub') })
+        expect(pin().cwd).toBe(project())
+        expect(pin().session_id).toBe('1111aaaa-0000-4000-8000-000000000000')  // the pin itself is still current
+      })
+
+      test(`without the environment or a pin to carry over, a ${source} leaves the folder out`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: join(project(), 'sub') })
+        expect(Object.keys(pin()).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+        // A pin without a folder resumes anywhere, as 2.0 pins do.
+        expect(sameFolder(readSessionPin(runDir())!.cwd, project())).toBe(true)
+      })
+
+      for (const [name, body] of [
+        ['a reset marker', '{"reset":true,"at":"2026-12-02T00:00:00Z"}'], ['broken JSON', '{'], ['an empty object', '{}'],
+        ['a cwd that is not text', '{"cwd":5}'], ['an empty cwd', '{"cwd":""}'], ['a list', '[]'],
+      ] as const) {
+        test(`${source} after ${name} leaves the folder out and still writes the pin and ready`, () => {
+          mkdirSync(runDir(), { recursive: true })
+          writeFileSync(join(runDir(), 'session.json'), body)
+          runHook(['session-start', BOT], { ...startInput(source), cwd: join(project(), 'sub') })
+          expect(Object.keys(pin()).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+          expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+        })
+      }
+    }
+
+    test('a pin that cannot be read does not stop the new one from being written', () => {
+      launch()
+      chmodSync(join(runDir(), 'session.json'), 0)
+      runHook(['session-start', BOT], { ...startInput('compact'), session_id: '2222bbbb-0000-4000-8000-000000000000' })
+      chmodSync(join(runDir(), 'session.json'), 0o600)
+      expect(pin().session_id).toBe('2222bbbb-0000-4000-8000-000000000000')
+      expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
+
+    test('without jq the session still reports ready', () => {
+      runHook(['session-start', BOT], startInput('compact'), { path: pathWithoutJq(), env: { CLAUDE_PROJECT_DIR: project() } })
+      expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
   })
 
   test('tells the model how to start a new conversation, with the exact command', () => {
@@ -885,6 +972,24 @@ describe('discord-approve.sh', () => {
       const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
       const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' }, { sentinelDir: odd })
       expect([word, r.code, r.calls]).toEqual([word, 0, []])
+    }
+  })
+
+  // The exemption trims [:space:], which holds \r, \v and \f; bash treats only
+  // space, tab and newline as blanks, so these run as a different command (they
+  // touch a file named "new\r"). Not exact, so not exempt.
+  describe('whitespace the shell does not ignore is not trimmed', () => {
+    for (const [name, wrap] of [
+      ['a trailing carriage return', (c: string) => `${c}\r`],
+      ['a trailing form feed', (c: string) => `${c}\f`],
+      ['a trailing vertical tab', (c: string) => `${c}\v`],
+      ['a leading carriage return', (c: string) => `\r${c}`],
+    ] as const) {
+      test(`${name} is not the exempt command`, () => {
+        const command = wrap(`touch '${dir}/run/test-salesforce/new'`)
+        const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' })
+        expect(sent(r.calls)).toHaveLength(1)
+      })
     }
   })
 
@@ -1704,6 +1809,46 @@ describe('doctor.sh', () => {
       })
     })
 
+    // The fallback says what the next message does, as far as the files tell.
+    describe('the conversation, when only the files are known', () => {
+      const states = (out: any) => out.bots['test-one']
+      const transcript = () => join(outer, 'transcript.jsonl')
+
+      test('a session id that ends in a newline is not a pin', () => {
+        oneBot()
+        writeFileSync(transcript(), '')
+        pinFile({ session_id: `${SESSION_ID}\n`, transcript_path: transcript() })
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+
+      test('a session id with something in front of it is not a pin either', () => {
+        oneBot()
+        writeFileSync(transcript(), '')
+        pinFile({ session_id: `x\n${SESSION_ID}`, transcript_path: transcript() })
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+
+      test('a valid pin whose transcript is gone starts a new conversation, as the pin check says', () => {
+        oneBot()
+        pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'no-such-transcript.jsonl') })
+        expect(doctor().find('WARN', 'pin')[0]).toContain('fresh conversation')
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+
+      test('a valid pin with its transcript is resumed', () => {
+        oneBot()
+        writeFileSync(transcript(), '')
+        pinFile({ session_id: SESSION_ID, transcript_path: transcript() })
+        expect(states(status()).conversation).toBe('pinned')
+      })
+
+      test('a pin file that is a directory is a file that cannot be resumed', () => {
+        oneBot()
+        mkdirSync(inTarget('run/test-one/session.json'), { recursive: true })
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+    })
+
     describe('plugins, conversation and installed plugins', () => {
       const states = (out: any) => out.bots['test-one']
 
@@ -1768,10 +1913,17 @@ describe('doctor.sh', () => {
             expect(states(status()).conversation).toBe('none')
           })
 
-          test('a pin means a pinned conversation', () => {
+          test('a pin with its transcript means a pinned conversation', () => {
             arrange()
-            pinFile({ session_id: SESSION_ID, transcript_path: '/t.jsonl', cwd: '/p' })
+            put(join(outer, 'transcript-1.jsonl'), '')
+            pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'transcript-1.jsonl'), cwd: '/p' })
             expect(states(status()).conversation).toBe('pinned')
+          })
+
+          test('a pin whose transcript is gone means a new conversation on the next message', () => {
+            arrange()
+            pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'gone.jsonl'), cwd: '/p' })
+            expect(states(status()).conversation).toBe('new-on-next-message')
           })
 
           test('a reset marker means a new conversation on the next message', () => {
@@ -1787,17 +1939,17 @@ describe('doctor.sh', () => {
             ['a reset that is not true', { reset: 'true' }],
             ['an array', []],
           ] as const) {
-            test(`${name} is no conversation`, () => {
+            test(`${name} is a pin file that will not be resumed`, () => {
               arrange()
               pinFile(body)
-              expect(states(status()).conversation).toBe('none')
+              expect(states(status()).conversation).toBe('new-on-next-message')
             })
           }
 
-          test('a broken pin file is no conversation', () => {
+          test('a broken pin file is a pin file that will not be resumed', () => {
             arrange()
             put(inTarget('run/test-one/session.json'), '{')
-            expect(states(status()).conversation).toBe('none')
+            expect(states(status()).conversation).toBe('new-on-next-message')
           })
         })
       }

@@ -141,7 +141,7 @@ describe('plugin manifests', () => {
   test('the README quotes the /new and /sleep replies as the daemon sends them', async () => {
     const { renderMessage } = await import('./sentinel/sentinel.ts')
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-    for (const key of ['new_done', 'already_idle']) {
+    for (const key of ['new_done', 'already_idle', 'new_failed']) {
       expect(readme).toContain(renderMessage(key, { label: 'Agent 1' }))
     }
   })

@@ -29,6 +29,7 @@ import {
   claudeLaunchLine,
   connectAndMonitor,
   connectBot,
+  conversationExpired,
   decideTick,
   FAILURE_TYPES,
   handleWake,
@@ -502,6 +503,25 @@ describe('chooseResume with a reset, a folder and an age', () => {
     expect(chooseResume({ ...base, transcriptExists: false })).toEqual({ kind: 'fresh' })
     expect(chooseResume({ ...base, pin: null })).toEqual({ kind: 'fresh' })
     expect(chooseResume({ ...base, pinFileExists: false, pin: null })).toEqual({ kind: 'continue' })
+  })
+})
+
+describe('conversationExpired', () => {
+  const now = Date.parse('2026-12-02T12:00:00Z')
+  const hours = (n: number) => now - n * 3_600_000
+
+  test('is true only when the transcript is older than the limit', () => {
+    expect(conversationExpired(hours(2) - 1, 2, now)).toBe(true)
+    expect(conversationExpired(hours(2), 2, now)).toBe(false)
+    expect(conversationExpired(hours(1), 2, now)).toBe(false)
+    expect(conversationExpired(hours(0.5), 0.25, now)).toBe(true)
+  })
+
+  test('is false without a usable limit', () => {
+    for (const limit of [undefined, null, 0, -1, NaN, Infinity, '', 'soon', {}]) {
+      expect(conversationExpired(hours(1000), limit as any, now)).toBe(false)
+    }
+    expect(conversationExpired(hours(1000), '2' as any, now)).toBe(true)  // hand-edited text
   })
 })
 
@@ -1050,6 +1070,51 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
       expect((await launch())?.resume).toBe('fresh')
       expect(logged()).toContain(`[${WAKE_BOT}] Launch: fresh (saved conversation belongs to another folder)`)
     }, 20000)
+
+    describe('new_conversation_after_hours', () => {
+      const ago = (hours: number) => {
+        const at = new Date(Date.now() - hours * 3_600_000)
+        utimesSync(transcript(), at, at)
+      }
+      const launchWith = async (hours: unknown) => {
+        const launched = await spawnSession(WAKE_BOT, config({ new_conversation_after_hours: hours }))
+        pid = launched?.pid ?? null
+        return launched
+      }
+      const previous = () => join(run(), 'session.json.previous')
+
+      test('starts a new conversation when the saved one is older, keeping the old one', async () => {
+        pinWith({})
+        ago(3)
+        const pinned = readFileSync(join(run(), 'session.json'), 'utf8')
+        expect((await launchWith(2))?.resume).toBe('fresh')
+        const args = await recordedArgs(dir)
+        expect(args).not.toContain('--resume')
+        expect(args).not.toContain('--continue')
+        expect(logged()).toContain(`[${WAKE_BOT}] Launch: fresh (conversation older than 2 h)`)
+        expect(readFileSync(previous(), 'utf8')).toBe(pinned)
+      }, 20000)
+
+      test('resumes a conversation that is within the limit, and ignores a limit that makes no sense', async () => {
+        pinWith({})
+        ago(1)
+        expect((await launchWith(2))?.resume).toBe('pinned')
+        for (const nonsense of [0, -5, 'x', null, undefined]) {
+          quitScreen(`claude-${WAKE_BOT}`)
+          ago(500)
+          expect((await launchWith(nonsense))?.resume).toBe('pinned')
+        }
+        expect(existsSync(previous())).toBe(false)
+      }, 60000)
+
+      test('gives another reason precedence, and resets nothing for it', async () => {
+        pinWith({ cwd: join(dir, 'elsewhere') })
+        ago(3)
+        expect((await launchWith(2))?.resume).toBe('fresh')
+        expect(logged()).toContain(`[${WAKE_BOT}] Launch: fresh (saved conversation belongs to another folder)`)
+        expect(existsSync(previous())).toBe(false)
+      }, 20000)
+    })
 
     test('resumes a conversation of the same folder, or one that records no folder', async () => {
       mkdirSync(project, { recursive: true })

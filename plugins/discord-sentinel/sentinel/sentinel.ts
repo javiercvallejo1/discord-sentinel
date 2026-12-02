@@ -1424,6 +1424,16 @@ export function sameFolder(pinFolder: string | undefined, launchFolder: string):
   return !pinFolder || realPath(pinFolder) === realPath(launchFolder)
 }
 
+/**
+ * Whether a conversation last written at `transcriptMtime` is older than the
+ * bot's `new_conversation_after_hours`. No usable limit (absent, not a number
+ * above zero) means never. bots.json is edited by hand, so text is read as a number.
+ */
+export function conversationExpired(transcriptMtime: number, hours: unknown, now = Date.now()): boolean {
+  const limit = typeof hours === 'number' ? hours : typeof hours === 'string' && hours.trim() ? Number(hours) : NaN
+  return Number.isFinite(limit) && limit > 0 && now - transcriptMtime > limit * 3_600_000
+}
+
 /** What session.json says about the conversation: a saved one, a reset, or nothing usable. */
 export type ConversationState = 'pinned' | 'new-on-next-message' | 'none'
 
@@ -1717,7 +1727,11 @@ export async function spawnSession(
       projectHasSessions: hasResumableSession(project),
       reset: isResetMarker(runDir),
       sameFolder: sameFolder(pin?.cwd, project),
+      expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), config.new_conversation_after_hours),
     })
+    // The pin itself is not resumable now. Moving it aside is what makes the
+    // next launch fresh too, if this one dies before its session starts.
+    if (resume.kind === 'fresh' && resume.why === 'expired') resetConversation(botName)
 
     let launched = resume
     let pid = await launch(launched)

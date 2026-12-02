@@ -279,6 +279,7 @@ export const MESSAGES: Record<string, string> = {
   project_list: '**{label}** is working in **{project}** (`{path}`). Projects: {names}. Send **/project <name>** to switch.',
   project_unknown: '**{label}** has no project named **{name}**. Projects: {names}.',
   project_none: '**{label}** has one project folder, `{path}`. More can be added with /configure.',
+  project_missing: '⚠️ **{label}** cannot start: the folder of its project **{project}** (`{path}`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.',
   project_failed: '⚠️ **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
@@ -1994,7 +1995,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   ensurePrivateDir(join(runDir, 'switch'))
   const settings = buildBotSettings({
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
-    projectNames: listed,  // The same list as the file: the hook prints a switch command for each of these
+    projectNames: configured.length ? listed : [],  // The hook prints a switch command for each name only when the bot has projects
   })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
@@ -2324,6 +2325,12 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     }
   }
 
+  // A named project whose folder is gone is never launched, and that starts no cooldown.
+  if (!switchTo) {
+    const here = resolveProject(botName, state.config)
+    if (here.named && !isDirectory(here.folder)) return answer('project_missing', { project: here.name, path: here.folder })
+  }
+
   if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
     if (state.cooldownAnswered) return
     state.cooldownAnswered = true
@@ -2383,16 +2390,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // The bot may have been removed from bots.json during the spawn: a client for
   // it would belong to nobody.
   if (!io.isRegistered(botName, state)) return
-  // A named project whose folder is gone is never launched: that is not a lost message.
-  const where = resolveProject(botName, state.config)
-  if (where.named && !isDirectory(where.folder)) {
-    notifyBot(botName, state, 'project_failed', io, {
-      urgent: true,
-      vars: { project: where.name, reason: SWITCH_FAILED_REASONS.folder, current: where.name },
-    })
-  } else {
-    notifyBot(botName, state, 'wake_lost', io)
-  }
+  notifyBot(botName, state, 'wake_lost', io)
   if (!state.client) {
     log(`[${botName}] Spawn failed — reclaiming gateway`)
     await io.connect(botName, state)

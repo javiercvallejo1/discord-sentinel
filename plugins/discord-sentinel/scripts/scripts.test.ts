@@ -5,6 +5,10 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+// Review of slice 1 by the daemon lane: where a script and the daemon have to agree.
+import {
+  buildStatus, conversationState, newBotState, readSessionPin, resolvePlugins, sameFolder,
+} from '../sentinel/sentinel.ts'
 
 const BOT = 'test-agent'
 const SESSION_ID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
@@ -124,6 +128,20 @@ describe('bot-hook.sh session-start', () => {
     // The /sleep line is unchanged.
     expect(r.stdout).toContain(`If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${dir}/run/${BOT}/sleep'\n`)
   })
+
+  // Claude Code's hook input carries the directory the session is in at that
+  // moment. SessionStart fires again after /compact and /clear, and the model may
+  // have changed into a subfolder by then; the pin it leaves must still be the
+  // bot's conversation the next time the bot wakes in its own project folder.
+  for (const source of ['compact', 'clear']) {
+    test(`REVIEW: a ${source} from a subfolder leaves a pin that the project folder resumes`, () => {
+      const project = join(outer, 'project')
+      mkdirSync(join(project, 'sub'), { recursive: true })
+      runHook(['session-start', BOT], { ...startInput(source), cwd: join(project, 'sub') })
+      const pin = readSessionPin(runDir())!
+      expect(sameFolder(pin.cwd, project)).toBe(true)
+    })
+  }
 
   test('tells the model how to start a new conversation, with the exact command', () => {
     const r = runHook(['session-start', BOT], startInput('resume'))
@@ -885,6 +903,24 @@ describe('discord-approve.sh', () => {
       const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
       const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' }, { sentinelDir: odd })
       expect([word, r.code, r.calls]).toEqual([word, 0, []])
+    }
+  })
+
+  // The exemption trims [:space:], which holds \r, \v and \f; bash treats only
+  // space, tab and newline as blanks, so these run as a different command (they
+  // touch a file named "new\r"). Not exact, so not exempt.
+  describe('REVIEW: whitespace the shell does not ignore', () => {
+    for (const [name, wrap] of [
+      ['a trailing carriage return', (c: string) => `${c}\r`],
+      ['a trailing form feed', (c: string) => `${c}\f`],
+      ['a trailing vertical tab', (c: string) => `${c}\v`],
+      ['a leading carriage return', (c: string) => `\r${c}`],
+    ] as const) {
+      test(`${name} is not the exempt command`, () => {
+        const command = wrap(`touch '${dir}/run/test-salesforce/new'`)
+        const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' })
+        expect(sent(r.calls)).toHaveLength(1)
+      })
     }
   })
 
@@ -1701,6 +1737,48 @@ describe('doctor.sh', () => {
             personality: true, status: 'active', session,
           },
         },
+      })
+    })
+
+    // Where doctor and the daemon read the same files, they have to give the same answer.
+    describe('REVIEW: doctor and the daemon agree', () => {
+      const states = (out: any) => out.bots['test-one']
+      const daemonSays = (config: Record<string, unknown>) =>
+        buildStatus({
+          version: 'x', pid: 1, startedAt: 0, now: 0, defaultProject: '/p',
+          bots: new Map([['test-one', newBotState({ token: TOKEN, label: 'One', ...config } as any)]]),
+          conversationOf: () => 'none',
+        }).bots['test-one']
+
+      test('a plugins list with an entry that is not text', () => {
+        const entries = ['tools', 7]
+        installedIds('tools@m', 'other@m')
+        oneBot({ plugins: entries })
+        // The daemon restricts the bot to "tools" and drops the other plugins.
+        const daemonRestricts = resolvePlugins(entries, ['discord@claude-plugins-official', 'tools@m', 'other@m']).disabled.length > 0
+        const doctorRestricts = !doctor().find('WARN', 'plugins').some(l => l.includes('not a list'))
+        expect(doctorRestricts).toBe(daemonRestricts)
+        expect(states(status()).plugins).toEqual(daemonSays({ plugins: entries }).plugins)
+      })
+
+      test('a number written as text for new_conversation_after_hours', () => {
+        oneBot({ new_conversation_after_hours: '6' })
+        expect(states(status()).new_conversation_after_hours).toBe(daemonSays({ new_conversation_after_hours: '6' }).new_conversation_after_hours)
+      })
+
+      test('a session id that ends in a newline', () => {
+        oneBot()
+        pinFile({ session_id: `${SESSION_ID}\n`, transcript_path: '/t.jsonl' })
+        expect(states(status()).conversation).toBe(conversationState(inTarget('run/test-one')))
+      })
+
+      // The next launch does not resume a conversation whose transcript is gone,
+      // yet both say "pinned". doctor's own pin check says the next session is fresh.
+      test('a pin whose transcript is gone is not a conversation the next message continues', () => {
+        oneBot()
+        pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'no-such-transcript.jsonl') })
+        expect(doctor().find('WARN', 'pin')[0]).toContain('fresh conversation')
+        expect(states(status()).conversation).not.toBe('pinned')
       })
     })
 

@@ -88,8 +88,25 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# True when $2 is a line of the file $1, a name that is allowed to become a command,
+# and the file is one this script can trust to say so. The daemon writes the file,
+# but its content is treated as hostile: only an ordinary readable file, of a size
+# that holds no cut name and with no NUL byte, and only an exact whole line.
+is_listed_project() {
+  local LC_ALL=C
+  local list="$1" name="$2" bytes
+  local re='^[a-z0-9][a-z0-9_-]{0,31}$'
+  [[ "$name" =~ $re ]] || return 1
+  [ -f "$list" ] && [ -r "$list" ] || return 1
+  bytes="$(wc -c <"$list" 2>/dev/null)" || return 1
+  [ "$((bytes))" -le 65536 ] || return 1
+  [ "$(tr -d '\0' <"$list" 2>/dev/null | wc -c)" -eq "$((bytes))" ] || return 1
+  grep -qxF -- "$name" "$list" 2>/dev/null
+}
+
 # True only if $1, without surrounding whitespace, is one of this bot's control
-# commands: touch '<sentinel dir>/run/<bot>/sleep' or '.../new'.
+# commands: touch '<sentinel dir>/run/<bot>/sleep' or '.../new', or
+# '.../switch/<name>' for a project the bot lists in run/<bot>/projects.txt.
 is_own_control_command() {
   local LC_ALL=C
   local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
@@ -121,7 +138,20 @@ is_own_control_command() {
       return 0
     fi
   done
-  return 1
+
+  # The command has to be the prefix a switch command has for this bot, then a
+  # name, then the closing quote: cut that apart, and rebuild it to compare.
+  local probe prefix name
+  probe="touch $(shell_quote "${dir}/run/${bot}/switch/x")"
+  prefix="${probe%"x'"}"
+  case "$command" in
+    "$prefix"*"'") ;;
+    *) return 1 ;;
+  esac
+  name="${command#"$prefix"}"
+  name="${name%"'"}"
+  is_listed_project "${dir}/run/${bot}/projects.txt" "$name" || return 1
+  [ "$command" = "${prefix}${name}'" ]
 }
 
 # ── Define which tools need approval ────────────────────────────────────────

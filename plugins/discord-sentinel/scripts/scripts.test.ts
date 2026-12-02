@@ -1160,6 +1160,213 @@ describe('discord-approve.sh', () => {
     }
   })
 
+  // run/<bot>/projects.txt is written by the daemon, but its content is not trusted:
+  // a name is exempt only when it is a clean line of that file AND a valid name.
+  describe('the switch command is exempt only for a project the bot lists', () => {
+    const BOTN = 'test-salesforce'  // "force" makes every command that is not exempt a request
+    const asBot = { DISCORD_BOT_NAME: BOTN }
+    const runBot = () => join(dir, 'run', BOTN)
+    const listFile = () => join(runBot(), 'projects.txt')
+    const writeList = (text: string | Buffer) => {
+      mkdirSync(runBot(), { recursive: true })
+      writeFileSync(listFile(), text)
+    }
+    const switchCommand = (name: string, base = dir, bot = BOTN) => `touch '${base}/run/${bot}/switch/${name}'`
+    const outcome = (command: string, env: Record<string, string> = asBot, opts: { sentinelDir?: string } = {}) => {
+      const r = runApprove(bash(command), env, opts)
+      return { code: r.code, requests: sent(r.calls).length }
+    }
+    const passes = (command: string) => expect(outcome(command)).toEqual({ code: 0, requests: 0 })
+    const asks = (command: string) => expect(outcome(command)).toEqual({ code: 0, requests: 1 })
+
+    beforeEach(() => writeList('alpha\nbeta\ndefault\n'))
+
+    for (const name of ['alpha', 'beta', 'default']) {
+      test(`passes for the listed project ${name}, exactly or with space, tab and newline around it`, () => {
+        passes(switchCommand(name))
+        passes(`  \t${switchCommand(name)} \n\n`)
+      })
+    }
+
+    test('does not pass for a name that is not listed', () => {
+      asks(switchCommand('gamma'))
+    })
+
+    for (const [name, wrap] of [
+      ['a prefix of a listed name', () => switchCommand('alph')],
+      ['a listed name with something after it', () => switchCommand('alphabet')],
+      ['an upper case spelling', () => switchCommand('Alpha')],
+      ['a second path part', () => switchCommand('alpha/x')],
+      ['a path that leads back', () => switchCommand('alpha/../beta')],
+      ['a double slash', () => `touch '${dir}/run/${BOTN}/switch//alpha'`],
+      ['a dot part', () => `touch '${dir}/run/${BOTN}/switch/./alpha'`],
+      ['a trailing slash', () => switchCommand('alpha/')],
+      ['no name', () => switchCommand('')],
+      ['a name followed by a second file', () => `${switchCommand('alpha')} '${dir}/x'`],
+      ['a name followed by a command', () => `${switchCommand('alpha')}; true`],
+      ['a command before it', () => `true; ${switchCommand('alpha')}`],
+      ['two requests in one command', () => `${switchCommand('alpha')} ${switchCommand('beta').slice(6)}`],
+      ['rm', () => switchCommand('alpha').replace('touch', 'rm')],
+      ['the file made through tee', () => `tee '${dir}/run/${BOTN}/switch/alpha'`],
+      ['another bot', () => switchCommand('alpha', dir, 'test-force-other')],
+      ['another install', () => switchCommand('alpha', join(outer, 'elsewhere'))],
+      ['a carriage return after it', () => `${switchCommand('alpha')}\r`],
+      ['a form feed before it', () => `\f${switchCommand('alpha')}`],
+      ['the quote left open', () => `touch '${dir}/run/${BOTN}/switch/alpha`],
+      ['a glob', () => switchCommand('*')],
+      ['braces', () => switchCommand('{alpha,beta}')],
+      ['a substitution', () => switchCommand('$(id)')],
+    ] as const) {
+      test(`does not pass for ${name}`, () => {
+        asks(wrap())
+      })
+    }
+
+    describe('names the file lists that are not valid names', () => {
+      const bad = ['Alpha', 'a b', 'a;b', '-x', '_x', 'x'.repeat(33), '../x', '..', '.', 'a.b', 'ünï']
+      for (const name of bad) {
+        test(`${JSON.stringify(name)} stays a request even when listed`, () => {
+          writeList(`${name}\nalpha\n`)
+          asks(switchCommand(name))
+          passes(switchCommand('alpha'))
+        })
+      }
+
+      test('a name of 32 characters passes, 33 does not', () => {
+        writeList(`${'a'.repeat(32)}\n${'b'.repeat(33)}\n`)
+        passes(switchCommand('a'.repeat(32)))
+        asks(switchCommand('b'.repeat(33)))
+      })
+
+      test('a line that holds a path, a quote or a command exempts nothing but the listed names', () => {
+        writeList(`/etc/passwd\nalpha' x\n$(touch pwned)\n'; rm -rf /\nalpha\n`)
+        passes(switchCommand('alpha'))
+        asks(switchCommand("alpha' x"))
+        asks(`touch '${dir}/run/${BOTN}/switch/alpha' x`)
+        expect(existsSync(join(dir, 'pwned'))).toBe(false)
+      })
+
+      test('CRLF lines do not match: the exact line is "alpha\\r"', () => {
+        writeList('alpha\r\nbeta\r\n')
+        asks(switchCommand('alpha'))
+        asks(switchCommand('beta'))
+      })
+
+      test('blank lines, and lines of blanks, list nothing', () => {
+        writeList('\n \n\t\nalpha\n')
+        asks(switchCommand(' '))
+        asks(switchCommand(''))
+        passes(switchCommand('alpha'))
+      })
+
+      test('a name that is only a part of a listed line does not pass', () => {
+        writeList('alpha beta\nalpha-beta\n')
+        asks(switchCommand('alpha'))
+        asks(switchCommand('beta'))
+        passes(switchCommand('alpha-beta'))
+      })
+
+      test('a very long line does not make anything pass', () => {
+        writeList(`alpha${'x'.repeat(60_000)}\nbeta\n`)  // a long line, in a file small enough to be read
+        asks(switchCommand('alpha'))
+        passes(switchCommand('beta'))
+      })
+
+      test('a file with a final line that has no newline is read', () => {
+        writeList('alpha\nbeta')
+        passes(switchCommand('beta'))
+      })
+    })
+
+    describe('a projects.txt that is missing or cannot be used exempts nothing', () => {
+      test('missing', () => {
+        rmSync(listFile())
+        asks(switchCommand('alpha'))
+        asks(switchCommand('default'))
+      })
+      test('a directory', () => {
+        rmSync(listFile())
+        mkdirSync(listFile())
+        asks(switchCommand('alpha'))
+      })
+      test('unreadable', () => {
+        chmodSync(listFile(), 0)
+        asks(switchCommand('alpha'))
+        chmodSync(listFile(), 0o600)
+      })
+      test('a FIFO: no hang, no exemption', () => {
+        rmSync(listFile())
+        Bun.spawnSync(['mkfifo', listFile()])
+        asks(switchCommand('alpha'))
+      })
+      test('over 64 KiB, even when the name is in it (a cut could make a different name)', () => {
+        writeList(`alpha\n${'x\n'.repeat(40_000)}`)
+        asks(switchCommand('alpha'))
+      })
+      test('a NUL byte anywhere', () => {
+        writeList(Buffer.from('alpha\n\0\nbeta\n', 'latin1'))
+        asks(switchCommand('alpha'))
+        asks(switchCommand('beta'))
+      })
+      test('a symlink to a file elsewhere is a file like any other; to a directory it is not', () => {
+        rmSync(listFile())
+        mkdirSync(join(outer, 'a-directory'))
+        symlinkSync(join(outer, 'a-directory'), listFile())
+        asks(switchCommand('alpha'))
+      })
+    })
+
+    test('the list is read at the time of the call', () => {
+      passes(switchCommand('beta'))
+      writeList('alpha\n')
+      asks(switchCommand('beta'))
+      passes(switchCommand('alpha'))
+    })
+
+    test('the list of another bot is not used', () => {
+      mkdirSync(join(dir, 'run', 'test-force-other'), { recursive: true })
+      writeFileSync(join(dir, 'run', 'test-force-other', 'projects.txt'), 'gamma\n')
+      asks(switchCommand('gamma'))
+      asks(switchCommand('gamma', dir, 'test-force-other'))
+    })
+
+    for (const [name, env] of [['unset', {}], ['invalid', { DISCORD_BOT_NAME: '../run/test-salesforce' }]] as const) {
+      test(`nothing passes when DISCORD_BOT_NAME is ${name}`, () => {
+        expect(outcome(switchCommand('alpha'), env as Record<string, string>).requests).toBe(1)
+      })
+    }
+
+    test('sleep and new still pass, and the three do not leak into each other', () => {
+      passes(`touch '${dir}/run/${BOTN}/sleep'`)
+      passes(`touch '${dir}/run/${BOTN}/new'`)
+      asks(`touch '${dir}/run/${BOTN}/switch'`)
+      asks(`touch '${dir}/run/${BOTN}/projects.txt'`)
+    })
+
+    test('matches what bot-hook.sh prints, in a directory with an apostrophe and a keyword', () => {
+      const odd = join(outer, "o'brien force")
+      deployHook(odd)
+      mkdirSync(join(odd, 'run', BOTN), { recursive: true })
+      writeFileSync(join(odd, 'run', BOTN, 'projects.txt'), 'alpha\ndefault\n')
+      const printed = runHook(['session-start', BOTN], startInput('compact'), { sentinelDir: odd }).stdout
+      for (const name of ['alpha', 'default']) {
+        const command = [...printed.matchAll(/run exactly: (touch .*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/switch/${name}'`))!
+        expect(command).toBeDefined()
+        const r = runApprove(bash(command), asBot, { sentinelDir: odd })
+        expect([name, r.code, r.calls]).toEqual([name, 0, []])
+      }
+    })
+
+    test('a directory with many apostrophes still gets its commands through', () => {
+      const odd = join(outer, "q'".repeat(120) + 'dir')
+      deployHook(odd)
+      mkdirSync(join(odd, 'run', BOTN), { recursive: true })
+      writeFileSync(join(odd, 'run', BOTN, 'projects.txt'), 'alpha\n')
+      const printed = runHook(['session-start', BOTN], startInput('compact'), { sentinelDir: odd }).stdout
+      expect(printed).toContain('Projects: alpha')
+    })
+  })
+
   describe('the exempt commands are exact strings', () => {
     const BOTNAME = 'test-salesforce'
     const asBot = { DISCORD_BOT_NAME: BOTNAME }

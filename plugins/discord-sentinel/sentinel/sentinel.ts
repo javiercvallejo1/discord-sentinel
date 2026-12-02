@@ -273,6 +273,7 @@ export const MESSAGES: Record<string, string> = {
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
   already_idle: '**{label}** is already asleep. Send any message to wake it.',
+  new_failed: '⚠️ **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
   failure_exited: '⚠️ **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.',
@@ -1013,7 +1014,7 @@ export function buildStatus(i: {
       model: config.model || null,
       effort: config.effort || null,
       permission_mode: normalizePermissionMode(config.permission_mode),
-      plugins: Array.isArray(config.plugins) ? config.plugins.filter(entry => typeof entry === 'string') : null,
+      plugins: validPlugins(config.plugins),
       new_conversation_after_hours: conversationLimit(config.new_conversation_after_hours),
       conversation: (i.conversationOf ?? (botName => conversationState(runDirFor(botName))))(name),
       session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
@@ -1306,6 +1307,11 @@ export const FAILURE_TYPES = [
   'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown',
 ] as const
 
+/** A bot's `plugins`: the list, only if every entry is text. Anything else limits nothing. */
+export function validPlugins(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every(entry => typeof entry === 'string') ? value : null
+}
+
 /** The plugin that carries the Discord channel: a bot session always keeps it. */
 const DISCORD_PLUGIN_ID = 'discord@claude-plugins-official'
 
@@ -1433,18 +1439,17 @@ export function sameFolder(pinFolder: string | undefined, launchFolder: string):
 
 /**
  * Whether a conversation last written at `transcriptMtime` is older than the
- * bot's `new_conversation_after_hours`. No usable limit (absent, not a number
- * above zero) means never. bots.json is edited by hand, so text is read as a number.
+ * bot's `new_conversation_after_hours`. No usable limit (not a number above
+ * zero) means never.
  */
 export function conversationExpired(transcriptMtime: number, hours: unknown, now = Date.now()): boolean {
   const limit = conversationLimit(hours)
   return limit !== null && now - transcriptMtime > limit * 3_600_000
 }
 
-/** A bot's new_conversation_after_hours as a number above zero, or null for never. */
+/** A bot's new_conversation_after_hours when it is a finite number above zero; null (never) otherwise. */
 function conversationLimit(hours: unknown): number | null {
-  const limit = typeof hours === 'number' ? hours : typeof hours === 'string' && hours.trim() ? Number(hours) : NaN
-  return Number.isFinite(limit) && limit > 0 ? limit : null
+  return typeof hours === 'number' && Number.isFinite(hours) && hours > 0 ? hours : null
 }
 
 /** What session.json says about the conversation: a saved one, a reset, or nothing usable. */
@@ -1472,12 +1477,49 @@ export function conversationState(runDir: string): ConversationState {
 export function resetConversation(botName: string, sentinelDir = SENTINEL_DIR) {
   const runDir = runDirFor(botName, sentinelDir)
   const pin = join(runDir, 'session.json')
+  const previous = join(runDir, 'session.json.previous')
   ensurePrivateDir(join(sentinelDir, 'run'))
   ensurePrivateDir(runDir)
   if (isResetMarker(runDir)) return
-  if (existsSync(pin)) renameSync(pin, join(runDir, 'session.json.previous'))
-  writePrivateFile(pin, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n')
+
+  // The bot is never left without a session.json: if cp or mv fails, the pin
+  // stays, and the next launch could not take the conversation just left by way
+  // of --continue. The marker only replaces the pin, in one rename, at the end.
+  const markerTemp = `${pin}.tmp-${process.pid}`
+  const previousTemp = `${previous}.tmp-${process.pid}`
+  try {
+    writeFileSync(markerTemp, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n', { mode: 0o600 })
+    chmodSync(markerTemp, 0o600)
+    if (existsSync(pin)) {
+      copyFileSync(pin, previousTemp)
+      renameSync(previousTemp, previous)
+    }
+    renameSync(markerTemp, pin)
+  } catch (err) {
+    for (const leftover of [markerTemp, previousTemp]) {
+      try { rmSync(leftover, { force: true }) } catch {}
+    }
+    throw err
+  }
 }
+
+/**
+ * Carry out a `new` request: reset the conversation and remove the request,
+ * whatever happens, so that it is answered once. False when the reset failed.
+ */
+function honourNewRequest(botName: string): boolean {
+  try {
+    resetConversation(botName)
+    return true
+  } catch (err: any) {
+    log(`[${botName}] Could not start a new conversation: ${err.message}`)
+    return false
+  } finally {
+    try { rmSync(join(runDirFor(botName), 'new'), { force: true }) } catch {}
+  }
+}
+
+const newRequestExists = (botName: string) => existsSync(join(runDirFor(botName), 'new'))
 
 /**
  * Which conversation the next session picks up. Once a bot has a pin file,
@@ -1664,16 +1706,19 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'new', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
   const settingsPath = join(runDir, 'settings.json')
-  const plugins = Array.isArray(config.plugins) ? config.plugins : null
+  const plugins = validPlugins(config.plugins)
+  if (!plugins && config.plugins !== undefined && config.plugins !== null) {
+    log(`[${botName}] plugins: must be a list of names — not limiting plugins`)
+  }
   const installedPlugins = plugins ? readInstalledPluginIds(installedPluginsPath) : null
   if (plugins && !installedPlugins) log(`[${botName}] plugins: installed_plugins.json cannot be read — not limiting plugins`)
   if (plugins && installedPlugins) {
-    for (const entry of resolvePlugins(plugins, installedPlugins).unmatched) log(`[${botName}] plugins: '${entry}' is not installed`)
+    for (const entry of resolvePlugins(plugins, installedPlugins).unmatched) log(`[${botName}] plugins: ${JSON.stringify(entry)} is not installed`)
   }
   const settings = buildBotSettings({
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
@@ -1701,6 +1746,11 @@ export async function spawnSession(
   }
 
   try {
+    // A /new request that nothing has honoured yet comes first, whatever the
+    // pin says. If it cannot be honoured the launch is still fresh: the owner asked.
+    const wantsNew = newRequestExists(botName)
+    const newFailed = wantsNew && !honourNewRequest(botName)
+
     const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
@@ -1733,7 +1783,7 @@ export async function spawnSession(
 
     // See "Session resume detection" above for why --continue is conditional.
     const pin = readSessionPin(runDir)
-    const resume = chooseResume({
+    const resume = newFailed ? { kind: 'fresh', why: 'reset' } as ResumeMode : chooseResume({
       pinFileExists: existsSync(join(runDir, 'session.json')),
       pin,
       transcriptExists: !!pin && existsSync(pin.transcriptPath),
@@ -1744,7 +1794,13 @@ export async function spawnSession(
     })
     // The pin itself is not resumable now. Moving it aside is what makes the
     // next launch fresh too, if this one dies before its session starts.
-    if (resume.kind === 'fresh' && resume.why === 'expired') resetConversation(botName)
+    if (resume.kind === 'fresh' && resume.why === 'expired') {
+      try {
+        resetConversation(botName)
+      } catch (err: any) {
+        log(`[${botName}] Could not set the expired conversation aside: ${err.message}`)
+      }
+    }
 
     let launched = resume
     let pid = await launch(launched)
@@ -1917,9 +1973,9 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   const command = parseIdleCommand(data.content ?? '')
   if (command?.name === 'sleep') return answer('already_idle')
   if (command?.name === 'new' && !command.rest) {
-    if (!startNewConversation(botName)) return
+    const reset = startNewConversation(botName)
     publishStatus()
-    return answer('new_done')
+    return answer(reset ? 'new_done' : 'new_failed')
   }
 
   if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
@@ -1928,11 +1984,12 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     await answer('wake_cooldown')
     return
   }
+
+  // "/new text" is a wake with `text` on a new conversation. If the conversation
+  // cannot be replaced the owner is told, and nothing else happens: no wake, no cooldown.
+  if (command?.name === 'new' && !startNewConversation(botName)) return answer('new_failed')
   state.lastWakeAt = now
   state.cooldownAnswered = false
-
-  // "/new text" is a wake with `text` on a new conversation.
-  if (command?.name === 'new') startNewConversation(botName)
 
   state.status = 'spawning'
   publishStatus()
@@ -2005,6 +2062,7 @@ export function adoptSession(botName: string, state: BotState) {
 export interface ConnectDeps {
   createClient: (botName: string, config: BotConfig) => Client
   isRegistered: (botName: string, state: BotState) => boolean
+  notify?: (message: string, viaBot: BotConfig) => Promise<void>  // For what is found on connecting
 }
 
 const connectDeps: ConnectDeps = {
@@ -2025,6 +2083,12 @@ export async function connectBot(botName: string, state: BotState, deps: Connect
     log(`[${botName}] Active session detected — staying disconnected`)
     adoptSession(botName, state)
     return
+  }
+
+  // A /new request left by a session that is gone: honoured now, never dropped.
+  if (newRequestExists(botName)) {
+    const reset = honourNewRequest(botName)
+    notifyBot(botName, state, reset ? 'new_done' : 'new_failed', { notify: deps.notify ?? notifyOwner }, { urgent: true })
   }
 
   state.status = 'connecting'
@@ -2276,7 +2340,8 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     stoppedAt,
     transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
-    newRequested: during('new') !== undefined,
+    // Any `new` file counts, whatever its age: a request is never lost.
+    newRequested: newRequestExists(botName),
     failure,
     failureHandledAt: state.failureHandledAt ?? 0,
   }
@@ -2317,14 +2382,7 @@ async function reclaimBot(
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
-  if (newConversation) {
-    try {
-      resetConversation(botName)
-      rmSync(join(runDirFor(botName), 'new'), { force: true })
-    } catch (err: any) {
-      log(`[${botName}] Could not start a new conversation: ${err.message}`)
-    }
-  }
+  const newReset = newConversation ? honourNewRequest(botName) : true
   resetSessionState(state)
   state.status = 'idle'
   if (!io.isRegistered(botName, state)) return
@@ -2336,7 +2394,7 @@ async function reclaimBot(
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
   // Said once the bot is back: the next message is the first of a new conversation.
-  if (newConversation) notifyBot(botName, state, 'new_done', io, { urgent: true })
+  if (newConversation) notifyBot(botName, state, newReset ? 'new_done' : 'new_failed', io, { urgent: true })
 
   // Bounded retry: if reclaim keeps firing without ever transitioning to a
   // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
@@ -2400,6 +2458,11 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
     const input = gatherTick(botName, state, sighting)
+    // A /new request with no session to carry it: the bot is idle, so honour it.
+    if (state.status === 'idle' && !input.sessionActive && newRequestExists(botName)) {
+      const reset = honourNewRequest(botName)
+      notifyBot(botName, state, reset ? 'new_done' : 'new_failed', io, { urgent: true })
+    }
     const { transition, kill, notify } = decideTick(input)
 
     if (transition === 'handoff') {

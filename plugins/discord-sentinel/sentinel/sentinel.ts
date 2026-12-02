@@ -1502,6 +1502,88 @@ export function resolveProject(botName: string, config: BotConfig, sentinelDir =
   return { name: 'default', folder: config.project || poolConfig.default_project, named: false, projects }
 }
 
+export type SwitchResult =
+  | { ok: true; from: string; to: string; changed: boolean }
+  | { ok: false; reason: 'folder' | 'files' | 'unknown'; current: string }  // `current`: where the bot is now, read back from disk
+
+/**
+ * Moves the bot to project `to`, parking the conversation of the one it leaves.
+ * Only for a bot with no live session: the caller checks. Every step is a rename
+ * or one write, in this order, so a crash leaves nothing changed, the new project
+ * with the old project's pin (which is not resumed there: a pin is resumed only in
+ * the folder it ran in), or the finished switch. Never a conversation resumed in
+ * the wrong folder.
+ */
+export function switchProject(botName: string, to: string, config: BotConfig, sentinelDir = SENTINEL_DIR): SwitchResult {
+  const runDir = runDirFor(botName, sentinelDir)
+  const from = readCurrentProject(botName, sentinelDir)
+  const { projects } = parseProjects(config.projects)
+  const known = to === 'default' || (PROJECT_NAME_RE.test(to) && Object.hasOwn(projects, to))
+  if (!known) return { ok: false, reason: 'unknown', current: from }
+  if (from === to) return { ok: true, from, to, changed: false }
+  // A named project's folder is the owner's: never created. The default one is made at launch.
+  if (to !== 'default' && !isDirectory(projects[to])) return { ok: false, reason: 'folder', current: from }
+
+  const pin = join(runDir, 'session.json')
+  const previous = join(runDir, 'session.json.previous')
+  const pins = join(runDir, 'pins')
+  const parked = (name: string) => join(pins, `${name}.json`)
+  const parkedPrevious = (name: string) => join(pins, `${name}.previous.json`)
+  try {
+    ensurePrivateDir(join(sentinelDir, 'run')); ensurePrivateDir(runDir); ensurePrivateDir(pins)
+
+    // 2. Park what belongs to the project being left.
+    if (existsSync(pin)) {
+      const temp = `${parked(from)}.tmp-${process.pid}`
+      try {
+        copyFileSync(pin, temp)
+        chmodSync(temp, 0o600)
+        renameSync(temp, parked(from))
+      } catch (err) {
+        rmSync(temp, { force: true })
+        throw err
+      }
+    } else {
+      rmSync(parked(from), { force: true })  // nothing is saved now: an older parked pin would come back as if it were
+    }
+    if (existsSync(previous)) renameSync(previous, parkedPrevious(from))
+    else rmSync(parkedPrevious(from), { force: true })
+    // A leftover of an earlier failed resume must never be restored into another project.
+    rmSync(join(runDir, 'session.json.rejected'), { force: true })
+
+    // 3. Record the new project.
+    writePrivateFile(join(runDir, 'project'), `${to}\n`)
+
+    // 4. Install the pin of the project being entered.
+    if (existsSync(parked(to))) {
+      renameSync(parked(to), pin)
+      if (existsSync(parkedPrevious(to))) renameSync(parkedPrevious(to), previous)
+    } else if (to !== 'default') {
+      // Its folder holds conversations of the owner's own: it starts fresh, never --continue.
+      writePrivateFile(pin, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n')
+    } else {
+      rmSync(pin, { force: true })
+    }
+    return { ok: true, from, to, changed: true }
+  } catch (err: any) {
+    log(`[${botName}] Switching to project ${JSON.stringify(to)} failed: ${err.message}`)
+    return { ok: false, reason: 'files', current: readCurrentProject(botName, sentinelDir) }
+  }
+}
+
+/**
+ * The bot's project, after moving a bot whose current one is no longer configured
+ * back to the default (its conversation stays parked, in case it is configured again).
+ */
+export function settleProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject {
+  const name = readCurrentProject(botName, sentinelDir)
+  if (name !== 'default' && !Object.hasOwn(parseProjects(config.projects).projects, name)) {
+    const moved = switchProject(botName, 'default', config, sentinelDir)
+    log(`[${botName}] Project ${name} is no longer configured — back to the default project${moved.ok ? '' : ` (${moved.reason})`}`)
+  }
+  return resolveProject(botName, config, sentinelDir)
+}
+
 /**
  * Whether a conversation last written at `transcriptMtime` is older than the
  * bot's `new_conversation_after_hours`. No usable limit (not a number above
@@ -1838,7 +1920,7 @@ export async function spawnSession(
   }
 
   try {
-    const current = resolveProject(botName, config)
+    const current = settleProject(botName, config)
     const project = current.folder
     // A named project's folder holds the owner's own work: it is never created.
     if (current.named && !isDirectory(project)) {

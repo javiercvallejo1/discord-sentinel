@@ -5325,3 +5325,204 @@ describe('settleProject', () => {
   })
 })
 
+
+// ── Independent review of the slice 2 daemon work (projects) ─────────────────
+// Tests named REVIEW: fail against the code as merged. The ones named HOLDS: pass,
+// and pin behaviour the review checked by running it.
+describe('REVIEW: projects', () => {
+  const bot = `test-rvp-${process.pid}`
+  const root = () => dirname(dirname(runDirFor(bot)))
+  const run = () => runDirFor(bot)
+  const UUID_X = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
+  let kids: Array<{ kill: () => void }> = []
+  let work: string
+
+  beforeEach(() => {
+    work = mkdtempSync(join(tmpdir(), 'sentinel-rvp-'))
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(join(run()), { recursive: true, mode: 0o700 })
+    mkdirSync(join(root(), 'locks'), { recursive: true })
+    rmSync(join(root(), 'locks', `${bot}.lock`), { force: true })
+  })
+  afterEach(() => {
+    for (const k of kids) k.kill()
+    kids = []
+    quitScreen(`claude-${bot}`)
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(join(root(), 'locks', `${bot}.lock`), { force: true })
+    rmSync(work, { recursive: true, force: true })
+  })
+
+  const folder = (name: string) => { const p = join(work, name); mkdirSync(p, { recursive: true }); return p }
+  const writePin = (body: object) => writeFileSync(join(run(), 'session.json'), JSON.stringify(body))
+  const config = (projects: Record<string, string>, extra: object = {}): any => ({ token: 't', label: 'Review', project: folder('main'), projects, ...extra })
+
+  /** A live session for the bot: a real process holding the lock, and a monitor tick over it. */
+  async function liveTick(cfg: any, sent: string[]) {
+    const child = Bun.spawn(['sleep', '20']); kids.push(child)
+    writeFileSync(join(root(), 'locks', `${bot}.lock`), String(child.pid))
+    const state = newBotState(cfg)
+    markLaunched(state, Date.now() - 5000, 'fresh')
+    state.readyAt = Date.now() - 4000
+    const io: any = {
+      listScreenIds: () => [`1.claude-${bot}`], captureScreen: async () => '', connect: async () => {},
+      isRegistered: () => true, notify: async (m: string) => { sent.push(m) },
+    }
+    await monitorTick(bot, state, io)
+    const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(700).then(() => false)])
+    return { state, ended }
+  }
+
+  test('REVIEW P1: a switch that fails after the project file was written leaves nothing half done', () => {
+    const alpha = folder('alpha')
+    const cfg = config({ alpha })
+    writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
+    // The parked pin of alpha is a directory: installing it over session.json fails at step 4.
+    mkdirSync(join(run(), 'pins', 'alpha.json'), { recursive: true })
+    const result = switchProject(bot, 'alpha', cfg)
+    expect(result.ok).toBe(false)
+    // "Refused, with nothing changed": the bot is still in the project it was in, and says so.
+    expect(readCurrentProject(bot)).toBe('default')
+    expect((result as any).current).toBe('default')
+  })
+
+  test('REVIEW P2: a switch that cannot write the project file leaves session.json.previous where it was', () => {
+    const alpha = folder('alpha')
+    const cfg = config({ alpha })
+    writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
+    writeFileSync(join(run(), 'session.json.previous'), '{"old":true}')
+    // Step 3 writes through "project.tmp-<pid>": make that impossible.
+    mkdirSync(join(run(), `project.tmp-${process.pid}`, 'x'), { recursive: true })
+    const result = switchProject(bot, 'alpha', cfg)
+    expect(result.ok).toBe(false)
+    expect(existsSync(join(run(), 'session.json.previous'))).toBe(true)  // step 2 had already moved it away
+  })
+
+  test('REVIEW P3: a request for a folder that does not exist does not end a healthy session', async () => {
+    const sent: string[] = []
+    const gone = join(work, 'gone')
+    mkdirSync(join(run(), 'switch'), { recursive: true })
+    writeFileSync(join(run(), 'switch', 'alpha'), '')
+    const { ended } = await liveTick(config({ alpha: gone }), sent)
+    // The switch cannot succeed; ending the session first only loses it.
+    expect(ended).toBe(false)
+  })
+
+  test('REVIEW P4: a switch request for a project taken out of the configuration meanwhile is answered', async () => {
+    const sent: string[] = []
+    mkdirSync(join(run(), 'switch'), { recursive: true })
+    writeFileSync(join(run(), 'switch', 'alpha'), '')  // asked while alpha was configured
+    const { ended } = await liveTick(config({ beta: folder('beta') }), sent)
+    // The file is deleted as "any other name" and nothing is said: the model told the
+    // owner that the next message continues in alpha.
+    expect(ended || sent.length > 0).toBe(true)
+  })
+
+  test('REVIEW P5: the switch folder is never emptied through a link', async () => {
+    const sent: string[] = []
+    const precious = folder('precious')
+    writeFileSync(join(precious, 'notes.txt'), 'keep')
+    symlinkSync(precious, join(run(), 'switch'))
+    await liveTick(config({ alpha: folder('alpha') }), sent)
+    expect(existsSync(join(precious, 'notes.txt'))).toBe(true)
+  })
+
+  test('REVIEW P6: the status tells what the next launch will do after the current project was removed from the configuration', () => {
+    const main = folder('main')
+    const gone = folder('gone')
+    const cfg: any = { token: 't', label: 'Review', project: main, projects: { beta: folder('beta') } }
+    // default's own conversation is parked; alpha (no longer configured) is current
+    const defaultTranscript = join(work, 'default.jsonl')
+    writeFileSync(defaultTranscript, '')
+    mkdirSync(join(run(), 'pins'), { recursive: true })
+    writeFileSync(join(run(), 'pins', 'default.json'), JSON.stringify({ session_id: UUID_X, transcript_path: defaultTranscript, cwd: main }))
+    writeFileSync(join(run(), 'project'), 'alpha\n')
+    writePin({ session_id: '1111aaaa-0000-4000-8000-000000000000', transcript_path: defaultTranscript, cwd: gone })
+    const state = newBotState(cfg)
+    const status = buildStatus({ version: 'x', pid: 1, startedAt: 0, now: 1, bots: new Map([[bot, state]]), defaultProject: main })
+    // The next launch settles the bot back to default and resumes default's own conversation.
+    const settled = settleProject(bot, cfg)
+    expect(settled.name).toBe('default')
+    expect(conversationState(run(), { folder: main, named: false })).toBe('pinned')
+    expect(status.bots[bot].conversation).toBe('pinned')
+  })
+
+  test('HOLDS: new and switch together, found while idle, give one notice and one reset of the project switched to', async () => {
+    const alpha = folder('alpha')
+    const cfg = config({ alpha })
+    writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
+    mkdirSync(join(run(), 'switch'), { recursive: true })
+    writeFileSync(join(run(), 'switch', 'alpha'), '')
+    writeFileSync(join(run(), 'new'), '')
+    const sent: string[] = []
+    const state = newBotState(cfg)
+    const io: any = {
+      listScreenIds: () => [], captureScreen: async () => '', connect: async () => {},
+      isRegistered: () => true, notify: async (m: string) => { sent.push(m) },
+    }
+    await monitorTick(bot, state, io)
+    await monitorTick(bot, state, io)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('now works in **alpha**')
+    expect(sent[0]).toContain('starts a new conversation')
+    expect(readCurrentProject(bot)).toBe('alpha')
+    expect(conversationState(run())).toBe('new-on-next-message')
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
+    expect(existsSync(join(run(), 'new'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(run(), 'pins', 'default.json'), 'utf8')).session_id).toBe(UUID_X)
+  })
+
+  test('HOLDS: a named project never launches with --continue, and its folder is not created', () => {
+    const sessions = folder('with-sessions')
+    expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true, namedProject: true })).toEqual({ kind: 'fresh' })
+    expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true })).toEqual({ kind: 'continue' })
+    const missing = join(work, 'not-made')
+    const wrapper = buildSpawnWrapper({
+      botName: bot, config: { token: 't', label: 'x' } as any, project: missing, channelDir: '/c', claudeBin: '/c', ownerId: '1',
+      lockPath: '/l', resume: { kind: 'fresh' }, createProject: false,
+    })
+    expect(wrapper).not.toContain('mkdir -p')
+    expect(sessions).toBeTruthy()
+  })
+
+  test('HOLDS: a pin without a folder is never resumed in a named project, and one with another folder neither', () => {
+    const alpha = folder('alpha')
+    expect(sameFolder(undefined, alpha, true)).toBe(false)
+    expect(sameFolder(folder('other'), alpha, true)).toBe(false)
+    expect(sameFolder(alpha, alpha, true)).toBe(true)
+    expect(sameFolder(undefined, alpha, false)).toBe(true)  // the default project keeps 2.0 pins
+  })
+
+  test('HOLDS: switching back and forth, with /new in between, keeps one conversation per project', () => {
+    const alpha = folder('alpha')
+    const cfg = config({ alpha })
+    const pin = (id: string) => writePin({ session_id: id, transcript_path: join(work, `${id}.jsonl`), cwd: cfg.project })
+    const ID_D = UUID_X
+    const ID_A = '1111aaaa-0000-4000-8000-000000000000'
+    pin(ID_D)
+    expect(switchProject(bot, 'alpha', cfg).ok).toBe(true)
+    expect(conversationState(run())).toBe('new-on-next-message')  // alpha: nothing saved yet, a marker
+    writePin({ session_id: ID_A, transcript_path: join(work, 'a.jsonl'), cwd: alpha })  // what alpha's session leaves
+    resetConversation(bot)  // /new in alpha
+    expect(existsSync(join(run(), 'session.json.previous'))).toBe(true)
+    expect(switchProject(bot, 'default', cfg).ok).toBe(true)
+    expect(readSessionPin(run())?.sessionId).toBe(ID_D)  // default's own conversation is back
+    expect(existsSync(join(run(), 'session.json.previous'))).toBe(false)  // alpha's previous did not follow
+    expect(switchProject(bot, 'alpha', cfg).ok).toBe(true)
+    expect(isReset(run())).toBe(true)  // alpha was reset by /new
+    expect(JSON.parse(readFileSync(join(run(), 'session.json.previous'), 'utf8')).session_id).toBe(ID_A)
+  })
+
+  function isReset(dirPath: string) {
+    return JSON.parse(readFileSync(join(dirPath, 'session.json'), 'utf8')).reset === true
+  }
+
+  test('HOLDS: a rejected pin of one project is never restored into another', () => {
+    const alpha = folder('alpha')
+    const cfg = config({ alpha })
+    writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
+    writeFileSync(join(run(), 'session.json.rejected'), '{"leftover":true}')
+    expect(switchProject(bot, 'alpha', cfg).ok).toBe(true)
+    expect(existsSync(join(run(), 'session.json.rejected'))).toBe(false)
+  })
+})

@@ -81,6 +81,66 @@ deliver_wake_message() {
   printf '=== WAKE MESSAGE ===\n%s\n=== END WAKE MESSAGE ===\n\n' "${content%x}"
 }
 
+# The project names in run/<bot>/projects.txt, one per line. The daemon writes
+# that file at each launch: the configured names plus "default". Its content is
+# not trusted: a line that is not a name is left out, and a file that is too big,
+# holds a NUL byte, or is not an ordinary readable file is not used at all (a cut
+# could make a different name; a NUL would make a line mean something else).
+# Fails when there is nothing to list.
+project_names() {
+  local LC_ALL=C
+  local file="${RUN_DIR}/projects.txt" line name seen count=0
+  local re='^[a-z0-9][a-z0-9_-]{0,31}$'
+  local -a names=()
+  [ -f "$file" ] && [ -r "$file" ] || return 1
+  local bytes
+  bytes="$(wc -c <"$file" 2>/dev/null)" || return 1
+  [ "$((bytes))" -le 65536 ] || return 1
+  [ "$(tr -d '\0' <"$file" 2>/dev/null | wc -c)" -eq "$((bytes))" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ $re ]] || continue
+    seen=false
+    for name in "${names[@]}"; do
+      [ "$name" = "$line" ] && seen=true
+    done
+    [ "$seen" = "true" ] && continue
+    names+=("$line")
+    count=$((count + 1))
+    [ "$count" -lt 50 ] || break
+  done <"$file"
+  [ "${#names[@]}" -gt 0 ] || return 1
+  printf '%s\n' "${names[@]}"
+}
+
+# The project lines of the session instructions; nothing unless the bot has a
+# project besides default. Only a command switches projects.
+project_instructions() {
+  local names name current="default" cur_file="${RUN_DIR}/project" cur="" listed="" other=false
+  names="$(project_names)" || return 0
+  while IFS= read -r name; do
+    listed="${listed:+${listed}, }${name}"
+    [ "$name" = "default" ] || other=true
+  done <<<"$names"
+  [ "$other" = "true" ] || return 0
+
+  if [ -f "$cur_file" ] && [ -r "$cur_file" ]; then
+    IFS= read -r cur <"$cur_file" 2>/dev/null || true
+    cur="${cur#"${cur%%[! $'\t']*}"}"
+    cur="${cur%"${cur##*[! $'\t']}"}"
+    while IFS= read -r name; do
+      [ "$name" = "$cur" ] && current="$cur"
+    done <<<"$names"
+  fi
+
+  printf 'Projects: %s. This session works in: %s.\n' "$listed" "$current"
+  while IFS= read -r name; do
+    printf "If the user sends '/project %s', with or without more text: reply with one short line saying that their next message continues in project %s (if they added text, ask them to send it again as that next message), then run exactly: touch %s\n" \
+      "$name" "$name" "$(shell_quote "${RUN_DIR}/switch/${name}")"
+  done <<<"$names"
+  printf "If the user sends '/project' alone, or with a name that is not listed: answer from that list and run nothing.\n"
+  printf 'If the user asks in words to change project: tell them to send /project <name>. Do not run any command for that.\n'
+}
+
 session_start() {
   local source_name="" pin=""
 
@@ -131,6 +191,9 @@ You are running as the Discord bot '${BOT}'. Messages reach you through the Disc
 If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
 If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch $(shell_quote "${RUN_DIR}/new")
 If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.
+INSTRUCTIONS
+  project_instructions
+  cat <<INSTRUCTIONS
 The sentinel ends the session a few seconds later. Do not run anything else after that.
 === END SESSION INSTRUCTIONS ===
 INSTRUCTIONS

@@ -54,7 +54,7 @@ function writePersonality(sentinelDir = dir) {
 function pathWithoutJq(): string {
   const bin = join(outer, 'bin')
   mkdirSync(bin)
-  for (const tool of ['cat', 'date', 'mkdir', 'mv', 'touch', 'rm', 'dirname', 'mktemp', 'sed']) {
+  for (const tool of ['cat', 'date', 'mkdir', 'mv', 'touch', 'rm', 'dirname', 'mktemp', 'sed', 'wc', 'tr']) {
     const real = Bun.which(tool)
     if (!real) throw new Error(`missing tool ${tool}`)
     symlinkSync(real, join(bin, tool))
@@ -66,13 +66,20 @@ const mode = (p: string) => statSync(p).mode & 0o777
 const runDir = () => join(dir, 'run', BOT)
 const hookLog = () => readFileSync(join(dir, 'logs', 'hook.log'), 'utf8')
 
-function sessionInstructions(sentinelDir = dir): string {
+function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; current: string }): string {
   return [
     '=== SESSION INSTRUCTIONS ===',
     `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
     `If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
     'If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.',
+    ...(projects ? [
+      `Projects: ${projects.names.join(', ')}. This session works in: ${projects.current}.`,
+      ...projects.names.map(name =>
+        `If the user sends '/project ${name}', with or without more text: reply with one short line saying that their next message continues in project ${name} (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/switch/${name}'`),
+      "If the user sends '/project' alone, or with a name that is not listed: answer from that list and run nothing.",
+      'If the user asks in words to change project: tell them to send /project <name>. Do not run any command for that.',
+    ] : []),
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
@@ -209,6 +216,166 @@ describe('bot-hook.sh session-start', () => {
     test('without jq the session still reports ready', () => {
       runHook(['session-start', BOT], startInput('compact'), { path: pathWithoutJq(), env: { CLAUDE_PROJECT_DIR: project() } })
       expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
+  })
+
+  // run/<bot>/projects.txt is written by the daemon at each launch: the configured
+  // project names plus "default". The hook never reads bots.json.
+  describe('the projects the bot can switch between', () => {
+    const projectsFile = () => join(runDir(), 'projects.txt')
+    const writeProjects = (text: string | Buffer) => {
+      mkdirSync(runDir(), { recursive: true })
+      writeFileSync(projectsFile(), text)
+    }
+    const writeCurrent = (text: string) => writeFileSync(join(runDir(), 'project'), text)
+    const instructions = (opts: { stdin?: unknown; path?: string; sentinelDir?: string } = {}) =>
+      // compact: no first-run interview follows the instructions.
+      runHook(['session-start', BOT], opts.stdin ?? startInput('compact'), { path: opts.path, sentinelDir: opts.sentinelDir }).stdout
+    const block = (names: string[], current: string, sentinelDir = dir) =>
+      `${sessionInstructions(sentinelDir, { names, current })}\n`
+
+    test('no projects.txt: nothing about projects', () => {
+      expect(instructions()).toBe(sessionInstructions() + '\n')
+    })
+
+    for (const [name, text] of [
+      ['only default', 'default\n'], ['an empty file', ''], ['blank lines', '\n\n'], ['default twice', 'default\ndefault\n'],
+      ['default and names that are not valid', 'default\nAlpha\nbad name\n'],
+    ] as const) {
+      test(`${name}: nothing about projects`, () => {
+        writeProjects(text)
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+    }
+
+    test('lists the names, marks the current one, and gives one exact command per name', () => {
+      writeProjects('alpha\nbeta\ndefault\n')
+      writeCurrent('beta\n')
+      expect(instructions()).toBe(block(['alpha', 'beta', 'default'], 'beta'))
+    })
+
+    test('the project lines sit inside the instruction block, before the closing line about the session ending', () => {
+      writeProjects('alpha\ndefault\n')
+      const out = instructions()
+      expect(out.indexOf('Projects: ')).toBeGreaterThan(out.indexOf("'/new'"))
+      expect(out.indexOf('Projects: ')).toBeLessThan(out.indexOf('The sentinel ends the session'))
+      expect(out.indexOf('The sentinel ends the session')).toBeLessThan(out.indexOf('=== END SESSION INSTRUCTIONS ==='))
+    })
+
+    for (const [name, content, current] of [
+      ['absent', null, 'default'],
+      ['empty', '', 'default'],
+      ['only a newline', '\n', 'default'],
+      ['default', 'default\n', 'default'],
+      ['not listed', 'gamma\n', 'default'],
+      ['not a valid name', '../x\n', 'default'],
+      ['listed', 'alpha\n', 'alpha'],
+      ['listed, no final newline', 'alpha', 'alpha'],
+      ['listed, with a second line', 'alpha\nbeta\n', 'alpha'],
+      ['listed with trailing blanks', 'alpha  \t\n', 'alpha'],
+    ] as const) {
+      test(`the current project is ${current} when run/<bot>/project is ${name}`, () => {
+        writeProjects('alpha\nbeta\ndefault\n')
+        if (content !== null) writeCurrent(content)
+        expect(instructions()).toBe(block(['alpha', 'beta', 'default'], current))
+      })
+    }
+
+    test('a current project that is a directory or a very long line is default', () => {
+      writeProjects('alpha\ndefault\n')
+      mkdirSync(join(runDir(), 'project'))
+      expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
+      rmSync(join(runDir(), 'project'), { recursive: true })
+      writeCurrent('alpha'.padEnd(200_000, 'x'))
+      expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
+    })
+
+    describe('a projects.txt that cannot be trusted', () => {
+      test('lines that are not names are left out, the rest is used', () => {
+        writeProjects([
+          'alpha', '', 'Alpha', 'a b', "a'b", '../x', '/abs', '-x', 'x'.repeat(33), 'alpha\r', 'tab\tx', 'ünï', '$(touch pwned)',
+          '`id`', 'a;b', 'a\\b', 'beta', 'alpha', 'default',
+        ].join('\n'))
+        expect(instructions()).toBe(block(['alpha', 'beta', 'default'], 'default'))
+        expect(existsSync(join(dir, 'pwned'))).toBe(false)
+      })
+
+      test('a name of exactly 32 characters is kept, 33 is not', () => {
+        writeProjects(`${'a'.repeat(32)}\n${'b'.repeat(33)}\ndefault\n`)
+        expect(instructions()).toBe(block(['a'.repeat(32), 'default'], 'default'))
+      })
+
+      test('a file with CRLF line ends lists nothing but what is clean', () => {
+        writeProjects('alpha\r\nbeta\r\ndefault\r\n')
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('a line of invalid UTF-8 is left out, the rest is used', () => {
+        writeProjects(Buffer.from('alpha\n\xff\xfe\ngamma\ndefault\n', 'latin1'))
+        expect(instructions()).toBe(block(['alpha', 'gamma', 'default'], 'default'))
+      })
+
+      test('a file with a NUL byte is not used at all (a line would not mean what it says)', () => {
+        writeProjects(Buffer.from('alpha\n\0beta\ndefault\n', 'latin1'))
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('a file over 64 KiB is not used at all (a cut could make a different name)', () => {
+        writeProjects(`alpha\ndefault\n${'x\n'.repeat(40_000)}`)
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('a thousand valid names are capped, never an unbounded prompt', () => {
+        writeProjects(Array.from({ length: 1000 }, (_, i) => `p${i}`).join('\n') + '\ndefault\n')
+        const out = instructions()
+        expect(out.length).toBeLessThan(40_000)
+        expect(out).toContain('Projects: p0, p1,')
+      })
+
+      test('a directory, an unreadable file and a FIFO list nothing, and the hook does not hang', () => {
+        mkdirSync(projectsFile(), { recursive: true })
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+        rmSync(projectsFile(), { recursive: true })
+        writeProjects('alpha\ndefault\n')
+        chmodSync(projectsFile(), 0)
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+        chmodSync(projectsFile(), 0o600)
+        rmSync(projectsFile())
+        Bun.spawnSync(['mkfifo', projectsFile()])
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('the hook never reads bots.json for this', () => {
+        writeFileSync(join(dir, 'bots.json'), JSON.stringify({ [BOT]: { token: 'x', projects: { alpha: '/a' } } }))
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+    })
+
+    test('the commands are quoted as the sleep and new ones are, in a directory with an apostrophe', () => {
+      const odd = join(outer, "o'brien dir")
+      deployHook(odd)
+      mkdirSync(join(odd, 'run', BOT), { recursive: true })
+      writeFileSync(join(odd, 'run', BOT, 'projects.txt'), 'alpha\ndefault\n')
+      mkdirSync(join(odd, 'run', BOT, 'switch'))
+      const out = runHook(['session-start', BOT], startInput('compact'), { sentinelDir: odd }).stdout
+      expect(out).toContain('Projects: alpha, default.')
+      const cmd = [...out.matchAll(/run exactly: (touch .*)$/gm)].map(m => m[1]).find(c => c.endsWith("/switch/alpha'"))!
+      expect(Bun.spawnSync(['bash', '-c', cmd]).exitCode).toBe(0)
+      expect(readdirSync(join(odd, 'run', BOT, 'switch'))).toEqual(['alpha'])
+    })
+
+    test('works without jq, and does not change the pin or ready', () => {
+      writeProjects('alpha\ndefault\n')
+      const out = instructions({ path: pathWithoutJq() })
+      expect(out).toBe(block(['alpha', 'default'], 'default'))
+      expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
+
+    test('says the same on every source, and still delivers the wake message after', () => {
+      writeProjects('alpha\ndefault\n')
+      for (const source of ['startup', 'resume', 'clear', 'compact']) {
+        expect(instructions({ stdin: startInput(source) })).toContain('Projects: alpha, default.')
+      }
     })
   })
 

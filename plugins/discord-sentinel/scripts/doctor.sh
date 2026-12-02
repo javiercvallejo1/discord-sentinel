@@ -271,6 +271,7 @@ print_status() {
           | ($e.projects | if type == "object"
               then with_entries(select((.key | test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")) and .key != "default"
                 and (.value | type == "string" and startswith("/"))))
+                | if length == 0 then null else . end
               else null end) as $projects
           | (if $fresh then ($st.bots | object_or_empty | .[$name] | objects) // null else null end) as $d
           | .value = (

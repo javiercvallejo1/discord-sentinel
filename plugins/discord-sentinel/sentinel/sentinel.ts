@@ -2348,6 +2348,57 @@ export function usableBots(entries: Record<string, unknown>): { bots: Record<str
   return { bots, problems }
 }
 
+/** What applying a registry does to the bots that are running. Tests replace it. */
+export interface RegistryIO {
+  stopMonitor: (state: BotState) => void
+  disconnect: (botName: string, state: BotState) => Promise<void>
+  connectAndMonitor: (botName: string, state: BotState) => Promise<void>
+}
+
+const registryIO: RegistryIO = {
+  stopMonitor: stopLockMonitor,
+  disconnect: disconnectBot,
+  connectAndMonitor: (botName, state) => connectAndMonitor(botName, state),
+}
+
+/**
+ * Bring the running bots in line with a registry: drop the ones that are gone,
+ * connect the new ones, and give the rest their new settings. A bot that keeps
+ * its token keeps its connection and takes the new config, which is what its
+ * next launch reads.
+ */
+export async function applyRegistry(
+  registry: Record<string, BotConfig>,
+  running: Map<string, BotState>,
+  io: RegistryIO = registryIO,
+) {
+  for (const [name, state] of running) {
+    if (!(name in registry)) {
+      log(`[${name}] Removed from registry — disconnecting`)
+      io.stopMonitor(state)
+      await io.disconnect(name, state)
+      running.delete(name)
+    }
+  }
+
+  for (const [name, config] of Object.entries(registry)) {
+    const existing = running.get(name)
+    if (!existing) {
+      const state = newBotState(config)
+      running.set(name, state)
+      await io.connectAndMonitor(name, state)
+    } else if (existing.config.token !== config.token) {
+      log(`[${name}] Token changed — reconnecting`)
+      io.stopMonitor(existing)
+      await io.disconnect(name, existing)
+      existing.config = config
+      await io.connectAndMonitor(name, existing)
+    } else {
+      existing.config = config
+    }
+  }
+}
+
 async function syncBots() {
   const loaded = loadBots()
   if (!loaded) {
@@ -2369,38 +2420,8 @@ async function syncBots() {
   try {
     if (statSync(BOTS_FILE).mode & 0o077) chmodSync(BOTS_FILE, 0o600)
   } catch {}
-  const registryNames = new Set(Object.keys(registry))
-
-  for (const [name, state] of bots) {
-    if (!registryNames.has(name)) {
-      log(`[${name}] Removed from registry — disconnecting`)
-      stopLockMonitor(state)
-      await disconnectBot(name, state)
-      bots.delete(name)
-    }
-  }
-
   provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id)
-
-  for (const [name, config] of Object.entries(registry)) {
-    const existing = bots.get(name)
-
-    if (existing) {
-      if (existing.config.token !== config.token) {
-        log(`[${name}] Token changed — reconnecting`)
-        stopLockMonitor(existing)
-        await disconnectBot(name, existing)
-        existing.config = config
-        await connectAndMonitor(name, existing)
-      } else {
-        existing.config = config
-      }
-    } else {
-      const state = newBotState(config)
-      bots.set(name, state)
-      await connectAndMonitor(name, state)
-    }
-  }
+  await applyRegistry(registry, bots)
   publishStatus()
 }
 

@@ -12,6 +12,7 @@ import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
   adoptionVerdict,
+  applyRegistry,
   adoptSession,
   buildStatus,
   createStatusPublisher,
@@ -3272,3 +3273,67 @@ describe.skipIf(!process.env.SENTINEL_DIR)('startLockMonitor', () => {
     }
   })
 })
+
+// ── A registry reload reaches the next launch ─────────────────────────────────
+// Confirmed on a real machine with 1.x: the log said "bots.json changed —
+// reloading" and the next session still used the old model.
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a registry reload', () => {
+  const name = `test-reload-${process.pid}`
+  let dir: string
+  let pid: number | null
+  const none = async () => {}
+  const reloadIo = { stopMonitor: () => {}, disconnect: none, connectAndMonitor: none }
+  const data = { channel_id: '1', id: '2', author: { id: '42', username: 'owner' }, content: 'hello', attachments: [] }
+  const wakeIo = (bots: Map<string, any>) => ({
+    isRegistered: (n: string, state: any) => bots.get(n) === state,
+    reply: none, disconnect: none, spawn: spawnSession, connect: none, notify: none,
+  })
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-reload-'))
+    pid = null
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+  })
+  afterEach(() => {
+    quitAndKill(`claude-${name}`, pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(runDirFor(name), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('changes model, effort and plugins of a bot that keeps its token, for its next launch', async () => {
+    const before = { token: 't', label: 'Reload', project: join(dir, 'project'), model: 'opus', effort: 'low', plugins: ['a'] }
+    const after = { ...before, model: 'sonnet', effort: 'high', plugins: ['remember'] }
+    const state = newBotState(before)
+    const bots = new Map([[name, state]])
+
+    await applyRegistry({ [name]: after }, bots, reloadIo)
+    expect(bots.get(name)).toBe(state)  // the same state: no reconnect
+    expect(state.config).toEqual(after)
+
+    await handleWake(name, state, data, wakeIo(bots))
+    pid = state.sessionPid ?? null
+    const args = await recordedArgs(dir)
+    expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 4)).toEqual(['--model', 'sonnet', '--effort', 'high'])
+    expect(args).not.toContain('opus')
+  }, 20000)
+
+  test('connects a new bot, drops a removed one, and reconnects when the token changes', async () => {
+    const calls: string[] = []
+    const io = {
+      stopMonitor: (state: any) => calls.push(`stop ${state.config.label}`),
+      disconnect: async (n: string) => { calls.push(`disconnect ${n}`) },
+      connectAndMonitor: async (n: string) => { calls.push(`connect ${n}`) },
+    }
+    const kept = newBotState({ token: 't1', label: 'Kept' })
+    const gone = newBotState({ token: 't2', label: 'Gone' })
+    const bots = new Map([['kept', kept], ['gone', gone]])
+    await applyRegistry({ kept: { token: 't3', label: 'Kept' }, fresh: { token: 't4', label: 'Fresh' } }, bots, io)
+    expect([...bots.keys()].sort()).toEqual(['fresh', 'kept'])
+    expect(bots.get('kept')).toBe(kept)
+    expect(kept.config.token).toBe('t3')
+    expect(calls).toEqual(['stop Gone', 'disconnect gone', 'stop Kept', 'disconnect kept', 'connect kept', 'connect fresh'])
+  })
+})
+

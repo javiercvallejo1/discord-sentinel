@@ -90,10 +90,14 @@ session_start() {
 
   if command -v jq >/dev/null 2>&1; then
     source_name="$(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null)"
+    # cwd, when it is a non-empty string, tells the daemon which folder the
+    # conversation belongs to. A pin without it stays valid.
     pin="$(printf '%s' "$INPUT" | jq -c --arg at "$NOW" '
-      select((.session_id | type) == "string" and .session_id != ""
+      . as $in
+      | select((.session_id | type) == "string" and .session_id != ""
         and (.transcript_path | type) == "string" and .transcript_path != "")
       | {session_id, transcript_path, source: (.source // ""), at: $at}
+        + (if ($in.cwd | type) == "string" and $in.cwd != "" then {cwd: $in.cwd} else {} end)
     ' 2>/dev/null)"
     if [ -n "$pin" ]; then
       printf '%s\n' "$pin" | write_atomic "${RUN_DIR}/session.json"
@@ -115,6 +119,7 @@ session_start() {
 === SESSION INSTRUCTIONS ===
 You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.
 If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
+If the user sends '/new' or asks to start a new conversation: reply with one short line, then run exactly: touch $(shell_quote "${RUN_DIR}/new")
 The sentinel ends the session a few seconds later. Do not run anything else after that.
 === END SESSION INSTRUCTIONS ===
 INSTRUCTIONS

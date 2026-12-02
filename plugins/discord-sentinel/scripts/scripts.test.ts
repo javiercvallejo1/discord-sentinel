@@ -69,6 +69,7 @@ function sessionInstructions(sentinelDir = dir): string {
     '=== SESSION INSTRUCTIONS ===',
     `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
+    `If the user sends '/new' or asks to start a new conversation: reply with one short line, then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
@@ -84,7 +85,8 @@ describe('bot-hook.sh session-start', () => {
     expect(r.code).toBe(0)
     const file = join(runDir(), 'session.json')
     const pin = JSON.parse(readFileSync(file, 'utf8'))
-    expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    expect(Object.keys(pin).sort()).toEqual(['at', 'cwd', 'session_id', 'source', 'transcript_path'])
+    expect(pin.cwd).toBe('/p')
     expect(pin.session_id).toBe(SESSION_ID)
     expect(pin.transcript_path).toBe('/t.jsonl')
     expect(pin.source).toBe('resume')
@@ -93,6 +95,30 @@ describe('bot-hook.sh session-start', () => {
     expect(mode(runDir())).toBe(0o700)
     // no temp file left behind
     expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+  })
+
+  for (const [name, cwd] of [
+    ['missing', undefined], ['empty', ''], ['a number', 5], ['null', null], ['a list', ['/p']],
+  ] as const) {
+    test(`a ${name} cwd is left out of the pin, which is still written`, () => {
+      runHook(['session-start', BOT], { ...startInput('resume'), cwd })
+      const pin = JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8'))
+      expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    })
+  }
+
+  test('the cwd is written as it comes, whatever characters it holds', () => {
+    const odd = `/p/it's "quoted" and has spaces\\and a backslash`
+    runHook(['session-start', BOT], { ...startInput('resume'), cwd: odd })
+    expect(JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8')).cwd).toBe(odd)
+  })
+
+  test('tells the model how to start a new conversation, with the exact command', () => {
+    const r = runHook(['session-start', BOT], startInput('resume'))
+    expect(r.stdout).toContain(`run exactly: touch '${dir}/run/${BOT}/new'\n`)
+    // The two commands are on separate lines and differ.
+    const commands = [...r.stdout.matchAll(/run exactly: (touch '[^\n]*)\n/g)].map(m => m[1])
+    expect(commands).toEqual([`touch '${dir}/run/${BOT}/sleep'`, `touch '${dir}/run/${BOT}/new'`])
   })
 
   test('marks the session ready with an empty private file', () => {
@@ -789,10 +815,10 @@ describe('discord-approve.sh', () => {
     expect(r.calls).toEqual([])
   })
 
-  describe("the bot's own sleep command", () => {
+  for (const word of ['sleep', 'new']) describe(`the bot's own ${word} command`, () => {
     const SLEEPER = 'test-salesforce'
     const asBot = { DISCORD_BOT_NAME: SLEEPER }
-    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/sleep'`
+    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/${word}'`
 
     for (const [name, wrap] of [
       ['exactly', (c: string) => c],
@@ -821,7 +847,7 @@ describe('discord-approve.sh', () => {
 
     for (const [name, botName] of [['unset', ''], ['invalid', '../run/test-salesforce']]) {
       test(`there is no exemption when DISCORD_BOT_NAME is ${name}`, () => {
-        const command = botName ? `touch '${dir}/run/${botName}/sleep'` : sleepCommand()
+        const command = botName ? `touch '${dir}/run/${botName}/${word}'` : sleepCommand()
         const r = runApprove(bash(command), { DISCORD_BOT_NAME: botName })
         expect(sent(r.calls)).toHaveLength(1)
       })
@@ -831,11 +857,45 @@ describe('discord-approve.sh', () => {
       const odd = join(outer, "o'brien force")
       deployHook(odd)
       const hook = runHook(['session-start', SLEEPER], startInput('resume'), { sentinelDir: odd })
-      const command = hook.stdout.match(/run exactly: (.*)$/m)![1]
+      const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
       const r = runApprove(bash(command), asBot, { sentinelDir: odd })
       expect(r.code).toBe(0)
       expect(r.calls).toEqual([])
     })
+  })
+
+  test('a directory with many apostrophes still gets its commands through', () => {
+    // Each apostrophe is four characters in the quoted command.
+    const odd = join(outer, "q'".repeat(120) + 'dir')
+    deployHook(odd)
+    const hook = runHook(['session-start', 'test-salesforce'], startInput('resume'), { sentinelDir: odd })
+    for (const word of ['sleep', 'new']) {
+      const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
+      const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' }, { sentinelDir: odd })
+      expect([word, r.code, r.calls]).toEqual([word, 0, []])
+    }
+  })
+
+  describe('the exempt commands are exact strings', () => {
+    const BOTNAME = 'test-salesforce'
+    const asBot = { DISCORD_BOT_NAME: BOTNAME }
+    for (const [name, command] of [
+      ['a longer word', () => `touch '${dir}/run/${BOTNAME}/newer'`],
+      ['a shorter word', () => `touch '${dir}/run/${BOTNAME}/ne'`],
+      ['a subfolder', () => `touch '${dir}/run/${BOTNAME}/new/x'`],
+      ['a glob', () => `touch '${dir}/run/${BOTNAME}/*'`],
+      ['a pattern for the word', () => `touch '${dir}/run/${BOTNAME}/{new,sleep}'`],
+      ['both files in one command', () => `touch '${dir}/run/${BOTNAME}/new' '${dir}/run/${BOTNAME}/sleep'`],
+      ['another word', () => `touch '${dir}/run/${BOTNAME}/ready'`],
+      ['rm instead of touch', () => `rm '${dir}/run/${BOTNAME}/new'`],
+    ] as const) {
+      test(`${name} is not exempt (it still matches the keyword rules where it should)`, () => {
+        const r = runApprove(bash(command()), asBot)
+        // None of these may pass as an exempt command: the keyword "force" in the
+        // bot's name makes every one of them a request.
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
   })
 
   for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {
@@ -1106,6 +1166,15 @@ describe('doctor.sh', () => {
     put(join(home, '.claude', 'plugins', 'installed_plugins.json'),
       JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list } }))
   }
+  /** installed_plugins.json with these ids besides the plugin itself (none: just that one). */
+  const installedIds = (...ids: string[]) => {
+    const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
+    const plugins: Record<string, unknown> = {
+      'discord-sentinel@discord-sentinel': [{ installPath: sibling('plugin-2.0.0'), lastUpdated: '2026-12-01T00:00:00Z' }],
+    }
+    for (const id of ids) plugins[id] = [{ installPath: sibling(`p-${id}`), lastUpdated: '2026-12-01T00:00:00Z' }]
+    put(file, JSON.stringify({ plugins }))
+  }
   /** A screen whose -ls lists exactly these session names. */
   const screens = (...names: string[]) => {
     const rows = names.map((n, i) => `\\t${1000 + i}.${n}\\t(Detached)\\n`).join('')
@@ -1165,7 +1234,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
-      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'relay', 'logs']) {
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'relay', 'logs']) {
         expect([id, r.find('PASS', id).length]).toEqual([id, 1])
       }
       expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
@@ -1356,6 +1425,142 @@ describe('doctor.sh', () => {
       expect(r.code).toBe(0)
     })
 
+    describe('the plugins check', () => {
+      const INSTALLED = ['discord@claude-plugins-official', 'remember@mkt-a', 'tools@mkt-a', 'tools@mkt-b', 'other@mkt-a']
+      const check = (plugins: unknown, installed: string[] | null = INSTALLED) => {
+        if (installed) installedIds(...installed)
+        else rmSync(join(home, '.claude', 'plugins', 'installed_plugins.json'))
+        oneBot(plugins === undefined ? {} : { plugins })
+        return doctor()
+      }
+      const lines = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / plugins — /.test(l))
+
+      test('a bot without the key is not restricted', () => {
+        const r = check(undefined)
+        expect(lines(r)).toEqual([expect.stringMatching(/^PASS plugins — test-one: .*every installed plugin/)])
+        expect(r.code).toBe(0)
+      })
+
+      for (const [name, entries] of [
+        ['a full id', ['tools@mkt-a']],
+        ['a bare name matching two ids', ['tools']],
+        ['both forms and the channel plugin', ['discord', 'remember@mkt-a', 'tools', 'other']],
+      ] as const) {
+        test(`${name} matches without a warning`, () => {
+          const r = check([...entries])
+          expect(lines(r).every(l => l.startsWith('PASS'))).toBe(true)
+          expect(lines(r).length).toBeGreaterThan(0)
+          expect(r.code).toBe(0)
+        })
+      }
+
+      for (const [name, entry] of [
+        ['a name that is not installed', 'nope'],
+        ['a marketplace that is not the installed one', 'tools@mkt-c'],
+        ['a bare name given with a trailing space', 'tools '],
+        ['another case', 'Tools'],
+        ['an empty entry', ''],
+      ] as const) {
+        test(`warns for ${name}`, () => {
+          const r = check(['remember', entry])
+          expect(r.find('WARN', 'plugins')).toEqual([
+            `WARN plugins — test-one: ${JSON.stringify(entry)} matches no installed plugin`,
+          ])
+          expect(r.code).toBe(0)
+        })
+      }
+
+      test('warns once for each entry that matches nothing', () => {
+        const r = check(['x', 'y@z', 'tools'])
+        expect(r.find('WARN', 'plugins')).toHaveLength(2)
+      })
+
+      test('an empty list keeps only the channel plugin, and says memory capture is off', () => {
+        const r = check([])
+        const note = lines(r).join('\n')
+        expect(r.find('WARN', 'plugins')).toEqual([])
+        expect(note).toContain('remember')
+        expect(note).toContain('memory capture is off')
+        expect(r.code).toBe(0)
+      })
+
+      test('no note when remember is kept, by either form', () => {
+        for (const entry of ['remember', 'remember@mkt-a']) {
+          expect(lines(check([entry])).join('\n')).not.toContain('memory capture')
+        }
+      })
+
+      test('no note when remember is not installed', () => {
+        expect(lines(check([], ['discord@claude-plugins-official', 'tools@mkt-a'])).join('\n')).not.toContain('memory capture')
+      })
+
+      test('a note for every installed remember that is not kept', () => {
+        const r = check(['remember@mkt-a'], [...INSTALLED, 'remember@mkt-b'])
+        expect(lines(r).join('\n')).toContain('remember@mkt-b')
+      })
+
+      for (const [name, value] of [
+        ['a string', 'tools'], ['an object', { tools: true }], ['a number', 3], ['a list with a number', ['tools', 3]],
+        ['a list with null', [null]],
+      ] as const) {
+        test(`warns that ${name} is not a list of names, and that nothing is restricted`, () => {
+          const r = check(value)
+          expect(r.find('WARN', 'plugins')).toEqual([expect.stringContaining('not a list of names')])
+          expect(r.find('WARN', 'plugins')[0]).toContain('not restricted')
+          expect(r.code).toBe(0)
+        })
+      }
+
+      test('warns that the restriction is not applied when the installed plugins cannot be read', () => {
+        const r = check(['tools'], null)
+        expect(r.find('WARN', 'plugins')).toEqual([expect.stringContaining('cannot be read')])
+        expect(r.find('WARN', 'plugins')[0]).toContain('not applied')
+        const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
+        put(file, '{')
+        expect(doctor().find('WARN', 'plugins')).toHaveLength(1)
+        put(file, '{"plugins":[]}')
+        expect(doctor().find('WARN', 'plugins')).toHaveLength(1)
+      })
+
+      test('a bot without the key needs no installed list', () => {
+        const r = check(undefined, null)
+        expect(r.find('WARN', 'plugins')).toEqual([])
+      })
+
+      test('an entry that holds a token is not printed', () => {
+        const r = check([TOKEN, SHAPED])
+        expect(r.find('WARN', 'plugins')).toHaveLength(2)
+      })
+
+      test('each bot gets its own lines', () => {
+        installedIds(...INSTALLED)
+        writeBots({
+          'test-one': { token: TOKEN, project, plugins: ['nope'] },
+          'test-two': { token: TOKEN, project, plugins: [] },
+          'test-three': { token: TOKEN, project },
+        })
+        const out = lines(doctor())
+        expect(out.filter(l => l.includes('test-one')).some(l => l.startsWith('WARN'))).toBe(true)
+        expect(out.filter(l => l.includes('test-two'))).toHaveLength(1)
+        expect(out.filter(l => l.includes('test-three'))).toHaveLength(1)
+      })
+    })
+
+    test('a reset marker is a healthy pin and says what happens next', () => {
+      put(inTarget('run/test-one/session.json'), '{"reset":true,"at":"2026-12-02T00:00:00Z"}')
+      const r = doctor()
+      expect(r.find('PASS', 'pin')).toEqual(['PASS pin — test-one: a new conversation starts on the next message'])
+      expect(r.find('WARN', 'pin')).toEqual([])
+      expect(r.code).toBe(0)
+    })
+
+    test('a marker that is not a reset is still judged by its transcript', () => {
+      put(inTarget('run/test-one/session.json'), '{"reset":false,"transcript_path":"/nope/t.jsonl"}')
+      expect(doctor().find('WARN', 'pin')).toHaveLength(1)
+      put(inTarget('run/test-one/session.json'), '{"reset":"yes"}')
+      expect(doctor().find('WARN', 'pin')).toHaveLength(1)
+    })
+
     test('relay is not checked under the skip switch', () => {
       oneBot({ permission_mode: 'auto' })
       expect(doctor().find('WARN', 'relay')[0]).toContain('skipped')
@@ -1463,7 +1668,9 @@ describe('doctor.sh', () => {
     const settings = {
       label: 'One', project: null, model: null, effort: null, permission_mode: null, approval_channel: null,
       idle_timeout_minutes: null, timeout_hours: null, auto_recover_rate_limit: null,
+      plugins: null, new_conversation_after_hours: null, conversation: 'none',
     }
+    const pinFile = (body: unknown) => put(inTarget('run/test-one/session.json'), JSON.stringify(body))
 
     test('a fresh status.json supplies the runtime fields', () => {
       daemonStatus(5)
@@ -1475,12 +1682,157 @@ describe('doctor.sh', () => {
         service: 'unknown',
         daemon: { version: '2.0.0', pid: 123, started_at: expect.any(String), updated_at: expect.any(String) },
         config: { owner_id: '123456789', default_project: project },
+        installed_plugins: ['discord-sentinel@discord-sentinel'],
         bots: {
           'test-one': {
             ...settings, auto_recover_rate_limit: false, timeout_hours: 0,
             personality: true, status: 'active', session,
           },
         },
+      })
+    })
+
+    describe('plugins, conversation and installed plugins', () => {
+      const states = (out: any) => out.bots['test-one']
+
+      test('the installed ids are sorted, and empty without the file', () => {
+        installedIds('zeta@m', 'alpha@m', 'discord@claude-plugins-official')
+        expect(status().installed_plugins).toEqual([
+          'alpha@m', 'discord-sentinel@discord-sentinel', 'discord@claude-plugins-official', 'zeta@m',
+        ])
+        rmSync(join(home, '.claude', 'plugins', 'installed_plugins.json'))
+        expect(status().installed_plugins).toEqual([])
+      })
+
+      for (const [name, content] of [['broken', '{'], ['a list', '[]'], ['no plugins key', '{}'], ['plugins as a list', '{"plugins":["a"]}']]) {
+        test(`${name} installed_plugins.json gives an empty list`, () => {
+          put(join(home, '.claude', 'plugins', 'installed_plugins.json'), content)
+          expect(status().installed_plugins).toEqual([])
+        })
+      }
+
+      for (const source of ['fallback', 'daemon'] as const) {
+        describe(`from ${source}`, () => {
+          const arrange = () => { if (source === 'daemon') daemonStatus(5) }
+
+          test('plugins and the hours are carried as written', () => {
+            arrange()
+            oneBot({ plugins: ['tools', 'remember@m'], new_conversation_after_hours: 8 })
+            expect(states(status())).toMatchObject({ plugins: ['tools', 'remember@m'], new_conversation_after_hours: 8 })
+            expect(status().source).toBe(source)
+          })
+
+          test('an empty list stays an empty list', () => {
+            arrange()
+            oneBot({ plugins: [] })
+            expect(states(status()).plugins).toEqual([])
+          })
+
+          for (const [name, extra] of [
+            ['unset', {}],
+            ['a string for plugins', { plugins: 'tools' }],
+            ['a list holding a number', { plugins: ['tools', 3] }],
+            ['an object for plugins', { plugins: {} }],
+            ['text for the hours', { new_conversation_after_hours: '8' }],
+            ['zero hours', { new_conversation_after_hours: 0 }],
+            ['negative hours', { new_conversation_after_hours: -2 }],
+            ['null', { plugins: null, new_conversation_after_hours: null }],
+          ] as const) {
+            test(`${name} is reported as null`, () => {
+              arrange()
+              oneBot(extra)
+              expect(states(status())).toMatchObject({ plugins: null, new_conversation_after_hours: null })
+            })
+          }
+
+          test('fractions of an hour are kept', () => {
+            arrange()
+            oneBot({ new_conversation_after_hours: 0.5 })
+            expect(states(status()).new_conversation_after_hours).toBe(0.5)
+          })
+
+          test('no pin means no conversation', () => {
+            arrange()
+            expect(states(status()).conversation).toBe('none')
+          })
+
+          test('a pin means a pinned conversation', () => {
+            arrange()
+            pinFile({ session_id: SESSION_ID, transcript_path: '/t.jsonl', cwd: '/p' })
+            expect(states(status()).conversation).toBe('pinned')
+          })
+
+          test('a reset marker means a new conversation on the next message', () => {
+            arrange()
+            pinFile({ reset: true, at: '2026-12-02T00:00:00Z' })
+            expect(states(status()).conversation).toBe('new-on-next-message')
+          })
+
+          for (const [name, body] of [
+            ['a pin without a transcript path', { session_id: SESSION_ID }],
+            ['a pin with an id that is not a UUID', { session_id: 'x', transcript_path: '/t.jsonl' }],
+            ['an empty object', {}],
+            ['a reset that is not true', { reset: 'true' }],
+            ['an array', []],
+          ] as const) {
+            test(`${name} is no conversation`, () => {
+              arrange()
+              pinFile(body)
+              expect(states(status()).conversation).toBe('none')
+            })
+          }
+
+          test('a broken pin file is no conversation', () => {
+            arrange()
+            put(inTarget('run/test-one/session.json'), '{')
+            expect(states(status()).conversation).toBe('none')
+          })
+        })
+      }
+
+      describe('what the daemon says about the conversation', () => {
+        const daemonSays = (conversation: unknown) => put(inTarget('status.json'), JSON.stringify({
+          version: '2.1.0', pid: 123, started_at: iso(3600), updated_at: iso(5),
+          bots: { 'test-one': { status: 'idle', session: null, conversation } },
+        }))
+
+        for (const value of ['pinned', 'new-on-next-message', 'none']) {
+          test(`${value} is taken over from status.json`, () => {
+            pinFile(value === 'none' ? { session_id: SESSION_ID, transcript_path: '/t' } : { reset: true })
+            daemonSays(value)
+            const out = status()
+            expect(out.source).toBe('daemon')
+            expect(states(out).conversation).toBe(value)
+          })
+        }
+
+        for (const [name, value] of [['absent', undefined], ['unknown', 'maybe'], ['a number', 3], ['null', null]] as const) {
+          test(`a value that is ${name} falls back to the files`, () => {
+            pinFile({ reset: true })
+            daemonSays(value)
+            expect(states(status()).conversation).toBe('new-on-next-message')
+          })
+        }
+
+        test('settings still come from bots.json, not from the daemon', () => {
+          oneBot({ plugins: ['a'], new_conversation_after_hours: 3 })
+          put(inTarget('status.json'), JSON.stringify({
+            version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+            bots: { 'test-one': { status: 'idle', session: null, plugins: ['other'], new_conversation_after_hours: 99 } },
+          }))
+          expect(states(status())).toMatchObject({ plugins: ['a'], new_conversation_after_hours: 3 })
+        })
+      })
+
+      test('a token pasted into plugins is not printed', () => {
+        oneBot({ plugins: [TOKEN, SHAPED] })
+        const r = doctor(['--status'])
+        expect(JSON.parse(r.stdout).bots['test-one'].plugins).toEqual(['[redacted]', '[redacted]'])
+      })
+
+      test('the conversation of a bot with an invalid name is none', () => {
+        writeBots({ '../x': { token: TOKEN } })
+        expect(status().bots['../x']).toMatchObject({ conversation: 'none', plugins: null })
       })
     })
 
@@ -1519,7 +1871,10 @@ describe('doctor.sh', () => {
 
     test('with nothing installed it still answers', () => {
       const out = status({ SENTINEL_DIR: sibling('nothing-here') })
-      expect(out).toEqual({ source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {} })
+      expect(out).toEqual({
+        source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {},
+        installed_plugins: ['discord-sentinel@discord-sentinel'],
+      })
     })
 
     test('a broken bots.json is reported without its content', () => {

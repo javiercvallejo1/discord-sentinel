@@ -137,6 +137,19 @@ describe('plugin manifests', () => {
   })
 
   // The plugin list comes from `doctor --status`; only /update reads that file, for installPath.
+  // The replies are quoted from the daemon, so that a change there shows up here.
+  test('the README quotes the /new and /sleep replies as the daemon sends them', async () => {
+    const { renderMessage } = await import('./sentinel/sentinel.ts')
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    for (const key of ['new_done', 'already_idle']) {
+      expect(readme).toContain(renderMessage(key, { label: 'Agent 1' }))
+    }
+  })
+
+  test('/doctor lists the plugins check', () => {
+    expect(readFileSync(join(COMMANDS_DIR, 'doctor.md'), 'utf8')).toMatch(/^\| `plugins` \|/m)
+  })
+
   test('/configure and /bots never read the plugins file', () => {
     for (const name of ['configure.md', 'bots.md']) {
       expect(readFileSync(join(COMMANDS_DIR, name), 'utf8')).not.toContain('installed_plugins.json')

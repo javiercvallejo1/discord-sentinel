@@ -12,7 +12,7 @@ function frontmatter(markdown: string): string {
   return markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
 }
 
-const { renderMessage } = await import('./sentinel/sentinel.ts')
+const { MESSAGES, renderMessage } = await import('./sentinel/sentinel.ts')
 
 describe('plugin manifests', () => {
   test('no command uses the ignored allowed_tools key', () => {
@@ -171,6 +171,12 @@ describe('plugin manifests', () => {
       renderMessage('project_failed', { ...base, reason: 'its folder does not exist' }),
     ]
     expect(replies.filter(reply => !readme.includes(reply))).toEqual([])
+  })
+
+  // Pending until project_removed is merged: the test skips itself while MESSAGES lacks it.
+  test.skipIf(!('project_removed' in MESSAGES))('the README quotes the project_removed reply as the daemon sends it', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    expect(readme).toContain(renderMessage('project_removed', { label: 'Agent 1', project: 'docs' }))
   })
 
   test('the README quotes the project_missing reply as the daemon sends it', () => {

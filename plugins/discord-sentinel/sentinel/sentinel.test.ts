@@ -45,6 +45,7 @@ import {
   monitorTick,
   newBotState,
   parseIdleCommand,
+  validPlugins,
   normalizePermissionMode,
   parseRegistry,
   parseRuntimeManifest,
@@ -522,7 +523,7 @@ describe('conversationExpired', () => {
     for (const limit of [undefined, null, 0, -1, NaN, Infinity, '', 'soon', {}]) {
       expect(conversationExpired(hours(1000), limit as any, now)).toBe(false)
     }
-    expect(conversationExpired(hours(1000), '2' as any, now)).toBe(true)  // hand-edited text
+    expect(conversationExpired(hours(1000), '2' as any, now)).toBe(false)  // text is not a number
   })
 })
 
@@ -695,6 +696,14 @@ describe('resolvePlugins', () => {
   })
 })
 
+describe('validPlugins', () => {
+  test('is the list when every entry is text, and null for anything else', () => {
+    expect(validPlugins(['a', 'b@m'])).toEqual(['a', 'b@m'])
+    expect(validPlugins([])).toEqual([])
+    for (const bad of [undefined, null, 'a', 7, {}, ['a', 7], [null], [['a']]]) expect(validPlugins(bad)).toBeNull()
+  })
+})
+
 describe('readInstalledPluginIds', () => {
   let dir: string
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-installed-')) })
@@ -735,14 +744,15 @@ describe('bot-hook.sh contract', () => {
     return { settings, output: spawnSync('bash', ['-c', command], { input: JSON.stringify(input) }).stdout.toString() }
   }
 
-  test('the allowed command is the one the hook tells the model to run for /sleep', () => {
+  // The run directory has a space and an apostrophe in it: both lines must quote it alike.
+  test('the allowed commands are the ones the hook tells the model to run for /sleep and /new', () => {
     const { settings, output } = sessionStart({ source: 'startup' })
-    const told = output.match(/then run exactly: (.*)$/m)![1]
-    const [sleep, fresh] = settings.permissions.allow
-    expect(sleep).toBe(`Bash(${told})`)
-    // /new is allowed the same way: the same quoting, the file next to it.
-    expect(fresh).toBe(sleep.replace(/sleep'\)$/, "new')"))
-    expect(settings.permissions.allow).toHaveLength(2)
+    const told = [...output.matchAll(/then run exactly: (.*)$/gm)].map(match => match[1])
+    expect(told).toEqual([
+      `touch '${join(dir, 'run', 'test-hook', 'sleep').replaceAll("'", "'\\''")}'`,
+      `touch '${join(dir, 'run', 'test-hook', 'new').replaceAll("'", "'\\''")}'`,
+    ])
+    expect(settings.permissions.allow).toEqual(told.map(command => `Bash(${command})`))
   })
 
   test.skipIf(!hasJq)('the session.json the hook writes is read back as the pin', () => {
@@ -1030,13 +1040,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'new', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'new', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -1145,7 +1155,18 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     test('disables the plugins a bot does not keep, and says which entries match nothing', async () => {
       await launch({ plugins: ['remember', 'ghost'] })
       expect(settingsOnDisk().enabledPlugins).toEqual({ 'tools@market': false })
-      expect(logged()).toContain(`[${WAKE_BOT}] plugins: 'ghost' is not installed`)
+      expect(logged()).toContain(`[${WAKE_BOT}] plugins: "ghost" is not installed`)
+    }, 20000)
+
+    test('says once per launch that an invalid list limits nothing', async () => {
+      await launch({ plugins: ['tools', 7] })
+      expect(settingsOnDisk()).not.toHaveProperty('enabledPlugins')
+      expect(logged()).toContain(`[${WAKE_BOT}] plugins: must be a list of names — not limiting plugins`)
+    }, 20000)
+
+    test('writes an entry into the log as JSON, so it cannot break the line', async () => {
+      await launch({ plugins: ['ghost "one"\nnext'] })
+      expect(logged()).toContain(`[${WAKE_BOT}] plugins: "ghost \\"one\\"\\nnext" is not installed`)
     }, 20000)
 
     test('leaves plugins alone for a bot with no list, and when installed_plugins.json cannot be read', async () => {
@@ -1705,15 +1726,15 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       expect(sent).toEqual([doneMessage(), doneMessage()])
     })
 
-    test('ignores a request left by an earlier session', async () => {
+    // A request is never lost: a file that predates the session still asks.
+    test('counts a request file that is older than the session', async () => {
       const child = liveSession()
       const state = launched()
       put('new')
       utimesSync(newFile(), new Date(hourAgo), new Date(hourAgo))
-      await ticks(state, 2)
-      expect(existsSync(lock())).toBe(true)
-      expect(conversationState(run())).not.toBe('new-on-next-message')
-      child.kill()
+      await monitorTick(name, state, io)
+      await child.exited
+      expect(logged()).toContain(`[${name}] Ending session: new`)
     })
 
     test('lets /new win over /sleep when both are there', async () => {
@@ -3184,7 +3205,8 @@ describe('buildStatus', () => {
     expect(entry({ plugins: [] })).toMatchObject({ plugins: [], new_conversation_after_hours: null })
     expect(entry({ plugins: ['remember', 'tools@m'], new_conversation_after_hours: 12 }))
       .toMatchObject({ plugins: ['remember', 'tools@m'], new_conversation_after_hours: 12 })
-    expect(entry({ plugins: 'remember', new_conversation_after_hours: '6' })).toMatchObject({ plugins: null, new_conversation_after_hours: 6 })
+    expect(entry({ plugins: 'remember', new_conversation_after_hours: '6' })).toMatchObject({ plugins: null, new_conversation_after_hours: null })
+    expect(entry({ plugins: ['a', 7] }).plugins).toBeNull()
     for (const nonsense of [0, -1, 'soon', null, NaN]) {
       expect(entry({ new_conversation_after_hours: nonsense }).new_conversation_after_hours).toBeNull()
     }
@@ -3861,6 +3883,144 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a registry reload', ()
   })
 })
 
+describe('a reset that fails is reported', () => {
+  const rv = `test-failed-${process.pid}`
+  const run = () => runDirFor(rv)
+  const data = (content: string) => ({ channel_id: '1', id: '2', author: { id: '1', username: 'o' }, content, attachments: [] })
+  let replies: string[]
+  let spawned: number
+  const io: any = {
+    isRegistered: () => true, disconnect: async () => {}, connect: async () => {}, notify: async () => {},
+    spawn: async () => { spawned++; return null }, reply: async (_: any, text: string) => { replies.push(text) },
+  }
+  beforeEach(() => { replies = []; spawned = 0; rmSync(run(), { recursive: true, force: true }) })
+  afterEach(() => { rmSync(run(), { recursive: true, force: true }) })
+  const blocked = () => { mkdirSync(join(run(), '..'), { recursive: true }); writeFileSync(run(), 'not a directory') }
+  const failed = renderMessage('new_failed', { label: 'Review' })
+
+  test('says so in words that match the failure', () => {
+    expect(failed).toBe('⚠️ **Review** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.')
+  })
+
+  test('a bare /new says it failed, not that it worked', async () => {
+    blocked()
+    await handleWake(rv, newBotState({ token: 't', label: 'Review' }), data('/new'), io)
+    expect(replies).toEqual([failed])
+  })
+
+  test('/new with text says it failed and does not wake the bot or start a cooldown', async () => {
+    blocked()
+    const state = newBotState({ token: 't', label: 'Review' })
+    await handleWake(rv, state, data('/new hello'), io)
+    expect(replies).toEqual([failed])
+    expect([spawned, state.status, state.lastWakeAt]).toEqual([0, 'idle', undefined])
+  })
+
+  test('a failed reset leaves no temporary file behind, and the pin where it was', () => {
+    mkdirSync(run(), { recursive: true })
+    const pin = JSON.stringify({ session_id: UUID, transcript_path: '/t.jsonl' })
+    writeFileSync(join(run(), 'session.json'), pin)
+    mkdirSync(join(run(), 'session.json.previous', 'keep'), { recursive: true })
+    expect(() => resetConversation(rv)).toThrow()
+    expect(readFileSync(join(run(), 'session.json'), 'utf8')).toBe(pin)
+    expect(readdirSync(run()).sort()).toEqual(['session.json', 'session.json.previous'])
+  })
+
+  test('a reset that works replaces the pin in one rename, whatever .previous held before', () => {
+    mkdirSync(run(), { recursive: true })
+    writeFileSync(join(run(), 'session.json'), 'new pin')
+    writeFileSync(join(run(), 'session.json.previous'), 'older')
+    resetConversation(rv)
+    expect(readFileSync(join(run(), 'session.json.previous'), 'utf8')).toBe('new pin')
+    expect(conversationState(run())).toBe('new-on-next-message')
+    expect(readdirSync(run()).sort()).toEqual(['session.json', 'session.json.previous'])
+  })
+})
+
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /new request is never lost', () => {
+  const rv = `test-lost-${process.pid}`
+  const run = () => runDirFor(rv)
+  const newFile = () => join(run(), 'new')
+  let dir: string
+  let pid: number | null
+  let sent: string[]
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-lost-'))
+    pid = null; sent = []
+    mkdirSync(run(), { recursive: true })
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+  })
+  afterEach(() => {
+    quitAndKill(`claude-${rv}`, pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const savePin = () => writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: '/t.jsonl' }))
+  const done = renderMessage('new_done', { label: 'Lost' })
+
+  test('is honoured at launch: reset first, then a fresh launch, and the file is gone', async () => {
+    savePin()
+    writeFileSync(newFile(), '')
+    const launched = await spawnSession(rv, { token: 't', label: 'Lost', project: join(dir, 'project') })
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    const args = await recordedArgs(dir)
+    expect(args).not.toContain('--resume')
+    expect(args).not.toContain('--continue')
+    expect(existsSync(newFile())).toBe(false)
+    expect(existsSync(join(run(), 'session.json.previous'))).toBe(true)
+  }, 20000)
+
+  test('is honoured when the daemon finds the bot idle, and the owner is told', async () => {
+    savePin()
+    writeFileSync(newFile(), '')
+    const state = newBotState({ token: 't', label: 'Lost' })
+    const io: any = { listScreenIds: () => [], captureScreen: async () => '', connect: async () => {}, isRegistered: () => true,
+      notify: async (m: string) => { sent.push(m) } }
+    await monitorTick(rv, state, io)
+    expect(conversationState(run())).toBe('new-on-next-message')
+    expect(existsSync(newFile())).toBe(false)
+    expect(sent).toEqual([done])
+  })
+
+  test('is honoured when the daemon connects at start-up, and the owner is told', async () => {
+    savePin()
+    writeFileSync(newFile(), '')
+    const state = newBotState({ token: 't', label: 'Lost' })
+    const client = { login: async () => {}, destroy: () => {} } as any
+    await connectBot(rv, state, { createClient: () => client, isRegistered: () => true, notify: async m => { sent.push(m) } })
+    expect(conversationState(run())).toBe('new-on-next-message')
+    expect(existsSync(newFile())).toBe(false)
+    expect(sent).toEqual([done])
+  })
+
+  test('is answered with new_failed when it cannot be honoured, and not asked again', async () => {
+    savePin()
+    mkdirSync(join(run(), 'session.json.previous', 'keep'), { recursive: true })
+    writeFileSync(newFile(), '')
+    const state = newBotState({ token: 't', label: 'Lost' })
+    const io: any = { listScreenIds: () => [], captureScreen: async () => '', connect: async () => {}, isRegistered: () => true,
+      notify: async (m: string) => { sent.push(m) } }
+    await monitorTick(rv, state, io)
+    await monitorTick(rv, state, io)
+    expect(sent).toEqual([renderMessage('new_failed', { label: 'Lost' })])
+    expect(conversationState(run())).toBe('pinned')
+  })
+
+  test('a sleep request is still left to the session that asked', async () => {
+    const transcript = join(dir, 't.jsonl')
+    writeFileSync(transcript, '{}\n')
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+    writeFileSync(join(run(), 'sleep'), '')
+    const launched = await spawnSession(rv, { token: 't', label: 'Lost', project: join(dir, 'project') })
+    pid = launched?.pid ?? null
+    expect(existsSync(join(run(), 'sleep'))).toBe(false)
+    expect(launched?.resume).toBe('pinned')
+  }, 20000)
+})
+
 describe('parseIdleCommand', () => {
   test('reads /new and /sleep, in any case, with or without text after them', () => {
     expect(parseIdleCommand('/new')).toEqual({ name: 'new', rest: '' })
@@ -3878,3 +4038,135 @@ describe('parseIdleCommand', () => {
   })
 })
 
+
+// ── Findings of the cross-lane review of the 2.1 daemon work ─────────────────
+describe('cross-lane review of the 2.1 daemon work', () => {
+  const rv = `test-rv-${process.pid}`
+  const PIN_UUID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
+  const run = () => runDirFor(rv)
+  const sent: string[] = []
+  let children: Array<{ kill: () => void }> = []
+  const pinFile = () => join(run(), 'session.json')
+  const writePin = () => {
+    mkdirSync(run(), { recursive: true, mode: 0o700 })
+    writeFileSync(pinFile(), JSON.stringify({ session_id: PIN_UUID, transcript_path: join(run(), 't.jsonl'), source: 'startup' }))
+  }
+
+  beforeEach(() => {
+    sent.length = 0
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(join(sentinelRoot(), 'locks'), { recursive: true })
+    rmSync(join(sentinelRoot(), 'locks', `${rv}.lock`), { force: true })
+  })
+  afterEach(() => {
+    for (const c of children) c.kill()
+    children = []
+    quitScreen(`claude-${rv}`)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(join(sentinelRoot(), 'locks', `${rv}.lock`), { force: true })
+  })
+
+  function sentinelRoot() { return dirname(dirname(run())) }
+
+  test('a reset that fails half way still leaves a pin file (never --continue)', () => {
+    writePin()
+    // The marker is written through "<file>.tmp-<pid>": make that impossible once
+    // the pin has been moved aside.
+    const blocker = join(run(), `session.json.tmp-${process.pid}`)
+    mkdirSync(blocker)
+    writeFileSync(join(blocker, 'x'), '')
+    try { resetConversation(rv) } catch {}
+    // The file's absence is what permits `--continue`, which resumes whichever
+    // conversation is newest in the folder: the one the owner asked to leave.
+    expect(existsSync(pinFile())).toBe(true)
+  })
+
+  test('a /new asked for by a session that is gone is still honoured after a daemon restart', async () => {
+    writePin()
+    writeFileSync(join(run(), 'new'), '')  // the model asked; the daemon was killed before the reclaim
+    const state = newBotState({ token: 't', label: 'Review' } as any)
+    const client = { login: async () => {}, destroy: () => {} } as any
+    await connectBot(rv, state, { createClient: () => client, isRegistered: () => true })
+    // Nothing else ever looks at that file: the next launch deletes it as stale.
+    expect(conversationState(run())).toBe('new-on-next-message')
+  })
+
+  test('a bare /new that cannot be carried out is answered, not dropped', async () => {
+    mkdirSync(join(run(), '..'), { recursive: true })
+    writeFileSync(run(), 'not a directory')  // run/<bot> cannot be created
+    const state = newBotState({ token: 't', label: 'Review' } as any)
+    state.status = 'idle'
+    const replies: string[] = []
+    const io: any = {
+      isRegistered: () => true, disconnect: async () => {}, connect: async () => {}, notify: async () => {},
+      spawn: async () => null, reply: async (_: any, text: string) => { replies.push(text) },
+    }
+    await handleWake(rv, state, { channel_id: '1', id: '2', author: { id: '1', username: 'o' }, content: '/new', attachments: [] }, io)
+    expect(replies.length).toBeGreaterThan(0)
+  })
+
+  test('the owner is not told "new conversation" when the reset failed', async () => {
+    writePin()
+    // renaming the pin onto a directory fails, so the reset cannot happen
+    mkdirSync(join(run(), 'session.json.previous', 'keep'), { recursive: true })
+    const child = Bun.spawn(['sleep', '20']); children.push(child)
+    writeFileSync(join(sentinelRoot(), 'locks', `${rv}.lock`), String(child.pid))
+    const state = newBotState({ token: 't', label: 'Review' } as any)
+    markLaunched(state, Date.now() - 5000, 'fresh')
+    state.expectReady = false
+    writeFileSync(join(run(), 'new'), '')
+    const io: any = {
+      listScreenIds: () => [`1.claude-${rv}`], captureScreen: async () => '', connect: async () => {},
+      isRegistered: () => true, notify: async (message: string) => { sent.push(message) },
+    }
+    await monitorTick(rv, state, io)   // ends the session
+    await child.exited
+    await monitorTick(rv, state, io)   // reclaims it
+    expect(conversationState(run())).toBe('pinned')   // the reset did not happen...
+    expect(sent.some(m => m.includes('will start a new conversation'))).toBe(false)  // ...so do not say it did
+  })
+
+  test('a plugins list holding something that is not a name restricts nothing (section 1: invalid)', async () => {
+    const config: any = { token: 't', label: 'Review', plugins: ['tools', 3] }
+    const state = newBotState(config)
+    const status = buildStatus({
+      version: 'x', pid: 1, startedAt: 0, now: 1, bots: new Map([[rv, state]]), defaultProject: '/p', conversationOf: () => 'none',
+    })
+    expect(status.bots[rv].plugins).toBeNull()
+  })
+
+  test('an entry with a line break cannot forge a log line', async () => {
+    const root = sentinelRoot()
+    mkdirSync(join(root, 'logs'), { recursive: true })
+    const installed = join(root, 'installed-rv8.json')
+    writeFileSync(installed, JSON.stringify({ plugins: { 'discord@claude-plugins-official': [] } }))
+    const fake = join(root, `fake-claude8-${process.pid}`)
+    writeFileSync(fake, '#!/bin/bash\nexec sleep 20\n', { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = fake
+    const entry = 'x\n[2026-01-01T00:00:00.000Z] [other-bot] Session ready'
+    const launched = await spawnSession(rv, { token: 't', label: 'Review', plugins: [entry], project: join(root, 'rv-project8') } as any, undefined, { installedPluginsPath: installed })
+    if (launched) children.push({ kill: () => { try { process.kill(launched.pid, 'SIGKILL') } catch {} } })
+    const log = readdirSync(join(root, 'logs')).map(f => readFileSync(join(root, 'logs', f), 'utf8')).join('')
+    expect(log.split('\n').filter(l => l.startsWith('[2026-01-01T00:00:00.000Z] [other-bot]'))).toEqual([])
+    rmSync(installed, { force: true })
+    rmSync(fake, { force: true })
+  }, 30000)
+
+  test('and the settings file does not disable anything for it', async () => {
+    const config: any = { token: 't', label: 'Review', plugins: ['tools', 3] }
+    const installed = join(sentinelRoot(), 'installed-rv.json')
+    writeFileSync(installed, JSON.stringify({ plugins: { 'discord@claude-plugins-official': [], 'remember@m': [], 'tools@m': [] } }))
+    const fake = join(sentinelRoot(), `fake-claude-${process.pid}`)
+    writeFileSync(fake, '#!/bin/bash\nexec sleep 20\n', { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = fake
+    const launched = await spawnSession(rv, { ...config, project: join(sentinelRoot(), 'rv-project') }, undefined, { installedPluginsPath: installed })
+    if (launched) children.push({ kill: () => { try { process.kill(launched.pid, 'SIGKILL') } catch {} } })
+    expect(launched).not.toBeNull()
+    const settings = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8'))
+    // 'remember' is disabled today although the list is not a valid one.
+    expect(settings).not.toHaveProperty('enabledPlugins')
+    rmSync(installed, { force: true })
+    rmSync(fake, { force: true })
+  }, 30000)
+})

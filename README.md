@@ -153,8 +153,8 @@ Run these inside Claude Code.
 | You send | Bot awake | Bot asleep |
 |---|---|---|
 | `/sleep` | The bot says goodbye and the session ends within a few seconds. | The bot answers that it is already asleep. No session starts. |
-| `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation. | The bot tells you at once that your next message starts a new conversation. No session starts. |
-| `/new some text` | Send `/new` first, then your message. | Starts a new conversation with `some text` as its first message, like any other wake. |
+| `/new` | The bot replies with one line and the session ends; asking in words to start a new conversation works too. Once the bot is back to idle, it tells you that your next message starts a new conversation. | The bot tells you at once that your next message starts a new conversation. No session starts. |
+| `/new some text` | Send `/new` first, then your message. | Starts a new conversation with `some text` as its first message, like any other wake. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is reset. |
 
 The previous conversation is kept on disk and the bot's memory files are untouched.
 
@@ -171,13 +171,14 @@ By default a bot's session loads every plugin you have installed, with their hoo
 | `["remember"]` | Discord, and every installed plugin named `remember`. |
 | `["remember@claude-plugins-official"]` | Discord, and exactly that plugin. |
 
-Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. The Discord channel plugin is always kept, whatever the list says. An entry that matches no installed plugin is ignored, and `/doctor` warns about it.
+Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Matching is exact and case sensitive. The Discord channel plugin is always kept, whatever the list says. An entry that matches no installed plugin is ignored, and `/doctor` warns about it. A plugin you install later is left out of that bot until you add it to the list.
 
 What to know before you use it:
 
 - Plugins left out do not load in that bot's sessions, so **their hooks stop running there**. Nothing is uninstalled, and your own sessions are not affected.
 - **Leaving out `remember` turns off memory capture for that bot.** If the bot should keep its memory, keep the plugin in the list.
 - The change applies from the bot's next session, and `/configure` lists the installed plugins to choose from.
+- If the list of installed plugins cannot be read, the bot is not limited at all; the daemon logs it and `/doctor` warns.
 
 ## Permissions and security
 
@@ -226,8 +227,8 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | A turn failed, with the error type, and the session has ended | DM the bot again. |
 | Sentinel started, managing N bots | Nothing: the daemon started or restarted. |
 | Updated to a version, restarting | Nothing. |
-| *Label* will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
-| *Label* is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
+| **Agent 1** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
+| **Agent 1** is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |

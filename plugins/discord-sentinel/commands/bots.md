@@ -24,7 +24,7 @@ It prints one JSON object:
 - `service`: `running`, `stopped` or `unknown`;
 - `daemon`: `version`, `pid`, `started_at`, `updated_at` (UTC), or `null` in a fallback;
 - `config`: `owner_id`, `default_project`;
-- `bots`: per bot, `personality`, `status`, `session`, and its settings exactly as written in `bots.json`, `null` when unset: `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins` (an array, or `null` for every plugin), `new_conversation_after_hours` and `conversation` (`pinned`, `new-on-next-message` or `none`; an older daemon may not report these three);
+- `bots`: per bot, `personality`, `status`, `session`, and its settings exactly as written in `bots.json`, `null` when unset: `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins` (an array, or `null` for every plugin), `new_conversation_after_hours` and `conversation` (`pinned`, `new-on-next-message` or `none`); an install older than 2.1 does not report these three or `installed_plugins`;
 - `installed_plugins`: the sorted ids of the installed plugins (not shown here).
 
 If `config` is null, there are no settings to show: if the command reported that `bots.json` is not valid JSON, point to `/doctor`, otherwise suggest `/install`; stop. If `bots` is empty, say no bots are registered and suggest `/add-bot`.

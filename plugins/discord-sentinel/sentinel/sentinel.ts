@@ -1022,8 +1022,6 @@ export function buildStatus(i: {
   for (const [name, state] of i.bots) {
     // Field by field: the config holds the token.
     const { config, sessionPid, sessionStartedAt } = state
-    // An idle bot is always settled; the next launch would do it anyway, and the status says what that launch does.
-    if (state.status === 'idle') settleProject(name, config)
     const here = resolveProject(name, config, SENTINEL_DIR, i.defaultProject)
     entries[name] = {
       label: config.label,
@@ -2529,6 +2527,12 @@ export async function connectBot(botName: string, state: BotState, deps: Connect
     return
   }
 
+  // The configuration may have changed while the daemon was down.
+  const settled = settleProject(botName, state.config)
+  if (settled.removed) {
+    notifyBot(botName, state, 'project_removed', { notify: deps.notify ?? notifyOwner }, { urgent: true, vars: { project: settled.removed } })
+  }
+
   // A /new or /project request left by a session that is gone: honoured now, never dropped.
   if (anyRequestExists(botName)) {
     announceHonoured(botName, state, honourRequests(botName, state.config), { notify: deps.notify ?? notifyOwner })
@@ -3127,22 +3131,28 @@ export async function applyRegistry(
       running.set(name, state)
       await io.connectAndMonitor(name, state)
     } else if (existing.config.token !== config.token) {
+      // Settled before the first await: nothing can look at the bot in between.
+      existing.config = config
+      settleIdle(name, existing, io)
       log(`[${name}] Token changed — reconnecting`)
       io.stopMonitor(existing)
       await io.disconnect(name, existing)
-      existing.config = config
       await io.connectAndMonitor(name, existing)
     } else {
       existing.config = config
-    }
-    // A project taken out of the configuration: the bot goes back to its own,
-    // unless a session is running or starting, whose files these are.
-    const kept = running.get(name)
-    if (kept && kept.status !== 'active' && kept.status !== 'spawning') {
-      const settled = settleProject(name, kept.config)
-      if (settled.removed) io.removed?.(name, kept, settled.removed)
+      settleIdle(name, existing, io)
     }
   }
+}
+
+/**
+ * A project taken out of the configuration: the bot goes back to its own, unless a
+ * session is running or starting, whose files these are. Said once to the owner.
+ */
+function settleIdle(botName: string, state: BotState, io: Pick<RegistryIO, 'removed'>) {
+  if (state.status === 'active' || state.status === 'spawning') return
+  const settled = settleProject(botName, state.config)
+  if (settled.removed) io.removed?.(botName, state, settled.removed)
 }
 
 async function syncBots() {

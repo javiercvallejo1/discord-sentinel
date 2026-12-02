@@ -5426,24 +5426,87 @@ describe('independent review of the slice 2 daemon work', () => {
     expect(existsSync(join(precious, 'notes.txt'))).toBe(true)
   })
 
-  test('the status tells what the next launch will do after the current project was removed from the configuration', () => {
-    const main = folder('main')
-    const gone = folder('gone')
-    const cfg: any = { token: 't', label: 'Review', project: main, projects: { beta: folder('beta') } }
-    // default's own conversation is parked; alpha (no longer configured) is current
-    const defaultTranscript = join(work, 'default.jsonl')
-    writeFileSync(defaultTranscript, '')
-    mkdirSync(join(run(), 'pins'), { recursive: true })
-    writeFileSync(join(run(), 'pins', 'default.json'), JSON.stringify({ session_id: UUID_X, transcript_path: defaultTranscript, cwd: main }))
-    writeFileSync(join(run(), 'project'), 'alpha\n')
-    writePin({ session_id: '1111aaaa-0000-4000-8000-000000000000', transcript_path: defaultTranscript, cwd: gone })
-    const state = newBotState(cfg)
-    const status = buildStatus({ version: 'x', pid: 1, startedAt: 0, now: 1, bots: new Map([[bot, state]]), defaultProject: main })
-    // The next launch settles the bot back to default and resumes default's own conversation.
-    const settled = settleProject(bot, cfg)
-    expect(settled.name).toBe('default')
-    expect(conversationState(run(), { folder: main, named: false })).toBe('pinned')
-    expect(status.bots[bot].conversation).toBe('pinned')
+  // A project is removed from the configuration; default's own conversation is parked, and
+  // the pin on disk is the removed project's. However the bot gets settled, the status then
+  // says what the next launch does, and the owner is told once.
+  describe('a project removed from the configuration', () => {
+    const removedMessage = '**Review** went back to its main folder: its project **alpha** is no longer configured. Its conversation there is kept and returns if the project is configured again.'
+    let main: string
+    let cfg: any
+    const arrange = () => {
+      main = folder('main')
+      cfg = { token: 't', label: 'Review', project: main, projects: { beta: folder('beta') } }
+      const transcript = join(work, 'default.jsonl')
+      writeFileSync(transcript, '')
+      mkdirSync(join(run(), 'pins'), { recursive: true })
+      writeFileSync(join(run(), 'pins', 'default.json'), JSON.stringify({ session_id: UUID_X, transcript_path: transcript, cwd: main }))
+      writeFileSync(join(run(), 'project'), 'alpha\n')
+      writePin({ session_id: '1111aaaa-0000-4000-8000-000000000000', transcript_path: transcript, cwd: folder('gone') })
+    }
+    const statusOf = (state: any) =>
+      buildStatus({ version: 'x', pid: 1, startedAt: 0, now: 1, bots: new Map([[bot, state]]), defaultProject: main }).bots[bot]
+
+    test('buildStatus only reads: an unsettled bot is described and nothing on disk changes', () => {
+      arrange()
+      const before = [readFileSync(join(run(), 'project'), 'utf8'), readFileSync(join(run(), 'session.json'), 'utf8')]
+      statusOf(newBotState(cfg))
+      expect([readFileSync(join(run(), 'project'), 'utf8'), readFileSync(join(run(), 'session.json'), 'utf8')]).toEqual(before)
+      expect(existsSync(join(run(), 'pins', 'alpha.json'))).toBe(false)
+    })
+
+    test('while the bot is idle (a reload): settled, told once, and the status says the next launch resumes default', async () => {
+      arrange()
+      const told: string[] = []
+      const state = newBotState({ ...cfg, projects: { alpha: folder('alpha'), beta: folder('beta') } })
+      state.status = 'idle'
+      const io = { stopMonitor: () => {}, disconnect: async () => {}, connectAndMonitor: async () => {}, removed: (_: string, __: any, project: string) => { told.push(project) } }
+      await applyRegistry({ [bot]: cfg }, new Map([[bot, state]]), io)
+      await applyRegistry({ [bot]: cfg }, new Map([[bot, state]]), io)
+      expect(told).toEqual(['alpha'])
+      expect(statusOf(state)).toMatchObject({ current_project: 'default', conversation: 'pinned' })
+    })
+
+    test('in a reload that also changes the token, before the first await: nobody can settle it first', async () => {
+      arrange()
+      const state = newBotState({ ...cfg, token: 'old', projects: { alpha: folder('alpha') } })
+      state.status = 'idle'
+      const seen: string[] = []
+      const io = {
+        stopMonitor: () => {},
+        disconnect: async () => { seen.push(readCurrentProject(bot)) },  // runs after the first await
+        connectAndMonitor: async () => {},
+        removed: () => { seen.push('told') },
+      }
+      await applyRegistry({ [bot]: { ...cfg, token: 'new' } }, new Map([[bot, state]]), io)
+      expect(seen).toEqual(['told', 'default'])
+    })
+
+    test('while the bot is in a session (reclaim): settled when it ends, told once after the connect', async () => {
+      arrange()
+      const sent: string[] = []
+      const state = newBotState(cfg)
+      markLaunched(state, Date.now() - 60_000, 'fresh')
+      state.readyAt = Date.now() - 50_000
+      state.expectReady = false
+      const io: any = { listScreenIds: () => [], captureScreen: async () => '', connect: async (_: string, st: any) => { st.status = 'idle' }, isRegistered: () => true, notify: async (m: string) => { sent.push(m) } }
+      await monitorTick(bot, state, io)
+      await monitorTick(bot, state, io)
+      expect(sent).toEqual([removedMessage])
+      expect(statusOf(state)).toMatchObject({ current_project: 'default', conversation: 'pinned' })
+    })
+
+    test('while the daemon was down (connect at start): settled, told once, and the status says the next launch resumes default', async () => {
+      arrange()
+      const sent: string[] = []
+      const state = newBotState(cfg)
+      const client = { login: async () => {}, destroy: () => {} } as any
+      const deps = { createClient: () => client, isRegistered: () => true, notify: async (m: string) => { sent.push(m) } }
+      await connectBot(bot, state, deps)
+      state.status = 'idle'
+      await connectBot(bot, state, deps)
+      expect(sent).toEqual([removedMessage])
+      expect(statusOf(state)).toMatchObject({ current_project: 'default', conversation: 'pinned' })
+    })
   })
 
   test('new and switch together, found while idle, give one notice and one reset of the project switched to', async () => {

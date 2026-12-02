@@ -43,6 +43,6 @@ One table, one row per bot:
 - **Permission mode**: `bypass (default)` when null.
 - **Personality**: yes / no.
 
-Under the table, add one line for each bot that has `approval_channel` set, `idle_timeout_minutes` above 0 or `new_conversation_after_hours` set, saying which: approval hook on (channel ID), idle timeout (minutes), new conversation after (hours).
+Under the table, add one line for each bot that has `approval_channel` set, `idle_timeout_minutes` above 0 or `new_conversation_after_hours` set, saying which: approval hook on (channel ID), idle timeout (minutes), new conversation after (hours). `--status` cannot tell whether a configured project's folder exists: point to `/doctor` for problems with a project's folder.
 
 Then state the daemon's version, PID and last update. If `source` is `fallback`, say instead that status and session came from lock files, and give the `service` state.

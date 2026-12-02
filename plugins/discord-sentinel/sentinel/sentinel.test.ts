@@ -554,16 +554,59 @@ describe('the pin file: folder, reset marker, conversation state', () => {
     expect(sameFolder('/gone/a', '/gone/a')).toBe(true)  // neither exists: the paths themselves
   })
 
-  test('tells a saved conversation, a reset and nothing apart', () => {
-    expect(conversationState(run)).toBe('none')
-    pinFile()
-    expect(conversationState(run)).toBe('pinned')
-    writeFileSync(join(run, 'session.json'), '{}\n')  // a pin set aside after a failed resume
-    expect(conversationState(run)).toBe('none')
-    writeFileSync(join(run, 'session.json'), 'not json')
-    expect(conversationState(run)).toBe('none')
-    resetConversation('a', dir)
-    expect(conversationState(run)).toBe('new-on-next-message')
+  // `pinned` only when the next launch would resume the conversation, by the
+  // rule the launch uses; a pin file that will not be resumed says a new one starts.
+  describe('conversationState', () => {
+    const folder = () => join(dir, 'project')
+    const transcript = () => join(dir, 't.jsonl')
+    const saved = (extra: object = {}) => {
+      writeFileSync(transcript(), '{}\n')
+      pinFile({ transcript_path: transcript(), ...extra })
+    }
+    const state = (hours?: unknown, now?: number) => conversationState(run, { folder: folder(), hours, now })
+
+    test('is none only when there is no pin file', () => {
+      expect(state()).toBe('none')
+      expect(conversationState(run)).toBe('none')
+    })
+
+    test('is pinned for a pin the next launch resumes', () => {
+      mkdirSync(folder())
+      saved()
+      expect(state()).toBe('pinned')
+      saved({ cwd: folder() })
+      expect(state(24)).toBe('pinned')
+      expect(conversationState(run)).toBe('pinned')  // no launch folder or limit known
+    })
+
+    test('says a new conversation starts for everything a launch would not resume', () => {
+      mkdirSync(folder())
+      resetConversation('a', dir)
+      expect(state()).toBe('new-on-next-message')
+      writeFileSync(join(run, 'session.json'), '{}\n')  // a pin set aside after a failed resume
+      expect(state()).toBe('new-on-next-message')
+      writeFileSync(join(run, 'session.json'), 'not json')
+      expect(state()).toBe('new-on-next-message')
+      pinFile()  // its transcript is gone
+      expect(state()).toBe('new-on-next-message')
+      expect(conversationState(run)).toBe('new-on-next-message')
+    })
+
+    test('says it for a pin made in another folder', () => {
+      mkdirSync(folder())
+      saved({ cwd: join(dir, 'elsewhere') })
+      expect(state()).toBe('new-on-next-message')
+    })
+
+    test('says it for a pin past its age limit, and only with a usable limit', () => {
+      mkdirSync(folder())
+      saved()
+      const at = new Date(Date.now() - 3 * 3_600_000)
+      utimesSync(transcript(), at, at)
+      expect(state(2)).toBe('new-on-next-message')
+      expect(state(4)).toBe('pinned')
+      for (const nonsense of [undefined, 0, -1, '2', null]) expect(state(nonsense)).toBe('pinned')
+    })
   })
 
   describe('resetConversation', () => {
@@ -3215,6 +3258,31 @@ describe('buildStatus', () => {
     }
   })
 
+  test('judges the conversation by the bot\'s own folder and limit', () => {
+    const name = `test-status2-${process.pid}`
+    const root = mkdtempSync(join(tmpdir(), 'sentinel-status2-'))
+    const transcript = join(root, 't.jsonl')
+    writeFileSync(transcript, '{}\n')
+    mkdirSync(runDirFor(name), { recursive: true })
+    writeFileSync(join(runDirFor(name), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript, cwd: join(root, 'a') }))
+    mkdirSync(join(root, 'a'))
+    const status = (config: object) => buildStatus({
+      version: '2.1.0', pid: 1, startedAt, now: startedAt, defaultProject: join(root, 'default'),
+      bots: new Map([[name, newBotState({ token, label: 'A', ...config })]]),
+    }).bots[name].conversation
+    try {
+      expect(status({ project: join(root, 'a') })).toBe('pinned')
+      expect(status({ project: join(root, 'b') })).toBe('new-on-next-message')
+      expect(status({})).toBe('new-on-next-message')  // the default folder is not where it ran
+      const old = new Date(Date.now() - 5 * 3_600_000)
+      utimesSync(transcript, old, old)
+      expect(status({ project: join(root, 'a'), new_conversation_after_hours: 1 })).toBe('new-on-next-message')
+    } finally {
+      rmSync(runDirFor(name), { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('reads the conversation from the bot\'s run directory unless told otherwise', () => {
     const name = `test-status-${process.pid}`
     const status = () => buildStatus({
@@ -3473,7 +3541,8 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
     const pinFile = () => join(runDirFor(name), 'session.json')
     const saved = () => {
       mkdirSync(runDirFor(name), { recursive: true })
-      writeFileSync(pinFile(), JSON.stringify({ session_id: UUID, transcript_path: '/t.jsonl' }))
+      writeFileSync(join(runDirFor(name), 't.jsonl'), '{}\n')
+      writeFileSync(pinFile(), JSON.stringify({ session_id: UUID, transcript_path: join(runDirFor(name), 't.jsonl') }))
     }
     const label = { label: 'Test Handle' }
     afterEach(() => { rmSync(runDirFor(name), { recursive: true, force: true }) })
@@ -3957,7 +4026,10 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /new request is neve
     rmSync(run(), { recursive: true, force: true })
     rmSync(dir, { recursive: true, force: true })
   })
-  const savePin = () => writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: '/t.jsonl' }))
+  const savePin = () => {
+    writeFileSync(join(run(), 't.jsonl'), '{}\n')
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: join(run(), 't.jsonl') }))
+  }
   const done = renderMessage('new_done', { label: 'Lost' })
 
   test('is honoured at launch: reset first, then a fresh launch, and the file is gone', async () => {
@@ -4049,6 +4121,7 @@ describe('cross-lane review of the 2.1 daemon work', () => {
   const pinFile = () => join(run(), 'session.json')
   const writePin = () => {
     mkdirSync(run(), { recursive: true, mode: 0o700 })
+    writeFileSync(join(run(), 't.jsonl'), '{}\n')
     writeFileSync(pinFile(), JSON.stringify({ session_id: PIN_UUID, transcript_path: join(run(), 't.jsonl'), source: 'startup' }))
   }
 

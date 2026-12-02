@@ -1000,7 +1000,7 @@ export function buildStatus(i: {
   now: number
   bots: Map<string, BotState>
   defaultProject: string
-  conversationOf?: (botName: string) => ConversationState  // Reads the bot's run directory by default
+  conversationOf?: (botName: string) => ConversationState  // Judged from the bot's run directory, folder and limit by default
 }): StatusFile {
   const iso = (ms: number) => new Date(ms).toISOString()
   const entries: StatusFile['bots'] = {}
@@ -1016,7 +1016,9 @@ export function buildStatus(i: {
       permission_mode: normalizePermissionMode(config.permission_mode),
       plugins: validPlugins(config.plugins),
       new_conversation_after_hours: conversationLimit(config.new_conversation_after_hours),
-      conversation: (i.conversationOf ?? (botName => conversationState(runDirFor(botName))))(name),
+      conversation: i.conversationOf?.(name) ?? conversationState(runDirFor(name), {
+        folder: config.project || i.defaultProject, hours: config.new_conversation_after_hours,
+      }),
       session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
         ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
         : null,
@@ -1452,7 +1454,13 @@ function conversationLimit(hours: unknown): number | null {
   return typeof hours === 'number' && Number.isFinite(hours) && hours > 0 ? hours : null
 }
 
-/** What session.json says about the conversation: a saved one, a reset, or nothing usable. */
+/**
+ * What the next message does about the bot's conversation. `pinned`: the saved
+ * one is resumed. `new-on-next-message`: a pin file exists but is not resumed (a
+ * reset marker, an unusable file, a transcript that is gone; and, when the launch
+ * folder and age limit are given, another folder or an expired conversation).
+ * `none`: there is no pin file.
+ */
 export type ConversationState = 'pinned' | 'new-on-next-message' | 'none'
 
 function isResetMarker(runDir: string): boolean {
@@ -1463,9 +1471,22 @@ function isResetMarker(runDir: string): boolean {
   }
 }
 
-export function conversationState(runDir: string): ConversationState {
-  if (isResetMarker(runDir)) return 'new-on-next-message'
-  return readSessionPin(runDir) ? 'pinned' : 'none'
+export function conversationState(
+  runDir: string,
+  launch: { folder?: string; hours?: unknown; now?: number } = {},
+): ConversationState {
+  if (!existsSync(join(runDir, 'session.json'))) return 'none'
+  const pin = readSessionPin(runDir)
+  const resume = chooseResume({
+    pinFileExists: true,
+    pin,
+    transcriptExists: !!pin && existsSync(pin.transcriptPath),
+    projectHasSessions: false,
+    reset: isResetMarker(runDir),
+    sameFolder: launch.folder === undefined || sameFolder(pin?.cwd, launch.folder),
+    expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), launch.hours, launch.now),
+  })
+  return resume.kind === 'pinned' ? 'pinned' : 'new-on-next-message'
 }
 
 /**

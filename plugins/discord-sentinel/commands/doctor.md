@@ -33,7 +33,8 @@ Give a one-line verdict, then every `FAIL` followed by every `WARN`, each with w
 | `trust` | Claude Code trusts the project folder | Run `claude` in that folder once and accept the prompt |
 | `personality` | The bot has a personality file | Nothing required: the next session asks for one. Or write it with `/configure` |
 | `lock` | Session lock and `screen` session agree | Follow the line: delete a stale lock only if no session is running; look at a stray session with `screen -r claude-<bot>` |
-| `pin` | The saved conversation's transcript exists | Nothing to repair: the next session starts fresh |
+| `pin` | The saved conversation's transcript exists. After `/new` the line says a new conversation starts on the next message, which is healthy | Nothing to repair: the next session starts fresh |
+| `plugins` | Each entry of a bot's `plugins` matches an installed plugin; notes when `remember` is installed but left out (memory capture is off for that bot) | Fix or remove the entry with `/configure`; keep `remember` in the list if the bot should keep its memory |
 | `online` | Only with `--online`: Discord accepts the bot's token | Reset the token in the Discord Developer Portal and store the new one with `/configure` |
 | `relay` | Claude Code is new enough to relay permission prompts for a non-`bypass` mode | Update Claude Code to 2.1.234 or later |
 | `logs` | The log folder exists with mode 0700; no tokens in log files | Fix the mode, or `/update` if the folder is missing. For a token: reset it in the Developer Portal, store the new one with `/configure`, delete the named file |

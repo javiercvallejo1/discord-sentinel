@@ -6,6 +6,8 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [How a session lives](#how-a-session-lives)
 - [Settings](#settings-botsjson)
 - [Commands](#commands)
+- [Commands you can send a bot](#commands-you-can-send-a-bot)
+- [Limiting a bot's plugins](#limiting-a-bots-plugins)
 - [Permissions and security](#permissions-and-security)
 - [When a bot is silent](#when-a-bot-is-silent)
 - [Trusting the project folder](#trusting-the-project-folder)
@@ -79,7 +81,7 @@ stateDiagram-v2
     Idle --> Waking: owner DM
     Waking --> Active: session reports ready
     Waking --> Idle: launch fails, session exits or trust prompt
-    Active --> Idle: /sleep, timeout, session exit, usage-limit prompt, authentication or account failure
+    Active --> Idle: /sleep, /new, timeout, session exit, usage-limit prompt, authentication or account failure
 ```
 
 | State | What you see |
@@ -87,17 +89,17 @@ stateDiagram-v2
 | Idle | The bot shows an idle status, "Watching Idle — *project* — DM to start". |
 | Waking | The bot replies that it is waking, then connects as the Claude session. Your message is passed to the session, so don't retype it. |
 | Active | You chat with Claude in the DM. The first reply answers the message that woke it. |
-| Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds. The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
+| Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds (`/new` ends it too; see [Commands you can send a bot](#commands-you-can-send-a-bot)). The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
 
 **A wake is not lost silently.** If the session exits before answering, the bot tells you. If you DM again within 15 seconds of the previous wake, it asks you to resend in a moment. Every failed turn is reported (repeats in quick succession are held back).
 
-The next DM resumes the same conversation. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too.
+The next DM resumes the same conversation, unless you started a new one with `/new`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the bot's current `project`. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. When a conversation is replaced, the sentinel does not delete it: it stays on disk until Claude Code's own cleanup removes it.
 
 The daemon also DMs you when it starts, when it updates itself, and when a session [needs attention](#messages-the-bot-sends-you).
 
 ## Settings: `bots.json`
 
-Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project` and `approval_channel` apply from the bot's next session.
+Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project`, `approval_channel`, `plugins` and `new_conversation_after_hours` apply from the bot's next session.
 
 ```json
 {
@@ -122,6 +124,8 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `timeout_hours` | number | `0` (off) | Ends the session this many hours after it started, busy or not. |
 | `approval_channel` | string | unset (off) | ID of your DM channel with the bot; turns on the [approval hook](#approval-hook). |
 | `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. See the limit below. |
+| `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin. `[]` keeps only Discord. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
+| `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
 
 The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
 
@@ -136,13 +140,44 @@ Run these inside Claude Code.
 | `/install` | Set up the daemon and your owner ID. |
 | `/add-bot [name]` | Register a bot, its personality and approval hook. |
 | `/remove-bot <name>` | Unregister a bot and end its session. |
-| `/bots` | Table of bots: status, session and settings. |
-| `/configure` | Show and change settings and personalities, or replace a bot's token. |
+| `/bots` | Table of bots: status, session, conversation, kept plugins and settings. |
+| `/configure` | Show and change settings (including `plugins` and `new_conversation_after_hours`) and personalities, or replace a bot's token. |
 | `/sentinel start\|stop\|status\|logs` | Manage the daemon. |
 | `/doctor [--online]` | Check the install and explain problems; `--online` also validates tokens with Discord. |
 | `/update` | Update the plugin, the daemon and, if needed, the service unit. |
 
-`/sleep` is different: send it **to the bot in Discord** to end its session.
+## Commands you can send a bot
+
+`/sleep` and `/new` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+
+| You send | Bot awake | Bot asleep |
+|---|---|---|
+| `/sleep` | The bot says goodbye and the session ends within a few seconds. | The bot answers that it is already asleep. No session starts. |
+| `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation. | The bot tells you at once that your next message starts a new conversation. No session starts. |
+| `/new some text` | Send `/new` first, then your message. | Starts a new conversation with `some text` as its first message, like any other wake. |
+
+The previous conversation is kept on disk and the bot's memory files are untouched.
+
+**Why start new conversations.** A bot resumes its saved conversation on every wake, and that conversation grows with every wake: each one re-attaches the whole conversation's context before your message is read, so a long-lived conversation costs more to wake than a new one. Send `/new` when a topic is finished, or set `new_conversation_after_hours` so that a conversation that has been quiet for that long is replaced at the next wake by itself. Limiting a bot's plugins trims the start-up of a session, but does not stop the growth.
+
+## Limiting a bot's plugins
+
+By default a bot's session loads every plugin you have installed, with their hooks, as your own sessions do. The `plugins` key limits that for one bot:
+
+| `plugins` | Plugins the bot's sessions keep |
+|---|---|
+| absent | Every plugin, as before. |
+| `[]` | Only the Discord channel plugin. |
+| `["remember"]` | Discord, and every installed plugin named `remember`. |
+| `["remember@claude-plugins-official"]` | Discord, and exactly that plugin. |
+
+Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. The Discord channel plugin is always kept, whatever the list says. An entry that matches no installed plugin is ignored, and `/doctor` warns about it.
+
+What to know before you use it:
+
+- Plugins left out do not load in that bot's sessions, so **their hooks stop running there**. Nothing is uninstalled, and your own sessions are not affected.
+- **Leaving out `remember` turns off memory capture for that bot.** If the bot should keep its memory, keep the plugin in the list.
+- The change applies from the bot's next session, and `/configure` lists the installed plugins to choose from.
 
 ## Permissions and security
 
@@ -191,6 +226,8 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | A turn failed, with the error type, and the session has ended | DM the bot again. |
 | Sentinel started, managing N bots | Nothing: the daemon started or restarted. |
 | Updated to a version, restarting | Nothing. |
+| *Label* will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
+| *Label* is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |

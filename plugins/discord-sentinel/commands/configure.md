@@ -18,7 +18,7 @@ Before asking anything, run exactly this:
 ```
 If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, stop: if the command reported that `bots.json` is not valid JSON, point to `/doctor`; otherwise the sentinel is not set up, so point to `/install`.
 
-Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass` and `project` is `config.default_project`. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins`, `new_conversation_after_hours`, `conversation` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass`, `project` is `config.default_project`, `plugins` means every plugin and `new_conversation_after_hours` means never. `conversation` is `pinned` (a conversation is saved), `new-on-next-message` (a new one was requested) or `none`; if `installed_plugins` is missing from the output, the daemon is older than 2.1 and ignores `plugins` and `new_conversation_after_hours`: point to `/update` and do not write them. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
 
 ## Choose what to change
 
@@ -28,14 +28,16 @@ Ask what they want to change:
 2. **Default project** — update `_config.default_project` in bots.json
 3. **Bot personality** — edit a bot's personality file at `~/.claude/discord-sentinel/personalities/<name>.md`
 4. **Approval hook** — enable or disable it per bot by setting or removing `approval_channel` (the ID of the DM channel with the bot) on the bot's entry in bots.json; it applies from the bot's next session
-5. **Bot project** — change which project directory a bot works in; Claude Code must trust the new folder (put it inside a folder already used with Claude Code, or run `claude` there once and accept)
+5. **Bot project** — change which project directory a bot works in; Claude Code must trust the new folder (put it inside a folder already used with Claude Code, or run `claude` there once and accept). A saved conversation belongs to the folder it was made in, so the bot's next message starts a new conversation there; the old one stays on disk
 6. **Session options** — per-bot keys on the bot's entry in bots.json:
    - `model`: passed to `claude --model`; omit to inherit the user's default.
    - `effort`: passed to `claude --effort` (`low`, `medium`, `high`, `xhigh`, `max`); omit to inherit.
    - `permission_mode`: `bypass` (default) runs without permission prompts, while `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan` run in that Claude Code permission mode, with prompts sent to the owner's DM as Allow / Deny buttons by the Discord channel plugin (needs Claude Code 2.1.234 or later).
    - `idle_timeout_minutes`: ends the session after that many minutes with no activity, and the next DM resumes the same conversation; 0 or absent disables it.
+   - `plugins`: the plugins the bot's sessions keep, besides the Discord channel plugin; omit it for every plugin, `[]` for only Discord. See "Limit a bot's plugins" below.
+   - `new_conversation_after_hours`: a wake starts a new conversation when the saved one was last written more than that many hours ago; omit it to never do so. A long-lived conversation grows with every wake, so this keeps costs down; the previous conversation stays on disk.
 
-   `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project` and `approval_channel`) apply from the bot's next session. No daemon restart is needed.
+   `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project`, `approval_channel`, `plugins` and `new_conversation_after_hours`) apply from the bot's next session. No daemon restart is needed.
 7. **Bot token** — replace a token that was reset in the Discord Developer Portal: follow "Replace a bot token" below
 
 For personality changes, read the current personality file, ask what to change, and rewrite it.
@@ -54,9 +56,23 @@ cd ~/.claude/discord-sentinel
 ( umask 077; jq --arg name "<name>" --argjson value 30 '.[$name].idle_timeout_minutes = $value' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
 # Remove a key
 ( umask 077; jq --arg name "<name>" 'del(.[$name].model)' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
+# Keep only these plugins (each id single-quoted; an empty list is `.plugins = []` with no --args)
+( umask 077; jq --arg name "<name>" '.[$name].plugins = $ARGS.positional' bots.json --args '<id1>' '<id2>' > bots.json.tmp ) && mv bots.json.tmp bots.json
 # Global settings (owner_id, default_project)
 ( umask 077; jq --arg value "<value>" '._config.owner_id = $value' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
 ```
+
+## Limit a bot's plugins
+
+Use the `installed_plugins` array (sorted plugin ids) of the `doctor --status` output you already have, and never read the plugins file or `bots.json` yourself. Ask which of these the bot should have:
+
+- **Every plugin**: remove the `plugins` key (the "Remove a key" template).
+- **Only Discord**: set `plugins` to `[]`.
+- **A list**: show the installed ids and let the user pick. An entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Only pass entries made of letters, digits, `.`, `_`, `-` and `@` to the shell, each in single quotes; refuse anything else.
+
+Tell the user, before writing: the Discord channel plugin is always kept; plugins left out do not load in that bot's sessions, so their hooks stop running there (nothing is uninstalled and their own sessions are unaffected); and if `remember` is installed but left out, memory capture is off for that bot. It applies from the bot's next session. If `installed_plugins` is empty, the plugin list could not be read or nothing is installed: a `plugins` setting has no effect until it can (an entry that matches nothing is ignored, and `/doctor` warns about it).
+
+For `new_conversation_after_hours`, ask for a number of hours above 0 (digits and at most one decimal point; pass it with `--argjson` as in the "Set a number" template), or remove the key to turn it off.
 
 ## Replace a bot token
 

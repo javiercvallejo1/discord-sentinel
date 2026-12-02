@@ -92,6 +92,7 @@ describe('plugin manifests', () => {
     const keys = [
       'token', 'label', 'project', 'model', 'effort', 'permission_mode',
       'idle_timeout_minutes', 'timeout_hours', 'approval_channel', 'auto_recover_rate_limit',
+      'plugins', 'new_conversation_after_hours',
     ]
     expect(keys.filter(key => !readme.includes(`\`${key}\``))).toEqual([])
   })
@@ -100,6 +101,46 @@ describe('plugin manifests', () => {
     const { version } = readJson(join(PLUGIN_ROOT, 'package.json'))
     const changelog = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8')
     expect(changelog.split('\n').some(line => line.startsWith(`## [${version}]`))).toBe(true)
+  })
+
+  test('the newest CHANGELOG.md entry is the current version', () => {
+    const { version } = readJson(join(PLUGIN_ROOT, 'package.json'))
+    const changelog = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8')
+    const first = changelog.split('\n').find(line => line.startsWith('## ['))
+    expect(first?.startsWith(`## [${version}]`)).toBe(true)
+  })
+
+  test('the README documents the commands you can send a bot', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
+    expect(section).toBeDefined()
+    expect(['/sleep', '/new'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
+  })
+
+  test('the README has a section on limiting a bot\'s plugins', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const section = readme.split(/^## /m).find(s => s.startsWith('Limiting a bot\'s plugins'))
+    expect(section).toBeDefined()
+    for (const needle of ['remember', 'Discord', '[]']) expect(section).toContain(needle)
+  })
+
+  test('/configure offers the plugins and the conversation setting, from doctor --status', () => {
+    const configure = readFileSync(join(COMMANDS_DIR, 'configure.md'), 'utf8')
+    for (const needle of ['plugins', 'new_conversation_after_hours', 'installed_plugins']) {
+      expect(configure).toContain(needle)
+    }
+  })
+
+  test('/bots shows the conversation state and the kept plugins', () => {
+    const bots = readFileSync(join(COMMANDS_DIR, 'bots.md'), 'utf8')
+    for (const needle of ['conversation', 'plugins']) expect(bots).toContain(needle)
+  })
+
+  // The plugin list comes from `doctor --status`; only /update reads that file, for installPath.
+  test('/configure and /bots never read the plugins file', () => {
+    for (const name of ['configure.md', 'bots.md']) {
+      expect(readFileSync(join(COMMANDS_DIR, name), 'utf8')).not.toContain('installed_plugins.json')
+    }
   })
 
   test('plugin.json and package.json carry the same version', () => {

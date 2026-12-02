@@ -119,7 +119,7 @@ session_start() {
 === SESSION INSTRUCTIONS ===
 You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.
 If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
-If the user sends '/new' or asks to start a new conversation: reply with one short line, then run exactly: touch $(shell_quote "${RUN_DIR}/new")
+If the user sends '/new', with or without more text, or asks to start a new conversation: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch $(shell_quote "${RUN_DIR}/new")
 The sentinel ends the session a few seconds later. Do not run anything else after that.
 === END SESSION INSTRUCTIONS ===
 INSTRUCTIONS

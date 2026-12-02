@@ -69,7 +69,7 @@ function sessionInstructions(sentinelDir = dir): string {
     '=== SESSION INSTRUCTIONS ===',
     `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
-    `If the user sends '/new' or asks to start a new conversation: reply with one short line, then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
+    `If the user sends '/new', with or without more text, or asks to start a new conversation: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
@@ -111,6 +111,18 @@ describe('bot-hook.sh session-start', () => {
     const odd = `/p/it's "quoted" and has spaces\\and a backslash`
     runHook(['session-start', BOT], { ...startInput('resume'), cwd: odd })
     expect(JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8')).cwd).toBe(odd)
+  })
+
+  test('the new-conversation line covers a /new that comes with text', () => {
+    const r = runHook(['session-start', BOT], startInput('resume'))
+    const line = r.stdout.split('\n').find(l => l.includes("'/new'"))!
+    // The session ends, so the daemon never sees what else was typed: say so.
+    expect(line).toContain("'/new', with or without more text")
+    expect(line).toContain('their next message starts a new conversation')
+    expect(line).toContain('ask them to send it again as that next message')
+    expect(line.endsWith(`then run exactly: touch '${dir}/run/${BOT}/new'`)).toBe(true)
+    // The /sleep line is unchanged.
+    expect(r.stdout).toContain(`If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${dir}/run/${BOT}/sleep'\n`)
   })
 
   test('tells the model how to start a new conversation, with the exact command', () => {

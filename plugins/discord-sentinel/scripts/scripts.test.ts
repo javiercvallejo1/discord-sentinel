@@ -2425,7 +2425,7 @@ describe('doctor.sh', () => {
           const arrange = () => { if (source === 'daemon') daemonStatus(5) }
 
           for (const [name, value, expected] of [
-            ['absent', undefined, null], ['null', null, null], ['empty', {}, {}], ['a string', '/a', null], ['a list', ['/a'], null], ['a number', 3, null],
+            ['absent', undefined, null], ['null', null, null], ['empty', {}, null], ['only invalid entries', { Bad: '/a', default: '/d', rel: 'x', num: 5 }, null], ['a string', '/a', null], ['a list', ['/a'], null], ['a number', 3, null],
             ['valid entries', { alpha: '/a', beta: '/b/c' }, { alpha: '/a', beta: '/b/c' }],
           ] as const) {
             test(`projects ${name}`, () => {

@@ -45,6 +45,7 @@ import {
   monitorTick,
   newBotState,
   parseIdleCommand,
+  idleActivityFor,
   nextConversationText,
   parseProjects,
   validPlugins,
@@ -3417,6 +3418,7 @@ describe('buildStatus', () => {
           label: 'Agent 1', status: 'idle', project: '/home/u/Documents',
           model: null, effort: null, permission_mode: 'bypass', session: null,
           plugins: null, new_conversation_after_hours: null, conversation: 'none',
+          projects: null, current_project: 'default',
         },
       },
     })
@@ -3481,6 +3483,60 @@ describe('buildStatus', () => {
     }
   })
 
+  describe('projects', () => {
+    const name = `test-statusproj-${process.pid}`
+    const run = () => runDirFor(name)
+    let root: string
+    beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-statusproj-'))); mkdirSync(join(root, 'work')); mkdirSync(run(), { recursive: true }) })
+    afterEach(() => { rmSync(run(), { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }) })
+    const entry = (config: object) => build([[name, newBotState({ token, label: 'P', project: join(root, 'default'), ...config })]]).bots[name]
+
+    test('says which projects a bot has, and which it is in, with the folder of the current one', () => {
+      const projects = { work: join(root, 'work'), play: join(root, 'play') }
+      expect(entry({ projects })).toMatchObject({ projects, current_project: 'default', project: join(root, 'default') })
+      writeFileSync(join(run(), 'project'), 'work\n')
+      expect(entry({ projects })).toMatchObject({ projects, current_project: 'work', project: join(root, 'work') })
+    })
+
+    test('lists only the valid entries, and null when there are none', () => {
+      expect(entry({ projects: { work: join(root, 'work'), Bad: '/x', rel: 'a/b', default: '/y' } }).projects).toEqual({ work: join(root, 'work') })
+      for (const none of [undefined, {}, [], 'work', { Bad: '/x' }]) expect(entry({ projects: none }).projects).toBeNull()
+    })
+
+    test('names the default project when the current one is no longer configured', () => {
+      writeFileSync(join(run(), 'project'), 'gone\n')
+      expect(entry({ projects: { work: join(root, 'work') } })).toMatchObject({ current_project: 'default', project: join(root, 'default') })
+    })
+
+    test('judges the conversation by the current project: its folder, and never --continue for a named one', () => {
+      const transcript = join(root, 't.jsonl')
+      writeFileSync(transcript, '{}\n')
+      const pin = (cwd?: string) => writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript, ...(cwd ? { cwd } : {}) }))
+      writeFileSync(join(run(), 'project'), 'work\n')
+      const projects = { work: join(root, 'work') }
+      pin(join(root, 'work'))
+      expect(entry({ projects }).conversation).toBe('pinned')
+      pin(join(root, 'default'))  // made in another project's folder
+      expect(entry({ projects }).conversation).toBe('new-on-next-message')
+      pin()  // a pin that does not say where it ran is not a named project's
+      expect(entry({ projects }).conversation).toBe('new-on-next-message')
+    })
+  })
+
+  test('shows the current project in the idle presence: the folder name for the default one, the name for a named one', () => {
+    const name = `test-presence-${process.pid}`
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-presence-')))
+    mkdirSync(runDirFor(name), { recursive: true })
+    const config = { token, label: 'P', project: join(root, 'my-app'), projects: { work: join(root, 'work') } }
+    try {
+      expect(idleActivityFor(name, config)).toBe('Idle — my-app — DM to start')
+      writeFileSync(join(runDirFor(name), 'project'), 'work\n')
+      expect(idleActivityFor(name, config)).toBe('Idle — work — DM to start')
+    } finally {
+      rmSync(runDirFor(name), { recursive: true, force: true }); rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('describes the session of an active bot', () => {
     const state = newBotState({ token, label: 'A', project: '/p', model: 'opus', effort: 'high', permission_mode: 'atuo' })
     markLaunched(state, startedAt, 'fresh', { chatId: '1', messageId: '2', author: 'o', content: 'wake-secret', attachmentCount: 0 })
@@ -3490,6 +3546,7 @@ describe('buildStatus', () => {
       label: 'A', status: 'active', project: '/p', model: 'opus', effort: 'high', permission_mode: 'manual',
       session: { pid: 456, started_at: '2026-12-01T10:00:00.000Z', session_id: UUID, ready: true },
       plugins: null, new_conversation_after_hours: null, conversation: 'none',
+      projects: null, current_project: 'default',
     })
     expect(JSON.stringify(status)).not.toContain(token)
     expect(JSON.stringify(status)).not.toContain('wake-secret')
@@ -4530,6 +4587,33 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /project request is 
     expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'default'))
     expect(readdirSync(join(run(), 'switch'))).toEqual([])
   }, 20000)
+})
+
+describe.skipIf(!process.env.SENTINEL_DIR)('a reload and the current project', () => {
+  const name = `test-reload-${process.pid}`
+  const run = () => runDirFor(name)
+  const io = { stopMonitor: () => {}, disconnect: async () => {}, connectAndMonitor: async () => {} }
+  beforeEach(() => { rmSync(run(), { recursive: true, force: true }); mkdirSync(run(), { recursive: true }); writeFileSync(join(run(), 'project'), 'removed\n') })
+  afterEach(() => rmSync(run(), { recursive: true, force: true }))
+
+  test('moves an idle bot whose current project was removed from the configuration back to default', async () => {
+    const before = { token: 't', label: 'R', project: '/p', projects: { removed: '/q' } }
+    const state = newBotState(before)
+    state.status = 'idle'
+    const running = new Map([[name, state]])
+    await applyRegistry({ [name]: { token: 't', label: 'R', project: '/p' } }, running, io)
+    expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('default')
+  })
+
+  test('leaves a bot with a live or starting session alone: its files belong to that session', async () => {
+    for (const status of ['active', 'spawning'] as const) {
+      writeFileSync(join(run(), 'project'), 'removed\n')
+      const state = newBotState({ token: 't', label: 'R', project: '/p', projects: { removed: '/q' } })
+      state.status = status
+      await applyRegistry({ [name]: { token: 't', label: 'R', project: '/p' } }, new Map([[name, state]]), io)
+      expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('removed')
+    }
+  })
 })
 
 describe('parseIdleCommand', () => {

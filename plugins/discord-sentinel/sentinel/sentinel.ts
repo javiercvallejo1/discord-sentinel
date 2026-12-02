@@ -990,7 +990,9 @@ export interface StatusFile {
   bots: Record<string, {
     label: string
     status: BotState['status']
-    project: string
+    project: string  // The folder of the current project
+    projects: Record<string, string> | null  // The valid configured projects; null when the bot has only its own folder
+    current_project: string  // `default` or a configured name
     model: string | null
     effort: string | null
     permission_mode: ReturnType<typeof normalizePermissionMode>
@@ -1015,17 +1017,20 @@ export function buildStatus(i: {
   for (const [name, state] of i.bots) {
     // Field by field: the config holds the token.
     const { config, sessionPid, sessionStartedAt } = state
+    const here = resolveProject(name, config, SENTINEL_DIR, i.defaultProject)
     entries[name] = {
       label: config.label,
       status: state.status,
-      project: config.project || i.defaultProject,
+      project: here.folder,
+      projects: Object.keys(here.projects).length ? here.projects : null,
+      current_project: here.name,
       model: config.model || null,
       effort: config.effort || null,
       permission_mode: normalizePermissionMode(config.permission_mode),
       plugins: validPlugins(config.plugins),
       new_conversation_after_hours: conversationLimit(config.new_conversation_after_hours),
       conversation: i.conversationOf?.(name) ?? conversationState(runDirFor(name), {
-        folder: config.project || i.defaultProject, hours: config.new_conversation_after_hours,
+        folder: here.folder, hours: config.new_conversation_after_hours, named: here.named,
       }),
       session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
         ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
@@ -1502,11 +1507,11 @@ export interface ResolvedProject {
 }
 
 /** Where the bot works now. A name that is no longer configured resolves to the default project. Silent: callers run often. */
-export function resolveProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject {
+export function resolveProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, defaultProject = poolConfig.default_project): ResolvedProject {
   const { projects } = parseProjects(config.projects)
   const name = readCurrentProject(botName, sentinelDir)
   if (name !== 'default' && Object.hasOwn(projects, name)) return { name, folder: projects[name], named: true, projects }
-  return { name: 'default', folder: config.project || poolConfig.default_project, named: false, projects }
+  return { name: 'default', folder: config.project || defaultProject, named: false, projects }
 }
 
 export type SwitchResult =
@@ -1762,6 +1767,7 @@ function honourRequests(botName: string, config: BotConfig, forceNew = false): H
 /** Tells the owner what honourRequests did. One message for a switch that also reset. */
 function announceHonoured(botName: string, state: BotState, honoured: Honoured, io: Pick<MonitorIO, 'notify'>) {
   const { switched, reset } = honoured
+  if (switched?.ok) refreshIdlePresence(botName, state)
   if (switched?.ok) {
     const where = resolveProject(botName, state.config)
     notifyBot(botName, state, 'project_switched', io, {
@@ -2109,10 +2115,26 @@ export function isOwnerDm(data: any, ownerId: string): boolean {
 }
 
 // ── Bot management ─────────────────────────────────────────────────────────────
+/** The idle presence: the folder name of the default project, the name of a named one. Read when applied, so a switch shows. */
+export function idleActivityFor(botName: string, config: BotConfig): string {
+  const where = resolveProject(botName, config)
+  const label = where.named ? where.name : where.folder.split('/').filter(Boolean).pop() || where.folder
+  return `Idle — ${label} — DM to start`
+}
+
+/** After a switch while idle, the presence follows. */
+function refreshIdlePresence(botName: string, state: BotState) {
+  if (state.status !== 'idle') return
+  try {
+    state.client?.user?.setPresence({
+      status: 'idle',
+      activities: [{ name: idleActivityFor(botName, state.config), type: ActivityType.Watching }],
+    })
+  } catch {}
+}
+
 function createClient(botName: string, config: BotConfig): Client {
-  const project = config.project || poolConfig.default_project
-  const projectName = project.split('/').pop() || project
-  const idleActivity = `Idle — ${projectName} — DM to start`
+  const idleActivity = idleActivityFor(botName, config)
 
   const client = new Client({
     intents: [
@@ -2131,7 +2153,7 @@ function createClient(botName: string, config: BotConfig): Client {
     if (bots.get(botName)?.status !== 'idle') return
     client.user?.setPresence({
       status: 'idle',
-      activities: [{ name: idleActivity, type: ActivityType.Watching }],
+      activities: [{ name: idleActivityFor(botName, bots.get(botName)?.config ?? config), type: ActivityType.Watching }],
     })
   }
 
@@ -2294,6 +2316,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     } else {
       const moved = switchProject(botName, target, state.config)
       publishStatus()
+      refreshIdlePresence(botName, state)
       if (!moved.ok) return answer('project_failed', { project: target, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
       const here = resolveProject(botName, state.config)
       return answer('project_switched', { project: here.name, path: here.folder, conversation: nextConversationText(botName, state.config) })
@@ -3005,6 +3028,10 @@ export async function applyRegistry(
     } else {
       existing.config = config
     }
+    // A project taken out of the configuration: the bot goes back to its own,
+    // unless a session is running or starting, whose files these are.
+    const kept = running.get(name)
+    if (kept && kept.status !== 'active' && kept.status !== 'spawning') settleProject(name, kept.config)
   }
 }
 
@@ -3020,6 +3047,9 @@ async function syncBots() {
   // built from it.
   const { bots: registry, problems } = usableBots(loaded.bots)
   for (const problem of problems) log(problem)
+  for (const [name, bot] of Object.entries(registry)) {
+    for (const problem of parseProjects(bot.projects).problems) log(`[${name}] ${problem}`)
+  }
   poolConfig = config
   if (poolConfig.owner_id_malformed) log('owner_id must be a quoted string in bots.json — DMs are ignored until it is')
   else if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')

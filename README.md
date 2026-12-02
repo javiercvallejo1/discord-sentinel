@@ -87,7 +87,7 @@ stateDiagram-v2
 
 | State | What you see |
 |---|---|
-| Idle | The bot shows an idle status, "Watching Idle — *project* — DM to start". |
+| Idle | The bot shows an idle status, "Watching Idle — *project* — DM to start", with the project's name for a named project and the folder name for `default`. |
 | Waking | The bot replies that it is waking, then connects as the Claude session. Your message is passed to the session, so don't retype it. |
 | Active | You chat with Claude in the DM. The first reply answers the message that woke it. |
 | Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds (`/new` ends it too; see [Commands you can send a bot](#commands-you-can-send-a-bot)). The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
@@ -162,8 +162,8 @@ Run these inside Claude Code.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
-| `/project` | The bot answers from its list of projects and does nothing else. | The bot lists its projects and says which one it works in. No session starts. |
-| `/project docs` | The bot replies with one line and the session ends; once it is back to idle it tells you which project it now works in. Only the command does this: if you ask in words, the bot tells you to send `/project docs`. | The bot switches at once and tells you. No session starts. An unknown name is answered with the list. |
+| `/project` | The bot answers from its list of projects and does nothing else. | The bot lists its projects and says which one it works in (a bot with no `projects` says it has one folder). No session starts. |
+| `/project docs` | The bot replies with one line and the session ends; once it is back to idle it tells you which project it now works in. Only the command does this: if you ask in words, the bot tells you to send `/project docs`. | The bot switches at once and tells you, also when it is already in that project. No session starts. The name is not case sensitive, and an unknown name is answered with the list. |
 | `/project docs some text` | The bot says that your next message goes to that project and asks you to send the text again, and the session ends. | Switches, then wakes the bot in that project with `some text` as its first message. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is switched. If the switch fails, you are told and the bot is not woken. |
 
 The previous conversation is kept on disk and the bot's memory files are untouched.
@@ -205,7 +205,7 @@ A bot works in the folder of its `project`. If you use one Discord chat for seve
 - **Each project keeps its own conversation.** Switching puts the current project's conversation aside and brings the other one back when you return. `/new` and `new_conversation_after_hours` apply to the project the bot works in at that moment.
 - **A project's first conversation always starts new.** It never picks up conversations you had in that folder yourself.
 - **The bot works in one project at a time.** A switch ends the session if one is running. For real parallel work, keep one bot per project.
-- **The folder must exist and be trusted.** The bot does not create a project's folder: if it is missing, the switch is refused and the bot stays where it was. Trust each folder as described in [Trusting the project folder](#trusting-the-project-folder).
+- **The folder must exist and be trusted.** The bot never creates a project's folder. A switch to a missing folder is refused and the bot stays where it was. If the folder of the project the bot works in disappears, a message to the sleeping bot is answered with a notice and the bot stays asleep until you restore the folder or send `/project default` (that switch works even if the main folder is missing: it is created again at the next wake, as before). Trust each folder as described in [Trusting the project folder](#trusting-the-project-folder).
 - **Names and mistakes.** A name that does not fit the rule, or a value that is not an absolute path, is ignored, and `/doctor` warns about it. If you remove the project the bot is working in from `projects`, the bot goes back to `default` the next time it looks.
 
 `/configure` adds, changes and removes projects, and `/bots` shows each bot's current project.
@@ -265,7 +265,8 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | **Agent 1** is working in **docs** (`/home/me/code/docs`). Projects: default, docs, api. Send **/project <name>** to switch. | Nothing: the answer to `/project`. |
 | **Agent 1** has no project named **docz**. Projects: default, docs, api. | Check the name. |
 | **Agent 1** has one project folder, `/home/me/code/app`. More can be added with /configure. | Nothing: the answer to `/project` when the bot has no `projects`. |
-| ⚠️ **Agent 1** could not switch to **docs**: its folder does not exist. It is still working in **default**. | Create the folder, or fix the path with `/configure`. The other reason is "its saved conversation files could not be updated": run `/doctor`. |
+| ⚠️ **Agent 1** could not switch to **docs**: its folder does not exist. It is still working in **default**. | Create the folder, or fix the path with `/configure`. The other reasons are "its saved conversation files could not be updated" (run `/doctor`) and "it is not a configured project" (it was removed from `projects` a moment ago). |
+| ⚠️ **Agent 1** cannot start: the folder of its project **docs** (`/home/me/code/docs`) does not exist. Restore the folder, or send **/project default** to go back to its main folder. | Restore the folder, or send `/project default`. The bot stays asleep and your message was not delivered. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |

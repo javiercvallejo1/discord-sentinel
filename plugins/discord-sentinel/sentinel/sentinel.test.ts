@@ -42,6 +42,7 @@ import {
   MESSAGES,
   monitorTick,
   newBotState,
+  parseIdleCommand,
   normalizePermissionMode,
   parseRegistry,
   parseRuntimeManifest,
@@ -1008,13 +1009,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'new', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'new', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -1183,7 +1184,7 @@ const activeBase: TickInput = {
   now: t0 + 10 * minute, sessionStartedAt: t0, readyAt: t0 + 5000, notReadyNotified: false,
   expectReady: true, launchedPinned: false, freshRetried: false, wakePending: false,
   transcriptStill: false, turnEndedAt: undefined,
-  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, failureHandledAt: 0,
+  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, newRequested: false, failureHandledAt: 0,
 }
 const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
 const dead = { sessionActive: false, readyAt: undefined, now: t0 + minute }
@@ -1231,6 +1232,13 @@ describe('decideTick', () => {
 
   test('4: honours a sleep request', () => {
     expect(tick({ sleepRequested: true })).toEqual({ kill: 'sleep' })
+  })
+
+  test('4: ends a session for /new, which wins over /sleep, but not over a stale screen', () => {
+    expect(tick({ newRequested: true })).toEqual({ kill: 'new' })
+    expect(tick({ newRequested: true, sleepRequested: true })).toEqual({ kill: 'new' })
+    expect(tick({ newRequested: true, screenMisses: 2 })).toEqual({ kill: 'stale-screen' })
+    expect(tick({ newRequested: true, screen: 'trust-prompt' })).toEqual({ kill: 'new' })
   })
 
   test('5: ends a session stuck on the trust prompt and says so', () => {
@@ -1376,7 +1384,7 @@ describe('classifyScreen', () => {
 describe('owner-facing copy', () => {
   test('has a message for every key decideTick can return', () => {
     const returned = FAILURE_TYPES.map(type => decideTick({ ...activeBase, failure: { type, at: t0 + minute } }).notify!)
-    for (const key of ['wake_ack', 'wake_cooldown', 'wake_lost', 'rate_limit_prompt', 'trust_prompt', 'not_ready',
+    for (const key of ['wake_ack', 'wake_cooldown', 'wake_lost', 'new_done', 'already_idle', 'rate_limit_prompt', 'trust_prompt', 'not_ready',
       'sync_done', 'sync_failed', 'reconcile_failed', 'failure_exited', ...returned]) {
       expect(MESSAGES[key]).toBeString()
       expect(renderMessage(key, { label: 'A', bot: 'a', project: '/p', model: 'm', type: 'x', version: '1' })).not.toContain('{')
@@ -1391,6 +1399,12 @@ describe('owner-facing copy', () => {
       .toBe('One moment: **A** is still settling from its last session. Send that again in a few seconds.')
     expect(renderMessage('failure_other', { label: 'A', type: 'server_error' }))
       .toBe('⚠️ **A**: a turn failed (server_error). The session is still up; send your message again.')
+  })
+
+  test('words the answers to /new and /sleep', () => {
+    expect(renderMessage('new_done', { label: 'A' })).toBe(
+      "**A** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.")
+    expect(renderMessage('already_idle', { label: 'A' })).toBe('**A** is already asleep. Send any message to wake it.')
   })
 
   test('says a failure ended the session when the session is gone', () => {
@@ -1572,6 +1586,81 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
 
   // Before any session is ended, one more listing says whether the lock's PID is
   // still that session. process.kill is stubbed: no real process is involved.
+  // The model touches run/<bot>/new; the daemon ends the session, then resets.
+  describe('/new in a session', () => {
+    const pin = () => {
+      pinNow()
+      return readFileSync(join(run(), 'session.json'), 'utf8')
+    }
+    const newFile = () => join(run(), 'new')
+    const doneMessage = () => renderMessage('new_done', { label: 'Test Tick' })
+
+    test('ends the session, then resets the conversation and says so once the bot is idle', async () => {
+      const child = liveSession()
+      const state = launched()
+      state.pendingWake = undefined
+      const before = pin()
+      put('new')
+      const order: string[] = []
+      const ordered = { ...io, connect: async (n: string, s: any) => { order.push('connect'); await io.connect(n, s) },
+        notify: async (m: string) => { order.push('notify'); await io.notify(m) } }
+      await monitorTick(name, state, ordered)
+      await child.exited
+      expect(logged()).toContain(`[${name}] Ending session: new`)
+      expect(readSessionPin(run())).not.toBeNull()  // not before the session has ended
+      await monitorTick(name, state, ordered)
+      expect(conversationState(run())).toBe('new-on-next-message')
+      expect(readFileSync(join(run(), 'session.json.previous'), 'utf8')).toBe(before)
+      expect(existsSync(newFile())).toBe(false)
+      expect(sent).toEqual([doneMessage()])
+      expect(order).toEqual(['connect', 'notify'])
+    })
+
+    test('resets after a session that died on its own while the request was there', async () => {
+      const state = launched()
+      state.pendingWake = undefined
+      put('ready')
+      pin()
+      put('new')
+      await ticks(state)
+      expect(conversationState(run())).toBe('new-on-next-message')
+      expect(existsSync(newFile())).toBe(false)
+      expect(sent).toEqual([doneMessage()])
+    })
+
+    test('says it every time, whatever was sent lately', async () => {
+      for (let i = 0; i < 2; i++) {
+        const state = launched()
+        state.pendingWake = undefined
+        put('ready')
+        put('new')
+        await ticks(state)
+      }
+      expect(sent).toEqual([doneMessage(), doneMessage()])
+    })
+
+    test('ignores a request left by an earlier session', async () => {
+      const child = liveSession()
+      const state = launched()
+      put('new')
+      utimesSync(newFile(), new Date(hourAgo), new Date(hourAgo))
+      await ticks(state, 2)
+      expect(existsSync(lock())).toBe(true)
+      expect(conversationState(run())).not.toBe('new-on-next-message')
+      child.kill()
+    })
+
+    test('lets /new win over /sleep when both are there', async () => {
+      const child = liveSession()
+      const state = launched()
+      put('sleep')
+      put('new')
+      await monitorTick(name, state, io)
+      await child.exited
+      expect(logged()).toContain(`[${name}] Ending session: new`)
+    })
+  })
+
   describe('ending a session', () => {
     const pid = 999_999
     let kill: ReturnType<typeof spyOn<typeof process, 'kill'>>
@@ -3256,6 +3345,80 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
     expect(replies).toHaveLength(4)
   })
 
+  describe('commands to an idle bot', () => {
+    const say = (content: string) => ({ ...data, content })
+    const pinFile = () => join(runDirFor(name), 'session.json')
+    const saved = () => {
+      mkdirSync(runDirFor(name), { recursive: true })
+      writeFileSync(pinFile(), JSON.stringify({ session_id: UUID, transcript_path: '/t.jsonl' }))
+    }
+    const label = { label: 'Test Handle' }
+    afterEach(() => { rmSync(runDirFor(name), { recursive: true, force: true }) })
+
+    test('/new alone starts a new conversation without waking the bot or starting a cooldown', async () => {
+      saved()
+      const state = newState()
+      await handleWake(name, state, say('/new'), io, 1_000_000)
+      expect(conversationState(runDirFor(name))).toBe('new-on-next-message')
+      expect(replies).toEqual([renderMessage('new_done', label)])
+      expect([spawned.length, connects, state.status, state.lastWakeAt]).toEqual([0, 0, 'idle', undefined])
+      await handleWake(name, state, say('hello'), io, 1_000_001)  // no cooldown to answer
+      expect(spawned).toHaveLength(1)
+      expect(replies).toEqual([renderMessage('new_done', label), renderMessage('wake_ack', label)])
+    })
+
+    test('/new alone is answered even inside the cooldown of an earlier wake', async () => {
+      const state = newState()
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      state.status = 'idle'
+      await handleWake(name, state, say('/new'), io, 1_000_500)
+      expect(replies.at(-1)).toBe(renderMessage('new_done', label))
+      expect(spawned).toHaveLength(1)
+    })
+
+    test('/new with text wakes the bot with that text, on a new conversation', async () => {
+      saved()
+      const state = newState()
+      await handleWake(name, state, say('/NEW  what is up'), io)
+      expect(conversationState(runDirFor(name))).toBe('new-on-next-message')
+      expect(spawned).toEqual([{ ...wakeFromPayload(data), content: 'what is up' }])
+      expect(replies).toEqual([renderMessage('wake_ack', label)])
+    })
+
+    test('/new with text inside the cooldown resets nothing', async () => {
+      saved()
+      const state = newState()
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      state.status = 'idle'
+      await handleWake(name, state, say('/new again'), io, 1_000_500)
+      expect(conversationState(runDirFor(name))).toBe('pinned')
+      expect(replies.at(-1)).toBe(renderMessage('wake_cooldown', label))
+    })
+
+    test('/sleep says the bot is already asleep and wakes nothing', async () => {
+      const state = newState()
+      await handleWake(name, state, say('/sleep'), io, 1_000_000)
+      await handleWake(name, state, say(' /Sleep please'), io, 1_000_001)
+      expect(replies).toEqual(Array(2).fill(renderMessage('already_idle', label)))
+      expect([spawned.length, state.status, state.lastWakeAt]).toEqual([0, 'idle', undefined])
+    })
+
+    test('any other text wakes the bot as before, other /words included', async () => {
+      for (const text of ['hello', '/newer', '/project x', 'please /new']) {
+        const state = newState()
+        await handleWake(name, state, say(text), io)
+        expect(spawned.at(-1)).toEqual({ ...wakeFromPayload(data), content: text })
+      }
+    })
+
+    test('does nothing for a DM to a bot that is not idle', async () => {
+      const state = newState()
+      state.status = 'active'
+      await handleWake(name, state, say('/new'), io)
+      expect(replies).toEqual([])
+    })
+  })
+
   test('reports a lost wake and reconnects when no session comes up', async () => {
     result = null
     const state = newState()
@@ -3594,6 +3757,23 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a registry reload', ()
     expect(bots.get('kept')).toBe(kept)
     expect(kept.config.token).toBe('t3')
     expect(calls).toEqual(['stop Gone', 'disconnect gone', 'stop Kept', 'disconnect kept', 'connect kept', 'connect fresh'])
+  })
+})
+
+describe('parseIdleCommand', () => {
+  test('reads /new and /sleep, in any case, with or without text after them', () => {
+    expect(parseIdleCommand('/new')).toEqual({ name: 'new', rest: '' })
+    expect(parseIdleCommand('  /NEW \n')).toEqual({ name: 'new', rest: '' })
+    expect(parseIdleCommand('/new  what is up\nsecond line ')).toEqual({ name: 'new', rest: 'what is up\nsecond line' })
+    expect(parseIdleCommand('/new\nhello')).toEqual({ name: 'new', rest: 'hello' })
+    expect(parseIdleCommand('/Sleep')).toEqual({ name: 'sleep', rest: '' })
+    expect(parseIdleCommand('/sleep now please')).toEqual({ name: 'sleep', rest: 'now please' })
+  })
+
+  test('leaves everything else to wake the bot', () => {
+    for (const text of ['', 'hello', 'please /new', '/newer', '/new-chat', '/project x', '/', '//new', '/sleeping', 'new']) {
+      expect(parseIdleCommand(text)).toBeNull()
+    }
   })
 })
 

@@ -137,6 +137,7 @@ export interface BotState {
   noticeSent?: { key: string; failureAt?: number }  // Sent ahead of a kill that had to wait
   sessionPid?: number  // For status.json
   sessionId?: string  // From this session's pin, for status.json
+  newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
 }
 
 export function newBotState(config: BotConfig): BotState {
@@ -157,6 +158,7 @@ function resetSessionState(state: BotState) {
   state.skippedKills = 0
   state.limitPrompt = undefined
   state.noticeSent = undefined
+  state.newPending = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -269,6 +271,8 @@ export const MESSAGES: Record<string, string> = {
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
+  new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
+  already_idle: '**{label}** is already asleep. Send any message to wake it.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
   failure_exited: '⚠️ **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.',
@@ -482,11 +486,12 @@ export interface TickInput {
   stoppedAt?: number
   transcriptMtime?: number
   sleepRequested: boolean
+  newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
   failure?: { type: string; at: number }
   failureHandledAt: number
 }
 
-export type KillReason = 'stale-screen' | 'sleep' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
+export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
 
 export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
@@ -539,7 +544,9 @@ export function decideTick(i: TickInput): TickDecision {
   if (!i.sessionActive || i.status !== 'active') return {}
 
   if (i.screenMisses >= 2) return { kill: 'stale-screen' }
-  if (i.sleepRequested) return { kill: 'sleep' }
+  // Both asked for: the conversation is reset as well, which is the more.
+  if (i.sleepRequested && !i.newRequested) return { kill: 'sleep' }
+  if (i.newRequested) return { kill: 'new' }
   if (i.screen === 'trust-prompt') return { kill: 'trust-prompt', notify: 'trust_prompt' }
   if (i.screen === 'rate-limit' && i.autoRecoverRateLimit && stuckAtLimit(i)) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
 
@@ -1840,6 +1847,30 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
   return undefined
 }
 
+/**
+ * Commands an owner can send a bot that is asleep. A command is its first word,
+ * in any case, alone or followed by whitespace and more; `/newer` is not one.
+ * Anything else, other /words too, wakes the bot.
+ */
+const IDLE_COMMANDS = { '/new': 'new', '/sleep': 'sleep' } as const
+
+export function parseIdleCommand(content: string): { name: 'new' | 'sleep'; rest: string } | null {
+  const match = content.trim().match(/^(\/\S+)(?:\s+([\s\S]*))?$/)
+  const name = match && (IDLE_COMMANDS as Record<string, 'new' | 'sleep'>)[match[1].toLowerCase()]
+  return name ? { name, rest: (match![2] ?? '').trim() } : null
+}
+
+/** resetConversation for an owner's command; false (and a log line) when the disk refuses. */
+function startNewConversation(botName: string): boolean {
+  try {
+    resetConversation(botName)
+    return true
+  } catch (err: any) {
+    log(`[${botName}] Could not start a new conversation: ${err.message}`)
+    return false
+  }
+}
+
 /** The owner DMed an idle bot: start its session and hand it the message. */
 export async function handleWake(botName: string, state: BotState, data: any, io: WakeIO, now = Date.now()) {
   if (state.status !== 'idle') return
@@ -1855,6 +1886,15 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     }
   }
 
+  // These start no session, so they neither start the wake cooldown nor wait for it.
+  const command = parseIdleCommand(data.content ?? '')
+  if (command?.name === 'sleep') return answer('already_idle')
+  if (command?.name === 'new' && !command.rest) {
+    if (!startNewConversation(botName)) return
+    publishStatus()
+    return answer('new_done')
+  }
+
   if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
     if (state.cooldownAnswered) return
     state.cooldownAnswered = true
@@ -1864,11 +1904,14 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   state.lastWakeAt = now
   state.cooldownAnswered = false
 
+  // "/new text" is a wake with `text` on a new conversation.
+  if (command?.name === 'new') startNewConversation(botName)
+
   state.status = 'spawning'
   publishStatus()
 
   try {
-    const wake = wakeFromPayload(data)
+    const wake = wakeFromPayload(command ? { ...data, content: command.rest } : data)
     await answer('wake_ack')
     log(`[${botName}] DM from ${wake.author} — spawning session`)
 
@@ -2206,6 +2249,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     stoppedAt,
     transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
+    newRequested: during('new') !== undefined,
     failure,
     failureHandledAt: state.failureHandledAt ?? 0,
   }
@@ -2241,10 +2285,19 @@ async function reclaimBot(
   io: MonitorIO,
   notify?: string,
   failure?: { type: string; wakePending: boolean },  // Recorded, and not yet reported
+  newConversation = false,  // The session ended for /new
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
+  if (newConversation) {
+    try {
+      resetConversation(botName)
+      rmSync(join(runDirFor(botName), 'new'), { force: true })
+    } catch (err: any) {
+      log(`[${botName}] Could not start a new conversation: ${err.message}`)
+    }
+  }
   resetSessionState(state)
   state.status = 'idle'
   if (!io.isRegistered(botName, state)) return
@@ -2255,6 +2308,8 @@ async function reclaimBot(
   }
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
+  // Said once the bot is back: the next message is the first of a new conversation.
+  if (newConversation) notifyBot(botName, state, 'new_done', io, { urgent: true })
 
   // Bounded retry: if reclaim keeps firing without ever transitioning to a
   // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
@@ -2332,7 +2387,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       const { failure } = input
       const unreported = failure && failure.at > input.failureHandledAt && state.noticeSent?.failureAt !== failure.at
       if (unreported) state.failureHandledAt = failure.at
-      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined)
+      const newConversation = input.newRequested || !!state.newPending
+      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined, newConversation)
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
@@ -2376,7 +2432,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || notify) state.pendingWake = undefined
+        if (kill === 'new') state.newPending = true
         state.screenMisses = 0
         state.limitPrompt = undefined
         // Without its screen the PID may be anyone's by now: never signal it.

@@ -159,9 +159,7 @@ describe('plugin manifests', () => {
     for (const needle of ['projects', '/project', 'default', 'one bot per project']) expect(section).toContain(needle)
   })
 
-  // The five /project replies. Pending until the daemon has them: the test skips
-  // itself while MESSAGES does not.
-  test.skipIf(!('project_switched' in MESSAGES))('the README quotes the /project replies as the daemon sends them', () => {
+  test('the README quotes the /project replies as the daemon sends them', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     const base = { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs', current: 'default' }
     const replies = [
@@ -173,6 +171,13 @@ describe('plugin manifests', () => {
       renderMessage('project_failed', { ...base, reason: 'its folder does not exist' }),
     ]
     expect(replies.filter(reply => !readme.includes(reply))).toEqual([])
+  })
+
+  // Pending until the daemon has project_missing: the test skips itself while MESSAGES does not.
+  test.skipIf(!('project_missing' in MESSAGES))('the README quotes the project_missing reply as the daemon sends it', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const reply = renderMessage('project_missing', { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs' })
+    expect(readme).toContain(reply)
   })
 
   test('/configure and /bots never read the plugins file', () => {

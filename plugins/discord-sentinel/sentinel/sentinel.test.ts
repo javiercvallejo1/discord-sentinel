@@ -4074,7 +4074,8 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       mkdirSync(join(run(), 'pins', 'work.json'), { recursive: true })  // installing the pin of work cannot succeed
       writeFileSync(join(run(), 'session.json'), JSON.stringify({ reset: true, at: 'x' }))
       await handleWake(name, state, say('/project work'), io)
-      expect(replies).toEqual(['⚠️ **Test Handle** could not switch to **work**: its saved conversation files could not be updated. It is still working in **work**.'])
+      expect(replies).toEqual(['⚠️ **Test Handle** could not switch to **work**: its saved conversation files could not be updated. It is still working in **default**.'])
+      expect(current()).toBe('default')
       noWake(state)
     })
 
@@ -5049,7 +5050,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named p
     const launched = await spawnSession(rv, configFor())
     pid = launched?.pid ?? null
     const file = join(run(), 'projects.txt')
-    expect(readFileSync(file, 'utf8')).toBe('default\nwork\nplay\n')
+    expect(readFileSync(file, 'utf8')).toBe('default\nwork\n')  // play has no folder: not offered
     expect(mode(file)).toBe(0o600)
   }, 20000)
 
@@ -5064,10 +5065,11 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named p
     const launched = await spawnSession(rv, configFor())
     pid = launched?.pid ?? null
     const allow = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
-    for (const name of ['default', 'work', 'play']) {
+    for (const name of ['default', 'work']) {
       expect(allow).toContain(`Bash(touch '${join(run(), 'switch', name)}')`)
     }
-    expect(allow).toHaveLength(5)
+    expect(allow).not.toContain(`Bash(touch '${join(run(), 'switch', 'play')}')`)
+    expect(allow).toHaveLength(4)
   }, 20000)
 
   test('allows no switch for a bot with no projects, though projects.txt still lists default', async () => {
@@ -5268,17 +5270,14 @@ describe('switchProject', () => {
     expect(existsSync(file('project'))).toBe(false)
   })
 
-  test('a failure after the name is written says the bot is on the new project, and its old pin is not resumable there', () => {
+  test('a failure after the name is written puts everything back: the bot is still where it was, with its own pin', () => {
     writeFileSync(file('session.json'), pinOf(PIN_A))
     mkdirSync(file('pins/work.json'), { recursive: true })  // installing the target's pin cannot rename over a folder
     const result = switchProject(bot, 'work', config, root)
-    expect(result).toEqual({ ok: false, reason: 'files', current: 'work' })
-    expect(current()).toBe('work')
-    // session.json still holds the default project's pin: its folder is not work's.
-    const pin = readSessionPin(run())!
-    expect(sameFolder(pin.cwd, work, true)).toBe(false)
-    expect(chooseResume({ pinFileExists: true, pin, transcriptExists: true, projectHasSessions: true, namedProject: true, sameFolder: sameFolder(pin.cwd, work, true) }))
-      .toEqual({ kind: 'fresh', why: 'folder' })
+    expect(result).toEqual({ ok: false, reason: 'files', current: 'default' })
+    expect(current()).toBe('default')
+    expect(read('session.json')).toBe(pinOf(PIN_A))
+    expect(existsSync(file('pins/default.json'))).toBe(false)
   })
 
   test('restoring a parked pin leaves no pin of the other project behind, in either direction', () => {
@@ -5327,9 +5326,9 @@ describe('settleProject', () => {
 
 
 // ── Independent review of the slice 2 daemon work (projects) ─────────────────
-// Tests named REVIEW: fail against the code as merged. The ones named HOLDS: pass,
-// and pin behaviour the review checked by running it.
-describe('REVIEW: projects', () => {
+// Findings of the review, each fixed; and checks of behaviour the review ran,
+// kept as tests.
+describe('independent review of the slice 2 daemon work', () => {
   const bot = `test-rvp-${process.pid}`
   const root = () => dirname(dirname(runDirFor(bot)))
   const run = () => runDirFor(bot)
@@ -5373,7 +5372,7 @@ describe('REVIEW: projects', () => {
     return { state, ended }
   }
 
-  test('REVIEW P1: a switch that fails after the project file was written leaves nothing half done', () => {
+  test('a switch that fails after the project file was written leaves nothing half done', () => {
     const alpha = folder('alpha')
     const cfg = config({ alpha })
     writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
@@ -5386,7 +5385,7 @@ describe('REVIEW: projects', () => {
     expect((result as any).current).toBe('default')
   })
 
-  test('REVIEW P2: a switch that cannot write the project file leaves session.json.previous where it was', () => {
+  test('a switch that cannot write the project file leaves session.json.previous where it was', () => {
     const alpha = folder('alpha')
     const cfg = config({ alpha })
     writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
@@ -5398,7 +5397,7 @@ describe('REVIEW: projects', () => {
     expect(existsSync(join(run(), 'session.json.previous'))).toBe(true)  // step 2 had already moved it away
   })
 
-  test('REVIEW P3: a request for a folder that does not exist does not end a healthy session', async () => {
+  test('a request for a folder that does not exist does not end a healthy session', async () => {
     const sent: string[] = []
     const gone = join(work, 'gone')
     mkdirSync(join(run(), 'switch'), { recursive: true })
@@ -5408,7 +5407,7 @@ describe('REVIEW: projects', () => {
     expect(ended).toBe(false)
   })
 
-  test('REVIEW P4: a switch request for a project taken out of the configuration meanwhile is answered', async () => {
+  test('a switch request for a project taken out of the configuration meanwhile is answered', async () => {
     const sent: string[] = []
     mkdirSync(join(run(), 'switch'), { recursive: true })
     writeFileSync(join(run(), 'switch', 'alpha'), '')  // asked while alpha was configured
@@ -5418,7 +5417,7 @@ describe('REVIEW: projects', () => {
     expect(ended || sent.length > 0).toBe(true)
   })
 
-  test('REVIEW P5: the switch folder is never emptied through a link', async () => {
+  test('the switch folder is never emptied through a link', async () => {
     const sent: string[] = []
     const precious = folder('precious')
     writeFileSync(join(precious, 'notes.txt'), 'keep')
@@ -5427,7 +5426,7 @@ describe('REVIEW: projects', () => {
     expect(existsSync(join(precious, 'notes.txt'))).toBe(true)
   })
 
-  test('REVIEW P6: the status tells what the next launch will do after the current project was removed from the configuration', () => {
+  test('the status tells what the next launch will do after the current project was removed from the configuration', () => {
     const main = folder('main')
     const gone = folder('gone')
     const cfg: any = { token: 't', label: 'Review', project: main, projects: { beta: folder('beta') } }
@@ -5447,7 +5446,7 @@ describe('REVIEW: projects', () => {
     expect(status.bots[bot].conversation).toBe('pinned')
   })
 
-  test('HOLDS: new and switch together, found while idle, give one notice and one reset of the project switched to', async () => {
+  test('new and switch together, found while idle, give one notice and one reset of the project switched to', async () => {
     const alpha = folder('alpha')
     const cfg = config({ alpha })
     writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
@@ -5472,7 +5471,7 @@ describe('REVIEW: projects', () => {
     expect(JSON.parse(readFileSync(join(run(), 'pins', 'default.json'), 'utf8')).session_id).toBe(UUID_X)
   })
 
-  test('HOLDS: a named project never launches with --continue, and its folder is not created', () => {
+  test('a named project never launches with --continue, and its folder is not created', () => {
     const sessions = folder('with-sessions')
     expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true, namedProject: true })).toEqual({ kind: 'fresh' })
     expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true })).toEqual({ kind: 'continue' })
@@ -5485,7 +5484,7 @@ describe('REVIEW: projects', () => {
     expect(sessions).toBeTruthy()
   })
 
-  test('HOLDS: a pin without a folder is never resumed in a named project, and one with another folder neither', () => {
+  test('a pin without a folder is never resumed in a named project, and one with another folder neither', () => {
     const alpha = folder('alpha')
     expect(sameFolder(undefined, alpha, true)).toBe(false)
     expect(sameFolder(folder('other'), alpha, true)).toBe(false)
@@ -5493,7 +5492,7 @@ describe('REVIEW: projects', () => {
     expect(sameFolder(undefined, alpha, false)).toBe(true)  // the default project keeps 2.0 pins
   })
 
-  test('HOLDS: switching back and forth, with /new in between, keeps one conversation per project', () => {
+  test('switching back and forth, with /new in between, keeps one conversation per project', () => {
     const alpha = folder('alpha')
     const cfg = config({ alpha })
     const pin = (id: string) => writePin({ session_id: id, transcript_path: join(work, `${id}.jsonl`), cwd: cfg.project })
@@ -5517,7 +5516,7 @@ describe('REVIEW: projects', () => {
     return JSON.parse(readFileSync(join(dirPath, 'session.json'), 'utf8')).reset === true
   }
 
-  test('HOLDS: a rejected pin of one project is never restored into another', () => {
+  test('a rejected pin of one project is never restored into another', () => {
     const alpha = folder('alpha')
     const cfg = config({ alpha })
     writePin({ session_id: UUID_X, transcript_path: join(work, 't.jsonl'), cwd: cfg.project })
@@ -5526,3 +5525,186 @@ describe('REVIEW: projects', () => {
     expect(existsSync(join(run(), 'session.json.rejected'))).toBe(false)
   })
 })
+
+// ── Projects: what the slice 2 review asked for ───────────────────────────────
+describe('projects after the review', () => {
+  const bot = `test-afterrv-${process.pid}`
+  const root = () => dirname(dirname(runDirFor(bot)))
+  const run = () => runDirFor(bot)
+  let work: string
+  let kids: Array<{ kill: () => void }> = []
+  const folder = (name: string) => { const p = join(work, name); mkdirSync(p, { recursive: true }); return p }
+  const config = (projects: Record<string, string>): any => ({ token: 't', label: 'After', project: folder('main'), projects })
+  const ask = (name: string) => { mkdirSync(join(run(), 'switch'), { recursive: true }); writeFileSync(join(run(), 'switch', name), '') }
+  const removedText = (project: string) => `**After** went back to its main folder: its project **${project}** is no longer configured. Its conversation there is kept and returns if the project is configured again.`
+  const loggedAll = () => {
+    const logs = join(process.env.SENTINEL_DIR!, 'logs')
+    try { return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('') } catch { return '' }
+  }
+  let logStart = 0
+  const loggedNow = () => loggedAll().slice(logStart)
+
+  beforeEach(() => {
+    work = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-afterrv-')))
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(run(), { recursive: true, mode: 0o700 })
+    mkdirSync(join(root(), 'locks'), { recursive: true })
+    rmSync(join(root(), 'locks', `${bot}.lock`), { force: true })
+    logStart = loggedAll().length
+  })
+  afterEach(() => {
+    for (const k of kids) k.kill()
+    kids = []
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(join(root(), 'locks', `${bot}.lock`), { force: true })
+    rmSync(work, { recursive: true, force: true })
+  })
+
+  const monitorIo = (sent: string[]): any => ({
+    listScreenIds: () => [`1.claude-${bot}`], captureScreen: async () => '', connect: async (_: string, st: any) => { st.status = 'idle' },
+    isRegistered: () => true, notify: async (m: string) => { sent.push(m) },
+  })
+  async function live(cfg: any, sent: string[]) {
+    const child = Bun.spawn(['sleep', '20']); kids.push(child)
+    writeFileSync(join(root(), 'locks', `${bot}.lock`), String(child.pid))
+    const state = newBotState(cfg)
+    markLaunched(state, Date.now() - 5000, 'fresh')
+    state.readyAt = Date.now() - 4000
+    await monitorTick(bot, state, monitorIo(sent))
+    const ended = await Promise.race([child.exited.then(() => true), Bun.sleep(500).then(() => false)])
+    return { state, ended }
+  }
+
+  test('a request for a project whose folder is gone is dropped, the session stays, and the owner is told', async () => {
+    const sent: string[] = []
+    ask('alpha')
+    const { ended } = await live(config({ alpha: join(work, 'gone') }), sent)
+    expect(ended).toBe(false)
+    expect(sent).toEqual(['⚠️ **After** could not switch to **alpha**: its folder does not exist. It is still working in **default**.'])
+    expect(existsSync(join(run(), 'switch', 'alpha'))).toBe(false)
+    expect(loggedNow()).toContain(`[${bot}] Dropped a request to switch to alpha: its folder does not exist`)
+  })
+
+  test('a request for a name that passes the rule but is not configured is dropped and answered, naming the projects', async () => {
+    const sent: string[] = []
+    ask('alpha')
+    const { ended } = await live(config({ beta: folder('beta') }), sent)
+    expect(ended).toBe(false)
+    expect(sent).toEqual(['**After** has no project named **alpha**. Projects: default, beta.'])
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
+  })
+
+  test('a name that fails the rule is dropped silently', async () => {
+    const sent: string[] = []
+    for (const bad of ['Alpha', 'a b', 'x'.repeat(40)]) ask(bad)
+    await live(config({ beta: folder('beta') }), sent)
+    expect(sent).toEqual([])
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
+  })
+
+  test('an idle bot answers the same two cases once, and asks nothing again', async () => {
+    const sent: string[] = []
+    ask('alpha'); ask('beta')
+    const state = newBotState(config({ beta: join(work, 'gone') }))
+    const io = monitorIo(sent); io.listScreenIds = () => []
+    await monitorTick(bot, state, io)
+    await monitorTick(bot, state, io)
+    expect(sent.sort()).toEqual([
+      '**After** has no project named **alpha**. Projects: default, beta.',
+      '⚠️ **After** could not switch to **beta**: its folder does not exist. It is still working in **default**.',
+    ].sort())
+  })
+
+  test('a switch folder that is a link is neither read nor emptied, and that is logged once', async () => {
+    const sent: string[] = []
+    const precious = folder('precious')
+    writeFileSync(join(precious, 'alpha'), 'keep')
+    symlinkSync(precious, join(run(), 'switch'))
+    const cfg = config({ alpha: folder('alpha') })
+    const { state } = await live(cfg, sent)
+    await monitorTick(bot, state, monitorIo(sent))
+    expect(readFileSync(join(precious, 'alpha'), 'utf8')).toBe('keep')
+    expect(sent).toEqual([])
+    expect(loggedNow().split('\n').filter(l => l.includes(`[${bot}] switch is not a directory`))).toHaveLength(1)
+  })
+
+  test('a project removed from the configuration is announced once when an idle bot is settled at a reload', async () => {
+    const told: string[] = []
+    writeFileSync(join(run(), 'project'), 'alpha\n')
+    const state = newBotState(config({ alpha: folder('alpha') }))
+    state.status = 'idle'
+    const io = { stopMonitor: () => {}, disconnect: async () => {}, connectAndMonitor: async () => {}, removed: (_: string, __: any, project: string) => { told.push(project) } }
+    await applyRegistry({ [bot]: config({ beta: folder('beta') }) }, new Map([[bot, state]]), io)
+    await applyRegistry({ [bot]: config({ beta: folder('beta') }) }, new Map([[bot, state]]), io)
+    expect(told).toEqual(['alpha'])
+    expect(readCurrentProject(bot)).toBe('default')
+  })
+
+  test('and at the end of a session, once the bot is back, with the same text and no cooldown', async () => {
+    const sent: string[] = []
+    writeFileSync(join(run(), 'project'), 'alpha\n')
+    const state = newBotState(config({ beta: folder('beta') }))
+    markLaunched(state, Date.now() - 60_000, 'fresh')
+    state.readyAt = Date.now() - 50_000
+    state.expectReady = false
+    const io = monitorIo(sent); io.listScreenIds = () => []
+    await monitorTick(bot, state, io)
+    await monitorTick(bot, state, io)
+    expect(sent).toEqual([removedText('alpha')])
+    expect(readCurrentProject(bot)).toBe('default')
+  })
+
+  test('a launch settles without saying anything', async () => {
+    writeFileSync(join(run(), 'project'), 'alpha\n')
+    const sent: string[] = []
+    settleProject(bot, config({ beta: folder('beta') }))  // what spawnSession calls
+    expect(sent).toEqual([])
+    expect(readCurrentProject(bot)).toBe('default')
+  })
+
+  test('a launch lists only the projects whose folder exists, in projects.txt and in the allowed commands', async () => {
+    const claude = join(work, 'fake-claude')
+    writeFileSync(claude, '#!/bin/bash\nexec sleep 20\n', { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = claude
+    try {
+      const launched = await spawnSession(bot, config({ here: folder('here'), gone: join(work, 'gone') }))
+      if (launched) kids.push({ kill: () => { try { process.kill(launched.pid, 'SIGKILL') } catch {} } })
+      expect(readFileSync(join(run(), 'projects.txt'), 'utf8')).toBe('default\nhere\n')
+      const allow: string[] = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
+      expect(allow.filter(a => a.includes('/switch/'))).toEqual(['default', 'here'].map(n => `Bash(touch '${join(run(), 'switch', n)}')`))
+      expect(loggedNow()).toContain(`[${bot}] project gone: its folder does not exist — not offered to the session`)
+    } finally {
+      delete process.env.SENTINEL_CLAUDE_BIN
+      quitScreen(`claude-${bot}`)
+    }
+  }, 20000)
+
+  test('a switch that fails in the middle puts everything back, whatever step it was at', () => {
+    const alpha = folder('alpha')
+    const cfg = config({ alpha })
+    const pin = JSON.stringify({ session_id: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9', transcript_path: join(work, 't'), cwd: cfg.project })
+    const arrange = () => {
+      rmSync(run(), { recursive: true, force: true }); mkdirSync(run(), { recursive: true, mode: 0o700 })
+      writeFileSync(join(run(), 'session.json'), pin)
+      writeFileSync(join(run(), 'session.json.previous'), '{"p":1}')
+      writeFileSync(join(run(), 'session.json.rejected'), '{"r":1}')
+      writeFileSync(join(run(), 'project'), 'default\n')
+    }
+    const state = () => ['session.json', 'session.json.previous', 'session.json.rejected', 'project'].map(n => readFileSync(join(run(), n), 'utf8'))
+    arrange()
+    const before = state()
+    const blockers: Array<[string, () => void]> = [
+      ['parking', () => writeFileSync(join(run(), 'pins'), 'in the way')],
+      ['the project file', () => mkdirSync(join(run(), `project.tmp-${process.pid}`, 'x'), { recursive: true })],
+      ['installing the pin', () => mkdirSync(join(run(), 'pins', 'alpha.json'), { recursive: true })],
+    ]
+    for (const [, block] of blockers) {
+      arrange(); block()
+      const result = switchProject(bot, 'alpha', cfg)
+      expect(result).toEqual({ ok: false, reason: 'files', current: 'default' })
+      expect(state()).toEqual(before)
+      expect(existsSync(join(run(), 'pins', 'default.json'))).toBe(false)
+    }
+  })
+})
+

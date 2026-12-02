@@ -31,6 +31,8 @@ import {
   watch,
   readdirSync,
   statSync,
+  lstatSync,
+  utimesSync,
   copyFileSync,
   chmodSync,
   openSync,
@@ -280,6 +282,7 @@ export const MESSAGES: Record<string, string> = {
   project_unknown: '**{label}** has no project named **{name}**. Projects: {names}.',
   project_none: '**{label}** has one project folder, `{path}`. More can be added with /configure.',
   project_missing: '⚠️ **{label}** cannot start: the folder of its project **{project}** (`{path}`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.',
+  project_removed: '**{label}** went back to its main folder: its project **{project}** is no longer configured. Its conversation there is kept and returns if the project is configured again.',
   project_failed: '⚠️ **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
@@ -496,6 +499,7 @@ export interface TickInput {
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
   switchRequested: boolean  // The model asked for another project (a file in run/<bot>/switch/)
+  dropped?: Array<{ name: string; why: 'folder' | 'unknown' }>  // Requests dropped while looking, for the owner to be told
   failure?: { type: string; at: number }
   failureHandledAt: number
 }
@@ -1018,6 +1022,8 @@ export function buildStatus(i: {
   for (const [name, state] of i.bots) {
     // Field by field: the config holds the token.
     const { config, sessionPid, sessionStartedAt } = state
+    // An idle bot is always settled; the next launch would do it anyway, and the status says what that launch does.
+    if (state.status === 'idle') settleProject(name, config)
     const here = resolveProject(name, config, SENTINEL_DIR, i.defaultProject)
     entries[name] = {
       label: config.label,
@@ -1546,13 +1552,30 @@ export function switchProject(botName: string, to: string, config: BotConfig, se
 
   const pin = join(runDir, 'session.json')
   const previous = join(runDir, 'session.json.previous')
+  const rejected = join(runDir, 'session.json.rejected')
+  const projectFile = join(runDir, 'project')
   const pins = join(runDir, 'pins')
   const parked = (name: string) => join(pins, `${name}.json`)
   const parkedPrevious = (name: string) => join(pins, `${name}.previous.json`)
+
+  // A switch that fails changes nothing: every step that is done leaves its way back here.
+  const snapshot = (path: string) => { try { return { data: readFileSync(path), at: statSync(path).mtime } } catch { return null } }
+  type Snapshot = ReturnType<typeof snapshot>
+  const restore = (path: string, snap: Snapshot) => {
+    if (!snap) { rmSync(path, { force: true }); return }
+    writePrivateFile(path, snap.data)
+    utimesSync(path, snap.at, snap.at)  // a pin's age is its file's
+  }
+  const undo: Array<() => void> = []
   try {
     ensurePrivateDir(join(sentinelDir, 'run')); ensurePrivateDir(runDir); ensurePrivateDir(pins)
+    const was = {
+      pin: snapshot(pin), previous: snapshot(previous), rejected: snapshot(rejected), project: snapshot(projectFile),
+      parkedFrom: snapshot(parked(from)), parkedPreviousFrom: snapshot(parkedPrevious(from)),
+    }
 
     // 2. Park what belongs to the project being left.
+    undo.push(() => restore(parked(from), was.parkedFrom))
     if (existsSync(pin)) {
       const temp = `${parked(from)}.tmp-${process.pid}`
       try {
@@ -1566,18 +1589,30 @@ export function switchProject(botName: string, to: string, config: BotConfig, se
     } else {
       rmSync(parked(from), { force: true })  // nothing is saved now: an older parked pin would come back as if it were
     }
-    if (existsSync(previous)) renameSync(previous, parkedPrevious(from))
-    else rmSync(parkedPrevious(from), { force: true })
+    if (existsSync(previous)) {
+      renameSync(previous, parkedPrevious(from))
+      undo.push(() => { renameSync(parkedPrevious(from), previous); restore(parkedPrevious(from), was.parkedPreviousFrom) })
+    } else {
+      undo.push(() => restore(parkedPrevious(from), was.parkedPreviousFrom))
+      rmSync(parkedPrevious(from), { force: true })
+    }
     // A leftover of an earlier failed resume must never be restored into another project.
-    rmSync(join(runDir, 'session.json.rejected'), { force: true })
+    undo.push(() => restore(rejected, was.rejected))
+    rmSync(rejected, { force: true })
 
     // 3. Record the new project.
-    writePrivateFile(join(runDir, 'project'), `${to}\n`)
+    undo.push(() => restore(projectFile, was.project))
+    writePrivateFile(projectFile, `${to}\n`)
 
     // 4. Install the pin of the project being entered.
+    undo.push(() => restore(pin, was.pin))
     if (existsSync(parked(to))) {
       renameSync(parked(to), pin)
-      if (existsSync(parkedPrevious(to))) renameSync(parkedPrevious(to), previous)
+      undo.push(() => renameSync(pin, parked(to)))  // runs before the restore above
+      if (existsSync(parkedPrevious(to))) {
+        renameSync(parkedPrevious(to), previous)
+        undo.push(() => renameSync(previous, parkedPrevious(to)))
+      }
     } else if (to !== 'default') {
       // Its folder holds conversations of the owner's own: it starts fresh, never --continue.
       writePrivateFile(pin, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n')
@@ -1587,6 +1622,10 @@ export function switchProject(botName: string, to: string, config: BotConfig, se
     return { ok: true, from, to, changed: true }
   } catch (err: any) {
     log(`[${botName}] Switching to project ${JSON.stringify(to)} failed: ${err.message}`)
+    for (const step of undo.reverse()) {
+      try { step() } catch (undoErr: any) { log(`[${botName}] Could not undo a step of the switch: ${undoErr.message}`) }
+    }
+    // What is on disk now: the old project, unless an undo failed too.
     return { ok: false, reason: 'files', current: readCurrentProject(botName, sentinelDir) }
   }
 }
@@ -1595,13 +1634,15 @@ export function switchProject(botName: string, to: string, config: BotConfig, se
  * The bot's project, after moving a bot whose current one is no longer configured
  * back to the default (its conversation stays parked, in case it is configured again).
  */
-export function settleProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject {
+export function settleProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject & { removed?: string } {
   const name = readCurrentProject(botName, sentinelDir)
+  let removed: string | undefined
   if (name !== 'default' && !Object.hasOwn(parseProjects(config.projects).projects, name)) {
     const moved = switchProject(botName, 'default', config, sentinelDir)
     log(`[${botName}] Project ${name} is no longer configured — back to the default project${moved.ok ? '' : ` (${moved.reason})`}`)
+    if (moved.ok) removed = name
   }
-  return resolveProject(botName, config, sentinelDir)
+  return { ...resolveProject(botName, config, sentinelDir), ...(removed ? { removed } : {}) }
 }
 
 /**
@@ -1710,31 +1751,57 @@ const newRequestExists = (botName: string) => existsSync(join(runDirFor(botName)
 
 const switchDirFor = (botName: string) => join(runDirFor(botName), 'switch')
 
+const warnedSwitchDirs = new Set<string>()
+
 /**
- * The project a request in run/<bot>/switch/ asks for: the most recently modified
- * file whose name is `default` or a configured project. Files with any other name
- * are deleted and ignored. Valid files stay until the request is honoured.
+ * Whether run/<bot>/switch/ can be used: a real directory (lstat, so a link does not
+ * count), or absent. Anything else is never read or emptied; that is logged once.
  */
-function pendingSwitch(botName: string, config: BotConfig): string | null {
+function switchDirUsable(botName: string): boolean {
+  try {
+    const info = lstatSync(switchDirFor(botName))
+    if (info.isDirectory()) return true
+    if (!warnedSwitchDirs.has(botName)) {
+      warnedSwitchDirs.add(botName)
+      log(`[${botName}] switch is not a directory — ignoring it, so /project requests from a session do nothing`)
+    }
+    return false
+  } catch {
+    return true  // absent: nothing to read
+  }
+}
+
+/**
+ * What the requests in run/<bot>/switch/ ask for: the most recently modified file whose
+ * name is `default` or a configured project. A name that passes the name rule but is not
+ * configured is dropped and reported in `unknown`; any other name is dropped silently.
+ * Valid files stay until the request is honoured.
+ */
+function pendingSwitch(botName: string, config: BotConfig): { name: string | null; unknown: string[] } {
+  const none = { name: null, unknown: [] as string[] }
+  if (!switchDirUsable(botName)) return none
   const dir = switchDirFor(botName)
   let names: string[]
-  try { names = readdirSync(dir) } catch { return null }
+  try { names = readdirSync(dir) } catch { return none }
   const { projects } = parseProjects(config.projects)
   let best: { name: string; at: number } | null = null
+  const unknown: string[] = []
   for (const name of names) {
-    const valid = name === 'default' || (PROJECT_NAME_RE.test(name) && Object.hasOwn(projects, name))
-    if (!valid) {
+    const configured = name === 'default' || (PROJECT_NAME_RE.test(name) && Object.hasOwn(projects, name))
+    if (!configured) {
+      if (PROJECT_NAME_RE.test(name)) unknown.push(name)
       try { rmSync(join(dir, name), { recursive: true, force: true }) } catch {}
       continue
     }
     const at = mtimeOf(join(dir, name)) ?? 0
     if (!best || at > best.at || (at === best.at && name > best.name)) best = { name, at }
   }
-  return best?.name ?? null
+  return { name: best?.name ?? null, unknown }
 }
 
 /** Empties the directory: a request is honoured once, also when the switch failed. */
 function clearSwitchRequests(botName: string) {
+  if (!switchDirUsable(botName)) return
   const dir = switchDirFor(botName)
   try {
     for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true })
@@ -1743,11 +1810,13 @@ function clearSwitchRequests(botName: string) {
 
 const anyRequestExists = (botName: string) => {
   if (newRequestExists(botName)) return true
+  if (!switchDirUsable(botName)) return false
   try { return readdirSync(switchDirFor(botName)).length > 0 } catch { return false }
 }
 
 /** What honourRequests did; a field is absent when nothing asked for it. */
 export interface Honoured {
+  unknown?: string[]  // Names asked for that are not configured
   target?: string  // The project a request asked for
   switched?: SwitchResult
   reset?: boolean  // true: the conversation was reset; false: it could not be
@@ -1762,7 +1831,8 @@ export interface Honoured {
  */
 function honourRequests(botName: string, config: BotConfig, forceNew = false): Honoured {
   const out: Honoured = {}
-  const asked = pendingSwitch(botName, config)
+  const { name: asked, unknown } = pendingSwitch(botName, config)
+  if (unknown.length) out.unknown = unknown
   try {
     if (asked) { out.target = asked; out.switched = switchProject(botName, asked, config) }
   } finally {
@@ -1775,6 +1845,10 @@ function honourRequests(botName: string, config: BotConfig, forceNew = false): H
 /** Tells the owner what honourRequests did. One message for a switch that also reset. */
 function announceHonoured(botName: string, state: BotState, honoured: Honoured, io: Pick<MonitorIO, 'notify'>) {
   const { switched, reset } = honoured
+  const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
+  for (const name of honoured.unknown ?? []) {
+    notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(name), names } })
+  }
   if (switched?.ok) refreshIdlePresence(botName, state)
   if (switched?.ok) {
     const where = resolveProject(botName, state.config)
@@ -1961,7 +2035,7 @@ export function resolveClaudeBin(): string {
  * (Re)write a file only the owner can read, in one step. A `mode` option alone
  * only applies to new files.
  */
-function writePrivateFile(path: string, content: string, mode = 0o600) {
+function writePrivateFile(path: string, content: string | Buffer, mode = 0o600) {
   const temp = `${path}.tmp-${process.pid}`
   rmSync(temp, { force: true })
   writeFileSync(temp, content, { mode })
@@ -1996,10 +2070,15 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   // The names the hook and the approval script know: default, then what is configured.
   const { projects, problems } = parseProjects(config.projects)
   for (const problem of problems) log(`[${botName}] ${problem}`)
-  const configured = Object.keys(projects)
+  // A project whose folder is missing is not offered: the model would promise a switch that cannot happen.
+  const configured: string[] = []
+  for (const [name, folder] of Object.entries(projects)) {
+    if (isDirectory(folder)) configured.push(name)
+    else log(`[${botName}] project ${name}: its folder does not exist — not offered to the session`)
+  }
   const listed = ['default', ...configured]
   writePrivateFile(join(runDir, 'projects.txt'), listed.join('\n') + '\n')
-  ensurePrivateDir(join(runDir, 'switch'))
+  if (switchDirUsable(botName)) ensurePrivateDir(join(runDir, 'switch'))
   const settings = buildBotSettings({
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
     projectNames: configured.length ? listed : [],  // The hook prints a switch command for each name only when the bot has projects
@@ -2639,11 +2718,19 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   }
 
   // A request for the project the bot is already in changes nothing: dropped, the session stays.
+  // So does one that cannot succeed: ending the session first would only lose it.
   let switchRequested = false
-  const asked = pendingSwitch(botName, state.config)
+  const dropped: NonNullable<TickInput['dropped']> = []
+  const { name: asked, unknown } = pendingSwitch(botName, state.config)
+  for (const name of unknown) dropped.push({ name, why: 'unknown' })
   if (asked) {
+    const target = asked === 'default' ? null : parseProjects(state.config.projects).projects[asked]
     if (asked === readCurrentProject(botName)) clearSwitchRequests(botName)
-    else switchRequested = true
+    else if (target && !isDirectory(target)) {
+      clearSwitchRequests(botName)
+      log(`[${botName}] Dropped a request to switch to ${asked}: its folder does not exist`)
+      dropped.push({ name: asked, why: 'folder' })
+    } else switchRequested = true
   }
 
   const readyAt = during('ready')
@@ -2716,6 +2803,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     // Any `new` file counts, whatever its age: a request is never lost.
     newRequested: newRequestExists(botName),
     switchRequested,
+    ...(dropped.length ? { dropped } : {}),
     failure,
     failureHandledAt: state.failureHandledAt ?? 0,
   }
@@ -2757,6 +2845,8 @@ async function reclaimBot(
   discardWakeFile(botName)
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   const honoured = honourRequests(botName, state.config, newConversation)
+  // The configuration may have changed during the session: an idle bot is always settled.
+  const settled = settleProject(botName, state.config)
   resetSessionState(state)
   state.status = 'idle'
   if (!io.isRegistered(botName, state)) return
@@ -2769,6 +2859,7 @@ async function reclaimBot(
   await io.connect(botName, state)
   // Said once the bot is back: the next message is the first of a new conversation, or of another project.
   announceHonoured(botName, state, honoured, io)
+  if (settled.removed) notifyBot(botName, state, 'project_removed', io, { urgent: true, vars: { project: settled.removed } })
 
   // Bounded retry: if reclaim keeps firing without ever transitioning to a
   // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
@@ -2832,6 +2923,14 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
     const input = gatherTick(botName, state, sighting)
+    for (const drop of input.dropped ?? []) {
+      const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
+      if (drop.why === 'folder') {
+        notifyBot(botName, state, 'project_failed', io, { urgent: true, vars: { project: drop.name, reason: SWITCH_FAILED_REASONS.folder, current: readCurrentProject(botName) } })
+      } else {
+        notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(drop.name), names } })
+      }
+    }
     // A /new or /project request with no session to carry it: the bot is idle, so honour it.
     if (state.status === 'idle' && !input.sessionActive && anyRequestExists(botName)) {
       announceHonoured(botName, state, honourRequests(botName, state.config), io)
@@ -2991,12 +3090,14 @@ export interface RegistryIO {
   stopMonitor: (state: BotState) => void
   disconnect: (botName: string, state: BotState) => Promise<void>
   connectAndMonitor: (botName: string, state: BotState) => Promise<void>
+  removed?: (botName: string, state: BotState, project: string) => void  // An idle bot was moved back to default
 }
 
 const registryIO: RegistryIO = {
   stopMonitor: stopLockMonitor,
   disconnect: disconnectBot,
   connectAndMonitor: (botName, state) => connectAndMonitor(botName, state),
+  removed: (botName, state, project) => notifyBot(botName, state, 'project_removed', { notify: notifyOwner }, { urgent: true, vars: { project } }),
 }
 
 /**
@@ -3037,7 +3138,10 @@ export async function applyRegistry(
     // A project taken out of the configuration: the bot goes back to its own,
     // unless a session is running or starting, whose files these are.
     const kept = running.get(name)
-    if (kept && kept.status !== 'active' && kept.status !== 'spawning') settleProject(name, kept.config)
+    if (kept && kept.status !== 'active' && kept.status !== 'spawning') {
+      const settled = settleProject(name, kept.config)
+      if (settled.removed) io.removed?.(name, kept, settled.removed)
+    }
   }
 }
 

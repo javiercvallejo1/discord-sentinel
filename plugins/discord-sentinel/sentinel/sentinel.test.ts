@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
-import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
@@ -45,6 +45,9 @@ import {
   monitorTick,
   newBotState,
   parseIdleCommand,
+  idleActivityFor,
+  nextConversationText,
+  parseProjects,
   validPlugins,
   normalizePermissionMode,
   parseRegistry,
@@ -53,6 +56,7 @@ import {
   projectSessionsDir,
   pruneLogs,
   quitScreen,
+  readCurrentProject,
   readInstalledPluginIds,
   readSessionPin,
   readWhenComplete,
@@ -64,6 +68,9 @@ import {
   resolveClaudeBin,
   sameFolder,
   resolvePlugins,
+  resolveProject,
+  settleProject,
+  switchProject,
   runDirFor,
   runPluginSync,
   selfCheckDaemon,
@@ -1093,7 +1100,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
-      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true }))
+      .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true, projectNames: ['default'] }))
   }, 20000)
 
   describe('what the pin on disk allows', () => {
@@ -1314,7 +1321,7 @@ const activeBase: TickInput = {
   now: t0 + 10 * minute, sessionStartedAt: t0, readyAt: t0 + 5000, notReadyNotified: false,
   expectReady: true, launchedPinned: false, freshRetried: false, wakePending: false,
   transcriptStill: false, turnEndedAt: undefined,
-  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, newRequested: false, failureHandledAt: 0,
+  timeoutHours: 0, idleTimeoutMinutes: 0, sleepRequested: false, newRequested: false, switchRequested: false, failureHandledAt: 0,
 }
 const tick = (overrides: Partial<TickInput>) => decideTick({ ...activeBase, ...overrides })
 const dead = { sessionActive: false, readyAt: undefined, now: t0 + minute }
@@ -1369,6 +1376,13 @@ describe('decideTick', () => {
     expect(tick({ newRequested: true, sleepRequested: true })).toEqual({ kill: 'new' })
     expect(tick({ newRequested: true, screenMisses: 2 })).toEqual({ kill: 'stale-screen' })
     expect(tick({ newRequested: true, screen: 'trust-prompt' })).toEqual({ kill: 'new' })
+    // A switch is checked right after new.
+    expect(tick({ switchRequested: true })).toEqual({ kill: 'switch' })
+    expect(tick({ switchRequested: true, newRequested: true })).toEqual({ kill: 'new' })
+    expect(tick({ switchRequested: true, sleepRequested: true })).toEqual({ kill: 'sleep' })
+    expect(tick({ switchRequested: true, screenMisses: 2 })).toEqual({ kill: 'stale-screen' })
+    expect(tick({ switchRequested: true, screen: 'trust-prompt' })).toEqual({ kill: 'switch' })
+    expect(tick({ switchRequested: true, status: 'idle', sessionActive: false })).toEqual({})
   })
 
   test('5: ends a session stuck on the trust prompt and says so', () => {
@@ -1789,6 +1803,201 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       await child.exited
       expect(logged()).toContain(`[${name}] Ending session: new`)
     })
+  })
+
+  // The model touches run/<bot>/switch/<name>; the daemon ends the session, then switches.
+  describe('/project in a session', () => {
+    let work: string
+    let play: string
+    const ask = (project: string) => {
+      mkdirSync(join(run(), 'switch'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(run(), 'switch', project), '')
+    }
+    const asked = () => { try { return readdirSync(join(run(), 'switch')) } catch { return [] } }
+    const withProjects = (extra = {}) => ({ projects: { work, play }, ...extra })
+    const here = () => readCurrentProject(name)
+    const switchedMessage = (project: string, path: string, what = 'starts a new conversation') =>
+      `**Test Tick** now works in **${project}** (\`${path}\`). Your next message ${what} there.`
+
+    let logStart = 0
+    const loggedNow = () => { try { return logged().slice(logStart) } catch { return '' } }  // this test's lines only
+    beforeEach(() => {
+      try { logStart = logged().length } catch { logStart = 0 }  // no log directory yet
+      work = join(dir, 'work'); play = join(dir, 'play')
+      mkdirSync(work); mkdirSync(play)
+    })
+
+    test('ends the session, then switches and says so once the bot is idle, in that order and once', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      ask('work')
+      const order: string[] = []
+      const ordered = { ...io, connect: async (n: string, s: any) => { order.push('connect'); await io.connect(n, s) },
+        notify: async (m: string) => { order.push('notify'); await io.notify(m) } }
+      await monitorTick(name, state, ordered)
+      await child.exited
+      expect(loggedNow()).toContain(`[${name}] Ending session: switch`)
+      expect(here()).toBe('default')  // not before the session has ended
+      await monitorTick(name, state, ordered)  // reclaims
+      await monitorTick(name, state, ordered)  // idle again: nothing left to honour
+      await monitorTick(name, state, ordered)
+      expect(here()).toBe('work')
+      expect(asked()).toEqual([])
+      expect(sent).toEqual([switchedMessage('work', work)])
+      expect(order).toEqual(['connect', 'notify'])
+    })
+
+    test('keeps the conversation of the project it leaves, and resumes it on the way back', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      put('ready')
+      pinNow()
+      const before = readFileSync(join(run(), 'session.json'), 'utf8')
+      ask('work')
+      await ticks(state, 2)
+      await child.exited
+      expect(readFileSync(join(run(), 'pins', 'default.json'), 'utf8')).toBe(before)
+      expect(JSON.parse(readFileSync(join(run(), 'session.json'), 'utf8')).reset).toBe(true)
+    })
+
+    test('says it does not switch when the folder is gone, once, and does not ask again', async () => {
+      rmSync(work, { recursive: true })
+      const state = newState(withProjects())
+      state.status = 'idle'
+      ask('work')
+      await ticks(state, 3)
+      expect(sent).toEqual([`⚠️ **Test Tick** could not switch to **work**: its folder does not exist. It is still working in **default**.`])
+      expect(asked()).toEqual([])
+      expect(here()).toBe('default')
+    })
+
+    test('a request for the project the bot is already in is dropped without ending the session', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      ask('default')
+      await monitorTick(name, state, io)
+      expect(loggedNow()).not.toContain(`[${name}] Ending session: switch`)
+      expect(asked()).toEqual([])
+      expect(child.exitCode).toBeNull()  // still running
+      expect(sent).toEqual([])
+    })
+
+    test('files that are not a configured project or default are deleted and ignored', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      for (const bad of ['nope', 'Work', 'x'.repeat(40), 'work.bak']) ask(bad)
+      await monitorTick(name, state, io)
+      expect(asked()).toEqual([])
+      expect(loggedNow()).not.toContain(`[${name}] Ending session: switch`)
+      expect(child.exitCode).toBeNull()  // still running
+    })
+
+    test('a pin restored after a fresh launch that never became ready is parked under its own project, never put back under another', async () => {
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      state.freshRetried = true  // the pinned launch died; the fresh one did too, before it was ready
+      state.readyAt = undefined
+      const defaultsPin = JSON.stringify({ session_id: UUID, transcript_path: join(dir, 't.jsonl'), cwd: join(dir, 'project') })
+      put('session.json.rejected', defaultsPin)
+      ask('work')
+      await ticks(state, 2)
+      expect(readFileSync(join(run(), 'pins', 'default.json'), 'utf8')).toBe(defaultsPin)
+      expect(JSON.parse(readFileSync(join(run(), 'session.json'), 'utf8')).reset).toBe(true)
+      expect(existsSync(join(run(), 'session.json.rejected'))).toBe(false)
+      expect(here()).toBe('work')
+    })
+
+    test('a request for default is honoured when the file still names a project that is no longer configured', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      put('project', 'removed\n')
+      ask('default')
+      await monitorTick(name, state, io)
+      await child.exited
+      expect(loggedNow()).toContain(`[${name}] Ending session: switch`)
+    })
+
+    test('with several valid requests, the most recently modified one wins and all are cleared', async () => {
+      const state = newState(withProjects())
+      state.status = 'idle'
+      ask('work'); ask('play')
+      utimesSync(join(run(), 'switch', 'work'), new Date(hourAgo), new Date(hourAgo))
+      await ticks(state)
+      expect(here()).toBe('play')
+      expect(asked()).toEqual([])
+      expect(sent).toEqual([switchedMessage('play', play)])
+    })
+
+    test('lets /new win over a switch for the session, then switches first and resets the project it reaches, with one notice', async () => {
+      const child = liveSession()
+      const state = launched('fresh', withProjects())
+      state.pendingWake = undefined
+      ask('work'); put('new')
+      await monitorTick(name, state, io)
+      await child.exited
+      expect(loggedNow()).toContain(`[${name}] Ending session: new`)
+      await ticks(state, 2)
+      expect(here()).toBe('work')
+      expect(JSON.parse(readFileSync(join(run(), 'session.json'), 'utf8')).reset).toBe(true)
+      expect(existsSync(join(run(), 'new'))).toBe(false)
+      expect(sent).toEqual([switchedMessage('work', work)])
+    })
+
+    test('a request the session left behind is honoured when the bot is found idle', async () => {
+      const state = newState(withProjects())
+      state.status = 'idle'
+      listing = []
+      ask('play')
+      await ticks(state, 2)
+      expect(here()).toBe('play')
+      expect(sent).toEqual([switchedMessage('play', play)])
+    })
+
+    test('is honoured when the daemon connects at start-up, and once only across connect and the monitor', async () => {
+      const state = newState(withProjects())
+      ask('work')
+      const client = { login: async () => {}, destroy: () => {} } as any
+      const deps = { createClient: () => client, isRegistered: () => true, notify: async (m: string) => { sent.push(m) } }
+      await connectBot(name, state, deps)
+      state.status = 'idle'
+      await ticks(state, 2)
+      state.status = 'idle'
+      await connectBot(name, state, deps)
+      expect(here()).toBe('work')
+      expect(sent).toEqual([switchedMessage('work', work)])
+    })
+
+    // One request, one notice: nothing may fire while a launch is in progress.
+    for (const request of ['new', 'switch'] as const) {
+      test(`a ${request} request is left alone while a launch is in progress, by the monitor and by connect`, async () => {
+        const state = newState(withProjects())
+        state.status = 'spawning'
+        if (request === 'new') put('new'); else ask('work')
+        listing = []
+        await ticks(state, 2)
+        const client = { login: async () => { throw new Error('must not connect') }, destroy: () => {} } as any
+        await connectBot(name, state, { createClient: () => client, isRegistered: () => true, notify: async m => { sent.push(m) } })
+        expect(sent).toEqual([])
+        expect(request === 'new' ? existsSync(join(run(), 'new')) : asked()).toBeTruthy()
+        expect(here()).toBe('default')
+      })
+
+      test(`a ${request} request found at start-up gives one notice across connect and the next ticks`, async () => {
+        const state = newState(withProjects())
+        if (request === 'new') { pinNow(); put('new') } else ask('work')
+        const client = { login: async () => {}, destroy: () => {} } as any
+        const deps = { createClient: () => client, isRegistered: () => true, notify: async (m: string) => { sent.push(m) } }
+        await connectBot(name, state, deps)
+        state.status = 'idle'
+        listing = []
+        await ticks(state, 3)
+        state.status = 'idle'
+        await connectBot(name, state, deps)
+        expect(sent).toHaveLength(1)
+      })
+    }
   })
 
   describe('ending a session', () => {
@@ -3234,6 +3443,7 @@ describe('buildStatus', () => {
           label: 'Agent 1', status: 'idle', project: '/home/u/Documents',
           model: null, effort: null, permission_mode: 'bypass', session: null,
           plugins: null, new_conversation_after_hours: null, conversation: 'none',
+          projects: null, current_project: 'default',
         },
       },
     })
@@ -3298,6 +3508,60 @@ describe('buildStatus', () => {
     }
   })
 
+  describe('projects', () => {
+    const name = `test-statusproj-${process.pid}`
+    const run = () => runDirFor(name)
+    let root: string
+    beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-statusproj-'))); mkdirSync(join(root, 'work')); mkdirSync(run(), { recursive: true }) })
+    afterEach(() => { rmSync(run(), { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }) })
+    const entry = (config: object) => build([[name, newBotState({ token, label: 'P', project: join(root, 'default'), ...config })]]).bots[name]
+
+    test('says which projects a bot has, and which it is in, with the folder of the current one', () => {
+      const projects = { work: join(root, 'work'), play: join(root, 'play') }
+      expect(entry({ projects })).toMatchObject({ projects, current_project: 'default', project: join(root, 'default') })
+      writeFileSync(join(run(), 'project'), 'work\n')
+      expect(entry({ projects })).toMatchObject({ projects, current_project: 'work', project: join(root, 'work') })
+    })
+
+    test('lists only the valid entries, and null when there are none', () => {
+      expect(entry({ projects: { work: join(root, 'work'), Bad: '/x', rel: 'a/b', default: '/y' } }).projects).toEqual({ work: join(root, 'work') })
+      for (const none of [undefined, {}, [], 'work', { Bad: '/x' }]) expect(entry({ projects: none }).projects).toBeNull()
+    })
+
+    test('names the default project when the current one is no longer configured', () => {
+      writeFileSync(join(run(), 'project'), 'gone\n')
+      expect(entry({ projects: { work: join(root, 'work') } })).toMatchObject({ current_project: 'default', project: join(root, 'default') })
+    })
+
+    test('judges the conversation by the current project: its folder, and never --continue for a named one', () => {
+      const transcript = join(root, 't.jsonl')
+      writeFileSync(transcript, '{}\n')
+      const pin = (cwd?: string) => writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript, ...(cwd ? { cwd } : {}) }))
+      writeFileSync(join(run(), 'project'), 'work\n')
+      const projects = { work: join(root, 'work') }
+      pin(join(root, 'work'))
+      expect(entry({ projects }).conversation).toBe('pinned')
+      pin(join(root, 'default'))  // made in another project's folder
+      expect(entry({ projects }).conversation).toBe('new-on-next-message')
+      pin()  // a pin that does not say where it ran is not a named project's
+      expect(entry({ projects }).conversation).toBe('new-on-next-message')
+    })
+  })
+
+  test('shows the current project in the idle presence: the folder name for the default one, the name for a named one', () => {
+    const name = `test-presence-${process.pid}`
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-presence-')))
+    mkdirSync(runDirFor(name), { recursive: true })
+    const config = { token, label: 'P', project: join(root, 'my-app'), projects: { work: join(root, 'work') } }
+    try {
+      expect(idleActivityFor(name, config)).toBe('Idle — my-app — DM to start')
+      writeFileSync(join(runDirFor(name), 'project'), 'work\n')
+      expect(idleActivityFor(name, config)).toBe('Idle — work — DM to start')
+    } finally {
+      rmSync(runDirFor(name), { recursive: true, force: true }); rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('describes the session of an active bot', () => {
     const state = newBotState({ token, label: 'A', project: '/p', model: 'opus', effort: 'high', permission_mode: 'atuo' })
     markLaunched(state, startedAt, 'fresh', { chatId: '1', messageId: '2', author: 'o', content: 'wake-secret', attachmentCount: 0 })
@@ -3307,6 +3571,7 @@ describe('buildStatus', () => {
       label: 'A', status: 'active', project: '/p', model: 'opus', effort: 'high', permission_mode: 'manual',
       session: { pid: 456, started_at: '2026-12-01T10:00:00.000Z', session_id: UUID, ready: true },
       plugins: null, new_conversation_after_hours: null, conversation: 'none',
+      projects: null, current_project: 'default',
     })
     expect(JSON.stringify(status)).not.toContain(token)
     expect(JSON.stringify(status)).not.toContain('wake-secret')
@@ -3596,7 +3861,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
     })
 
     test('any other text wakes the bot as before, other /words included', async () => {
-      for (const text of ['hello', '/newer', '/project x', 'please /new']) {
+      for (const text of ['hello', '/newer', '/projectx', 'please /new', 'please /project work']) {
         const state = newState()
         await handleWake(name, state, say(text), io)
         expect(spawned.at(-1)).toEqual({ ...wakeFromPayload(data), content: text })
@@ -3608,6 +3873,228 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       state.status = 'active'
       await handleWake(name, state, say('/new'), io)
       expect(replies).toEqual([])
+    })
+  })
+
+  describe('/project to an idle bot', () => {
+    let base: string
+    let defaultFolder: string
+    let workFolder: string
+    let playFolder: string
+    const say = (content: string) => ({ ...data, content })
+    const run = () => runDirFor(name)
+    const label = { label: 'Test Handle' }
+    const projectsState = (extra: object = {}) => newBotState({
+      token: 't', label: 'Test Handle', project: defaultFolder, projects: { work: workFolder, play: playFolder }, ...extra,
+    })
+    const current = () => readCurrentProject(name)
+    const text = {
+      list: (project = 'default', path = () => defaultFolder) =>
+        `**Test Handle** is working in **${project}** (\`${path()}\`). Projects: default, work, play. Send **/project <name>** to switch.`,
+      switched: (project: string, path: string, what: string) => `**Test Handle** now works in **${project}** (\`${path}\`). Your next message ${what} there.`,
+    }
+    const NEW = 'starts a new conversation'
+    const CONTINUES = 'continues its conversation'
+
+    beforeEach(() => {
+      base = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-idleproject-')))
+      defaultFolder = join(base, 'default'); workFolder = join(base, 'work'); playFolder = join(base, 'play')
+      for (const folder of [defaultFolder, workFolder, playFolder]) mkdirSync(folder)
+      rmSync(run(), { recursive: true, force: true })
+      mkdirSync(run(), { recursive: true, mode: 0o700 })
+    })
+    afterEach(() => { rmSync(run(), { recursive: true, force: true }); rmSync(base, { recursive: true, force: true }) })
+
+    const savePinIn = (folder: string, id = UUID) => {
+      writeFileSync(join(base, `${id}.jsonl`), '{}\n')
+      writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: id, transcript_path: join(base, `${id}.jsonl`), cwd: folder, source: 'startup' }))
+    }
+    const noWake = (state: any) => { expect([spawned.length, connects, state.status, state.lastWakeAt]).toEqual([0, 0, 'idle', undefined]) }
+
+    test('/project lists the projects and says where the bot is working, in either spelling', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project'), io)
+      await handleWake(name, state, say('  /Projects '), io)
+      expect(replies).toEqual([text.list(), text.list()])
+      noWake(state)
+    })
+
+    test('names the current project in the list', async () => {
+      switchProject(name, 'work', projectsState().config)
+      const state = projectsState()
+      await handleWake(name, state, say('/project'), io)
+      expect(replies).toEqual([text.list('work', () => workFolder)])
+    })
+
+    test('says there is one folder when the bot has no projects', async () => {
+      const state = projectsState({ projects: undefined })
+      await handleWake(name, state, say('/project'), io)
+      expect(replies).toEqual([`**Test Handle** has one project folder, \`${defaultFolder}\`. More can be added with /configure.`])
+      noWake(state)
+    })
+
+    test('says there is one folder also when every entry is invalid', async () => {
+      await handleWake(name, projectsState({ projects: { Bad: '/x', rel: 'a/b' } }), say('/project'), io)
+      expect(replies[0]).toContain('has one project folder')
+    })
+
+    test('answers an unknown name with the list, changing nothing', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project nope'), io)
+      await handleWake(name, state, say('/project nope and some text'), io)
+      expect(replies).toEqual(Array(2).fill('**Test Handle** has no project named **nope**. Projects: default, work, play.'))
+      expect(existsSync(join(run(), 'project'))).toBe(false)
+      noWake(state)
+    })
+
+    test("shows the owner's text only cut and stripped", async () => {
+      const state = projectsState()
+      await handleWake(name, state, say("/project ../../ev'il<script>@everyone"), io)
+      await handleWake(name, state, say(`/project ${'a'.repeat(40)}`), io)
+      await handleWake(name, state, say('/project <<>>'), io)
+      await handleWake(name, state, say('/project `**x**`'), io)
+      expect(replies.map(r => r.match(/named \*\*(.*)\*\*\. Projects/)![1])).toEqual(['evilscripteveryone'.slice(0, 32), 'a'.repeat(32), '?', 'x'])
+    })
+
+    test('switches with a name alone: no wake, no cooldown, one answer', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work'), io, 1_000_000)
+      expect(replies).toEqual([text.switched('work', workFolder, NEW)])
+      expect(current()).toBe('work')
+      noWake(state)
+      await handleWake(name, state, say('hello'), io, 1_000_001)  // no cooldown to answer
+      expect(spawned).toHaveLength(1)
+    })
+
+    test('matches a name whatever its case, and answers the same when already there', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/PROJECT Work'), io)
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual(Array(2).fill(text.switched('work', workFolder, NEW)))
+      noWake(state)
+    })
+
+    test('says the saved conversation continues when the project has one the next launch resumes', async () => {
+      const state = projectsState()
+      savePinIn(defaultFolder)
+      await handleWake(name, state, say('/project work'), io)
+      savePinIn(workFolder, '44444444-4444-4444-8444-444444444444')
+      await handleWake(name, state, say('/project default'), io)
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual([
+        text.switched('work', workFolder, NEW),
+        text.switched('default', defaultFolder, CONTINUES),
+        text.switched('work', workFolder, CONTINUES),
+      ])
+    })
+
+    test('says it continues for the default project with no pin file when the launch would use --continue', () => {
+      const config = projectsState().config
+      const claudeDir = join(base, 'claude')
+      const sentence = () => nextConversationText(name, config, process.env.SENTINEL_DIR, claudeDir)
+      expect(sentence()).toBe('Your next message starts a new conversation there.')
+      // The default project's folder holds a conversation of its own.
+      mkdirSync(projectSessionsDir(defaultFolder, claudeDir), { recursive: true })
+      writeFileSync(join(projectSessionsDir(defaultFolder, claudeDir), 'earlier.jsonl'), '{}\n')
+      expect(sentence()).toBe('Your next message continues its conversation there.')
+      // A named project never does, whatever its folder holds.
+      mkdirSync(projectSessionsDir(workFolder, claudeDir), { recursive: true })
+      writeFileSync(join(projectSessionsDir(workFolder, claudeDir), 'earlier.jsonl'), '{}\n')
+      switchProject(name, 'work', config)
+      expect(sentence()).toBe('Your next message starts a new conversation there.')
+    })
+
+    test('with text, switches and then wakes the bot in the new project with that text', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work  what is up'), io)
+      expect(current()).toBe('work')
+      expect(spawned).toEqual([{ ...wakeFromPayload(data), content: 'what is up' }])
+      expect(replies).toEqual([renderMessage('wake_ack', label)])
+    })
+
+    test('with text inside the cooldown, answers the cooldown and switches nothing', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      state.status = 'idle'
+      await handleWake(name, state, say('/project work again'), io, 1_000_500)
+      expect(current()).toBe('default')
+      expect(replies.at(-1)).toBe(renderMessage('wake_cooldown', label))
+      expect(spawned).toHaveLength(1)
+    })
+
+    test('a name alone inside the cooldown still switches, like /new alone', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      state.status = 'idle'
+      await handleWake(name, state, say('/project work'), io, 1_000_500)
+      expect(current()).toBe('work')
+      expect(replies.at(-1)).toBe(text.switched('work', workFolder, NEW))
+    })
+
+    test('says why a switch failed, and wakes nothing and starts no cooldown', async () => {
+      rmSync(workFolder, { recursive: true })
+      const state = projectsState()
+      const failed = '⚠️ **Test Handle** could not switch to **work**: its folder does not exist. It is still working in **default**.'
+      await handleWake(name, state, say('/project work'), io)
+      await handleWake(name, state, say('/project work with text'), io)
+      expect(replies).toEqual([failed, failed])
+      expect(current()).toBe('default')
+      noWake(state)
+    })
+
+    test('says the files could not be updated, naming where the bot is now', async () => {
+      const state = projectsState()
+      mkdirSync(join(run(), 'pins', 'work.json'), { recursive: true })  // installing the pin of work cannot succeed
+      writeFileSync(join(run(), 'session.json'), JSON.stringify({ reset: true, at: 'x' }))
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual(['⚠️ **Test Handle** could not switch to **work**: its saved conversation files could not be updated. It is still working in **work**.'])
+      noWake(state)
+    })
+
+    test('moves a bot whose project is no longer configured back to the default one first', async () => {
+      writeFileSync(join(run(), 'project'), 'removed\n')
+      const state = projectsState()
+      await handleWake(name, state, say('/project'), io)
+      expect(replies).toEqual([text.list()])
+      expect(current()).toBe('default')
+    })
+
+    test('a launch refused because the project folder is gone says so, not that the message was lost', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work'), io)
+      rmSync(workFolder, { recursive: true })
+      replies = []
+      await handleWake(name, state, say('hello'), { ...io, spawn: async () => null })
+      expect(sent).toEqual(['⚠️ **Test Handle** could not switch to **work**: its folder does not exist. It is still working in **work**.'])
+      expect(state.status).toBe('idle')
+    })
+
+    test('a request that appears during the launch is left alone by the monitor and by connect until the session is over', async () => {
+      const state = projectsState()
+      const probes: string[] = []
+      const monitorIo: any = { listScreenIds: () => [], captureScreen: () => '', notify: async (m: string) => { probes.push(m) }, connect: async () => {}, isRegistered: () => true }
+      const spawnWithRequest = async () => {
+        mkdirSync(join(run(), 'switch'), { recursive: true })
+        writeFileSync(join(run(), 'switch', 'work'), '')
+        writeFileSync(join(run(), 'new'), '')
+        await monitorTick(name, state, monitorIo)
+        const client = { login: async () => { throw new Error('must not connect') }, destroy: () => {} } as any
+        await connectBot(name, state, { createClient: () => client, isRegistered: () => true, notify: async m => { probes.push(m) } })
+        return result
+      }
+      await handleWake(name, state, say('hello'), { ...io, spawn: spawnWithRequest })
+      expect(probes).toEqual([])
+      expect(existsSync(join(run(), 'switch', 'work'))).toBe(true)
+      expect(existsSync(join(run(), 'new'))).toBe(true)
+      expect(current()).toBe('default')
+    })
+
+    test('does nothing for a bot that is not idle', async () => {
+      const state = projectsState()
+      state.status = 'active'
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual([])
+      expect(existsSync(join(run(), 'project'))).toBe(false)
     })
   })
 
@@ -4093,6 +4580,87 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /new request is neve
   }, 20000)
 })
 
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('a /project request is never lost', () => {
+  const rv = `test-lostp-${process.pid}`
+  const run = () => runDirFor(rv)
+  let dir: string
+  let pid: number | null
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-lostp-')))
+    pid = null
+    mkdirSync(join(dir, 'work'))
+    mkdirSync(join(run(), 'switch'), { recursive: true })
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+  })
+  afterEach(() => {
+    quitAndKill(`claude-${rv}`, pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const config = () => ({ token: 't', label: 'Lost', project: join(dir, 'default'), projects: { work: join(dir, 'work') } })
+
+  test('is honoured at launch: switch first, then the launch is in the new project, fresh, and the directory is empty', async () => {
+    writeFileSync(join(run(), 'switch', 'work'), '')
+    const launched = await spawnSession(rv, config())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    const args = await recordedArgs(dir)
+    expect(args).not.toContain('--continue')
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'work'))
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
+    expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('work')
+  }, 20000)
+
+  test('with a switch and a new request, the reset applies to the project switched to', async () => {
+    writeFileSync(join(run(), 'switch', 'work'), '')
+    writeFileSync(join(run(), 'new'), '')
+    const launched = await spawnSession(rv, config())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    expect(existsSync(join(run(), 'new'))).toBe(false)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'work'))
+  }, 20000)
+
+  test('a switch that cannot be done still launches in the project the bot is in, and the request is spent', async () => {
+    rmSync(join(dir, 'work'), { recursive: true })
+    writeFileSync(join(run(), 'switch', 'work'), '')
+    const launched = await spawnSession(rv, config())
+    pid = launched?.pid ?? null
+    expect(launched).not.toBeNull()
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'default'))
+    expect(readdirSync(join(run(), 'switch'))).toEqual([])
+  }, 20000)
+})
+
+describe.skipIf(!process.env.SENTINEL_DIR)('a reload and the current project', () => {
+  const name = `test-reload-${process.pid}`
+  const run = () => runDirFor(name)
+  const io = { stopMonitor: () => {}, disconnect: async () => {}, connectAndMonitor: async () => {} }
+  beforeEach(() => { rmSync(run(), { recursive: true, force: true }); mkdirSync(run(), { recursive: true }); writeFileSync(join(run(), 'project'), 'removed\n') })
+  afterEach(() => rmSync(run(), { recursive: true, force: true }))
+
+  test('moves an idle bot whose current project was removed from the configuration back to default', async () => {
+    const before = { token: 't', label: 'R', project: '/p', projects: { removed: '/q' } }
+    const state = newBotState(before)
+    state.status = 'idle'
+    const running = new Map([[name, state]])
+    await applyRegistry({ [name]: { token: 't', label: 'R', project: '/p' } }, running, io)
+    expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('default')
+  })
+
+  test('leaves a bot with a live or starting session alone: its files belong to that session', async () => {
+    for (const status of ['active', 'spawning'] as const) {
+      writeFileSync(join(run(), 'project'), 'removed\n')
+      const state = newBotState({ token: 't', label: 'R', project: '/p', projects: { removed: '/q' } })
+      state.status = status
+      await applyRegistry({ [name]: { token: 't', label: 'R', project: '/p' } }, new Map([[name, state]]), io)
+      expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('removed')
+    }
+  })
+})
+
 describe('parseIdleCommand', () => {
   test('reads /new and /sleep, in any case, with or without text after them', () => {
     expect(parseIdleCommand('/new')).toEqual({ name: 'new', rest: '' })
@@ -4103,8 +4671,15 @@ describe('parseIdleCommand', () => {
     expect(parseIdleCommand('/sleep now please')).toEqual({ name: 'sleep', rest: 'now please' })
   })
 
+  test('reads /project and /projects the same way', () => {
+    expect(parseIdleCommand('/project')).toEqual({ name: 'project', rest: '' })
+    expect(parseIdleCommand(' /Projects ')).toEqual({ name: 'project', rest: '' })
+    expect(parseIdleCommand('/project work')).toEqual({ name: 'project', rest: 'work' })
+    expect(parseIdleCommand('/PROJECT work  fix the\nbuild ')).toEqual({ name: 'project', rest: 'work  fix the\nbuild' })
+  })
+
   test('leaves everything else to wake the bot', () => {
-    for (const text of ['', 'hello', 'please /new', '/newer', '/new-chat', '/project x', '/', '//new', '/sleeping', 'new']) {
+    for (const text of ['', 'hello', 'please /new', '/newer', '/new-chat', '/projectx', '/project-x', '/', '//new', '/sleeping', 'new']) {
       expect(parseIdleCommand(text)).toBeNull()
     }
   })
@@ -4243,3 +4818,457 @@ describe('cross-lane review of the 2.1 daemon work', () => {
     rmSync(fake, { force: true })
   }, 30000)
 })
+
+// ── Projects: configuration, state files and the launch ───────────────────────
+describe('parseProjects', () => {
+  test('keeps the entries with a valid name and an absolute folder', () => {
+    expect(parseProjects({ work: '/srv/work', 'a-b_c9': '/x', '0lead': '/y' }))
+      .toEqual({ projects: { work: '/srv/work', 'a-b_c9': '/x', '0lead': '/y' }, problems: [] })
+  })
+
+  test('ignores, with a line each, an invalid name, the reserved one and a folder that is not absolute', () => {
+    const { projects, problems } = parseProjects({
+      work: '/srv/work', Work: '/a', '-x': '/a', 'a b': '/a', ['x'.repeat(33)]: '/a', '': '/a',
+      default: '/a', rel: 'relative/dir', num: 7, nil: null, empty: '',
+    })
+    expect(projects).toEqual({ work: '/srv/work' })
+    expect(problems).toHaveLength(10)
+    expect(problems.join('\n')).toContain('"default" is reserved')
+    expect(problems.every(line => line.startsWith('projects: '))).toBe(true)
+  })
+
+  test('a name is shown JSON-quoted in its line, and a value never', () => {
+    const { problems } = parseProjects({ 'bad\nname': '/a', ok: 'secret-relative-value' })
+    expect(problems).toHaveLength(2)
+    expect(problems[0]).toContain('"bad\\nname"')
+    expect(problems.join()).not.toContain('secret-relative-value')
+  })
+
+  test('ignores a value that is not an object, saying so, but not an absent one', () => {
+    for (const bad of [[], 'work', 7, true]) {
+      const { projects, problems } = parseProjects(bad)
+      expect(projects).toEqual({})
+      expect(problems).toEqual(['projects: must be an object of names and folders — ignored'])
+    }
+    for (const none of [undefined, null]) expect(parseProjects(none)).toEqual({ projects: {}, problems: [] })
+  })
+})
+
+describe('the current project', () => {
+  const rv = `test-cur-${process.pid}`
+  const run = () => runDirFor(rv)
+  const config = { token: 't', label: 'Cur', project: '/srv/default', projects: { work: '/srv/work', play: '/srv/play' } }
+  const say = (text: string) => { mkdirSync(run(), { recursive: true }); writeFileSync(join(run(), 'project'), text) }
+  beforeEach(() => rmSync(run(), { recursive: true, force: true }))
+  afterEach(() => rmSync(run(), { recursive: true, force: true }))
+
+  test('is the default project when nothing is written, or the name is default or empty', () => {
+    for (const text of [null, '', '\n', 'default\n', '  default  ']) {
+      if (text !== null) say(text)
+      expect(resolveProject(rv, config)).toMatchObject({ name: 'default', folder: '/srv/default', named: false })
+    }
+  })
+
+  test('is the named project, read from the first line, with its folder', () => {
+    say('  work \nignored\n')
+    expect(resolveProject(rv, config)).toEqual({
+      name: 'work', folder: '/srv/work', named: true, projects: { work: '/srv/work', play: '/srv/play' },
+    })
+    expect(readCurrentProject(rv)).toBe('work')
+  })
+
+  test('is the default for a name that is not configured, and for text that is not a name', () => {
+    for (const text of ['gone', 'Work', '../x', 'a b', 'x'.repeat(40), 'default/../work']) {
+      say(text)
+      expect(resolveProject(rv, config)).toMatchObject({ name: 'default', named: false })
+    }
+    expect(readCurrentProject(rv)).toBe('default')
+  })
+
+  test('falls back to the default folder of the daemon for a bot with no project of its own', () => {
+    expect(resolveProject(rv, { token: 't', label: 'Cur' }).folder).toBe(resolveProject(rv, { token: 't', label: 'Cur' }).folder)
+    expect(resolveProject(rv, { token: 't', label: 'Cur' }).named).toBe(false)
+  })
+})
+
+describe('chooseResume in a named project', () => {
+  const pin = { sessionId: UUID, transcriptPath: '/t.jsonl', source: 'startup', at: 1 }
+
+  test('never continues: no pin file means fresh, whatever the folder holds', () => {
+    const none = { pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true }
+    expect(chooseResume({ ...none, namedProject: true })).toEqual({ kind: 'fresh' })
+    expect(chooseResume({ ...none, namedProject: false })).toEqual({ kind: 'continue' })
+    expect(chooseResume(none)).toEqual({ kind: 'continue' })
+  })
+
+  test('resumes a pin that is in order', () => {
+    expect(chooseResume({ pinFileExists: true, pin, transcriptExists: true, projectHasSessions: true, namedProject: true }))
+      .toEqual({ kind: 'pinned', sessionId: UUID })
+  })
+})
+
+describe('sameFolder when the pin must say where it ran', () => {
+  test('a pin without a folder matches the default project only', () => {
+    expect(sameFolder(undefined, '/srv/work')).toBe(true)
+    expect(sameFolder(undefined, '/srv/work', true)).toBe(false)
+    expect(sameFolder('/srv/work', '/srv/work', true)).toBe(true)
+    expect(sameFolder('/srv/play', '/srv/work', true)).toBe(false)
+  })
+})
+
+describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named project', () => {
+  const rv = `test-launch-${process.pid}`
+  const run = () => runDirFor(rv)
+  let dir: string
+  let pid: number | null
+  const allLogs = () => {
+    const logs = join(process.env.SENTINEL_DIR!, 'logs')
+    try { return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('') } catch { return '' }
+  }
+  let logStart = 0
+  const logged = () => allLogs().slice(logStart)
+  const configFor = (extra: object = {}) => ({
+    token: 't', label: 'Launch', project: join(dir, 'default'),
+    projects: { work: join(dir, 'work'), play: join(dir, 'play') }, ...extra,
+  })
+  const choose = (name: string) => { mkdirSync(run(), { recursive: true }); writeFileSync(join(run(), 'project'), `${name}\n`) }
+
+  beforeEach(() => {
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-launch-')))
+    pid = null
+    logStart = allLogs().length
+    mkdirSync(join(dir, 'work'))
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
+    rmSync(run(), { recursive: true, force: true })
+  })
+  afterEach(() => {
+    quitAndKill(`claude-${rv}`, pid)
+    delete process.env.SENTINEL_CLAUDE_BIN
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('starts claude in the project folder, and says which project in the log', async () => {
+    choose('work')
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    expect(launched?.resume).toBe('fresh')
+    await recordedArgs(dir)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'work'))
+    expect(logged()).toMatch(new RegExp(`\\[${rv}\\] Launch: fresh · permission bypass · project work`))
+  }, 20000)
+
+  test('does not say a project for the default one, which keeps creating its folder', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    await recordedArgs(dir)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'default'))
+    expect(logged()).not.toContain(`[${rv}] Launch: fresh · permission bypass · project`)
+  }, 20000)
+
+  test('neither launches nor creates a named project whose folder is gone', async () => {
+    choose('play')
+    const launched = await spawnSession(rv, configFor())
+    expect(launched).toBeNull()
+    expect(existsSync(join(dir, 'play'))).toBe(false)
+    expect(existsSync(join(dir, 'done'))).toBe(false)
+    expect(logged()).toContain(`[${rv}] Not launching in project play: its folder does not exist`)
+  }, 20000)
+
+  test('does not launch in a named project whose folder is a file', async () => {
+    writeFileSync(join(dir, 'play'), 'not a folder')
+    choose('play')
+    expect(await spawnSession(rv, configFor())).toBeNull()
+  }, 20000)
+
+  test('launches in the default project when the current one is no longer configured, and says so', async () => {
+    choose('removed')
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    await recordedArgs(dir)
+    expect(readFileSync(join(dir, 'done'), 'utf8').trim()).toBe(join(dir, 'default'))
+    expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('default')
+    expect(logged()).toContain(`[${rv}] Project removed is no longer configured — back to the default project`)
+  }, 20000)
+
+  test('writes projects.txt, privately: default first, then the configured names', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    const file = join(run(), 'projects.txt')
+    expect(readFileSync(file, 'utf8')).toBe('default\nwork\nplay\n')
+    expect(mode(file)).toBe(0o600)
+  }, 20000)
+
+  test('writes only default for a bot with no projects, and ignores an invalid entry', async () => {
+    const launched = await spawnSession(rv, configFor({ projects: { Bad: '/x', work: join(dir, 'work') } }))
+    pid = launched?.pid ?? null
+    expect(readFileSync(join(run(), 'projects.txt'), 'utf8')).toBe('default\nwork\n')
+    expect(logged()).toContain(`[${rv}] projects: "Bad" is not a valid project name — ignored`)
+  }, 20000)
+
+  test('allows the touch of a switch request for every listed name, exactly', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    const allow = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
+    for (const name of ['default', 'work', 'play']) {
+      expect(allow).toContain(`Bash(touch '${join(run(), 'switch', name)}')`)
+    }
+    expect(allow).toHaveLength(5)
+  }, 20000)
+
+  test('allows exactly the names in projects.txt, also for a bot with no projects', async () => {
+    const launched = await spawnSession(rv, configFor({ projects: undefined }))
+    pid = launched?.pid ?? null
+    const listed = readFileSync(join(run(), 'projects.txt'), 'utf8').trim().split('\n')
+    const allow = JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')).permissions.allow
+    expect(listed).toEqual(['default'])
+    expect(allow.filter((entry: string) => entry.includes('/switch/'))).toEqual(listed.map(n => `Bash(touch '${join(run(), 'switch', n)}')`))
+  }, 20000)
+
+  test('creates the switch directory, privately', async () => {
+    const launched = await spawnSession(rv, configFor())
+    pid = launched?.pid ?? null
+    expect(mode(join(run(), 'switch'))).toBe(0o700)
+  }, 20000)
+})
+
+// The two launches differ only in the project; the folder holds a conversation of
+// its own. Runs in a child with a temp HOME, where Claude Code would look for it.
+describe.skipIf(!hasScreen)('a named project never continues the conversation its folder already holds', () => {
+  const rv = `test-nocont-${process.pid}`
+  let dir: string
+  let pid: number | null
+  beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-nocont-'))); pid = null })
+  afterEach(() => { quitAndKill(`claude-${rv}`, pid); rmSync(dir, { recursive: true, force: true }) })
+
+  const launchIn = async (current: string) => {
+    const home = join(dir, 'home')
+    const sentinelDir = join(dir, 'sentinel')
+    const work = join(dir, 'work')
+    const other = join(dir, 'other')
+    for (const folder of [work, other]) {
+      mkdirSync(folder, { recursive: true })
+      mkdirSync(projectSessionsDir(folder, join(home, '.claude')), { recursive: true })
+      writeFileSync(join(projectSessionsDir(folder, join(home, '.claude')), 'earlier.jsonl'), '{}\n')
+    }
+    mkdirSync(runDirFor(rv, sentinelDir), { recursive: true })
+    writeFileSync(join(runDirFor(rv, sentinelDir), 'project'), `${current}\n`)
+    rmSync(join(dir, 'done'), { force: true })
+    writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
+    writeFileSync(join(dir, 'spawn.ts'), `
+      import { spawnSession } from ${JSON.stringify(join(import.meta.dir, 'sentinel.ts'))}
+      const launched = await spawnSession(${JSON.stringify(rv)}, { token: 't', label: 'N', project: ${JSON.stringify(other)}, projects: { work: ${JSON.stringify(work)} } })
+      console.log(JSON.stringify(launched))
+      process.exit(0)
+    `)
+    const child = spawnSync(process.execPath, [join(dir, 'spawn.ts')], {
+      cwd: join(import.meta.dir, '..'),
+      env: { ...process.env, HOME: home, SENTINEL_DIR: sentinelDir, SENTINEL_CLAUDE_BIN: join(dir, 'fake-claude') },
+      timeout: 25000,
+    })
+    const launched = JSON.parse(child.stdout.toString())
+    pid = launched?.pid ?? null
+    return { launched, args: await recordedArgs(dir) }
+  }
+
+  test('the default project does continue it, as before', async () => {
+    const { launched, args } = await launchIn('default')
+    expect(launched.resume).toBe('continue')
+    expect(args).toContain('--continue')
+  }, 40000)
+
+  test('the named project starts fresh', async () => {
+    const { launched, args } = await launchIn('work')
+    expect(launched.resume).toBe('fresh')
+    expect(args).not.toContain('--continue')
+    expect(args).not.toContain('--resume')
+  }, 40000)
+})
+
+describe('buildSpawnWrapper for a named project', () => {
+  test('goes into the folder without creating it', () => {
+    const lines = buildSpawnWrapper(wrapperOptions({ project: '/srv/work', createProject: false })).split('\n')
+    expect(lines.some(l => l.startsWith('mkdir -p'))).toBe(false)
+    expect(lines.some(l => l.startsWith("cd '/srv/work' ||"))).toBe(true)
+  })
+
+  test('still creates the folder of the default project', () => {
+    expect(buildSpawnWrapper(wrapperOptions({ project: '/srv/app' })).split('\n')).toContain("mkdir -p '/srv/app'")
+  })
+})
+
+// ── Projects: switching ───────────────────────────────────────────────────────
+describe('switchProject', () => {
+  const bot = 'test-switch'
+  let root: string
+  let work: string
+  let config: any
+  const run = () => runDirFor(bot, root)
+  const file = (name: string) => join(run(), name)
+  const read = (name: string) => readFileSync(file(name), 'utf8')
+  const pinOf = (id: string) => JSON.stringify({ session_id: id, transcript_path: join(root, `${id}.jsonl`), cwd: root, source: 'startup' })
+  const PIN_A = '11111111-1111-4111-8111-111111111111'
+  const PIN_B = '22222222-2222-4222-8222-222222222222'
+  const PIN_C = '33333333-3333-4333-8333-333333333333'
+  const current = () => readCurrentProject(bot, root)
+
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-switch-')))
+    work = join(root, 'work')
+    mkdirSync(work)
+    mkdirSync(run(), { recursive: true, mode: 0o700 })
+    config = { token: 't', label: 'S', project: join(root, 'default'), projects: { work, gone: join(root, 'gone-folder') } }
+  })
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  test('parks the pin of the project it leaves, puts a marker in the new one, and records the name', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    expect(switchProject(bot, 'work', config, root)).toEqual({ ok: true, from: 'default', to: 'work', changed: true })
+    expect(read('pins/default.json')).toBe(pinOf(PIN_A))
+    expect(JSON.parse(read('session.json'))).toMatchObject({ reset: true })
+    expect(read('project').trim()).toBe('work')
+    expect(mode(file('pins'))).toBe(0o700)
+    expect(mode(file('pins/default.json'))).toBe(0o600)
+    expect(mode(file('project'))).toBe(0o600)
+    expect(readdirSync(run()).filter(n => n.includes('.tmp-'))).toEqual([])
+  })
+
+  test('a round trip gives back the conversation it left, byte for byte', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    switchProject(bot, 'work', config, root)
+    writeFileSync(file('session.json'), pinOf(PIN_B))  // work gets a conversation of its own
+    expect(switchProject(bot, 'default', config, root)).toMatchObject({ ok: true, from: 'work', to: 'default' })
+    expect(read('session.json')).toBe(pinOf(PIN_A))
+    expect(read('pins/work.json')).toBe(pinOf(PIN_B))
+    expect(current()).toBe('default')
+    expect(switchProject(bot, 'work', config, root)).toMatchObject({ ok: true })
+    expect(read('session.json')).toBe(pinOf(PIN_B))
+  })
+
+  test('going to the default project with nothing parked leaves no pin file, as for a bot never pinned', () => {
+    switchProject(bot, 'work', config, root)
+    expect(switchProject(bot, 'default', config, root)).toMatchObject({ ok: true })
+    expect(existsSync(file('session.json'))).toBe(false)
+  })
+
+  test('a reset marker is parked too, and restored', () => {
+    switchProject(bot, 'work', config, root)  // default had no pin: marker in work
+    const marker = read('session.json')
+    writeFileSync(file('session.json'), JSON.stringify({ reset: true, at: '2026-01-01T00:00:00.000Z' }) + '\n')
+    switchProject(bot, 'default', config, root)
+    switchProject(bot, 'work', config, root)
+    expect(JSON.parse(read('session.json'))).toEqual({ reset: true, at: '2026-01-01T00:00:00.000Z' })
+    expect(marker).not.toBe('')
+  })
+
+  test('moves session.json.previous with its project, and drops a rejected leftover', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_B))
+    writeFileSync(file('session.json.previous'), pinOf(PIN_A))
+    writeFileSync(file('session.json.rejected'), pinOf(PIN_C))
+    switchProject(bot, 'work', config, root)
+    expect(read('pins/default.previous.json')).toBe(pinOf(PIN_A))
+    expect(existsSync(file('session.json.previous'))).toBe(false)
+    expect(existsSync(file('session.json.rejected'))).toBe(false)
+    switchProject(bot, 'default', config, root)
+    expect(read('session.json')).toBe(pinOf(PIN_B))
+    expect(read('session.json.previous')).toBe(pinOf(PIN_A))
+    expect(existsSync(file('pins/default.previous.json'))).toBe(false)
+  })
+
+  test('is a no-op for the project it is already in', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    expect(switchProject(bot, 'default', config, root)).toEqual({ ok: true, from: 'default', to: 'default', changed: false })
+    expect(read('session.json')).toBe(pinOf(PIN_A))
+    expect(existsSync(file('pins'))).toBe(false)
+    expect(existsSync(file('project'))).toBe(false)
+  })
+
+  test('refuses a named project whose folder is missing or is not a folder, changing nothing', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    expect(switchProject(bot, 'gone', config, root)).toEqual({ ok: false, reason: 'folder', current: 'default' })
+    writeFileSync(join(root, 'afile'), 'x')
+    expect(switchProject(bot, 'work', { ...config, projects: { work: join(root, 'afile') } }, root)).toMatchObject({ ok: false, reason: 'folder' })
+    expect(readdirSync(run()).sort()).toEqual(['session.json'])
+    expect(read('session.json')).toBe(pinOf(PIN_A))
+    expect(existsSync(join(root, 'gone-folder'))).toBe(false)  // and never created
+  })
+
+  test('refuses a name that is not configured', () => {
+    for (const name of ['nope', 'Work', '../x', 'default/../work', '']) {
+      expect(switchProject(bot, name, config, root)).toMatchObject({ ok: false, reason: 'unknown', current: 'default' })
+    }
+    expect(readdirSync(run())).toEqual([])
+  })
+
+  test('may go back to the default project even if its folder is missing', () => {
+    switchProject(bot, 'work', config, root)
+    expect(existsSync(config.project)).toBe(false)
+    expect(switchProject(bot, 'default', config, root)).toMatchObject({ ok: true })
+  })
+
+  test('a failure while parking changes nothing and says the bot is still where it was', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    writeFileSync(file('pins'), 'in the way')  // pins/ cannot be made
+    expect(switchProject(bot, 'work', config, root)).toEqual({ ok: false, reason: 'files', current: 'default' })
+    expect(read('session.json')).toBe(pinOf(PIN_A))
+    expect(existsSync(file('project'))).toBe(false)
+  })
+
+  test('a failure after the name is written says the bot is on the new project, and its old pin is not resumable there', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    mkdirSync(file('pins/work.json'), { recursive: true })  // installing the target's pin cannot rename over a folder
+    const result = switchProject(bot, 'work', config, root)
+    expect(result).toEqual({ ok: false, reason: 'files', current: 'work' })
+    expect(current()).toBe('work')
+    // session.json still holds the default project's pin: its folder is not work's.
+    const pin = readSessionPin(run())!
+    expect(sameFolder(pin.cwd, work, true)).toBe(false)
+    expect(chooseResume({ pinFileExists: true, pin, transcriptExists: true, projectHasSessions: true, namedProject: true, sameFolder: sameFolder(pin.cwd, work, true) }))
+      .toEqual({ kind: 'fresh', why: 'folder' })
+  })
+
+  test('restoring a parked pin leaves no pin of the other project behind, in either direction', () => {
+    writeFileSync(file('session.json'), pinOf(PIN_A))
+    switchProject(bot, 'work', config, root)
+    writeFileSync(file('session.json.rejected'), pinOf(PIN_C))  // as a failed resume in work would leave
+    switchProject(bot, 'default', config, root)
+    expect(existsSync(file('session.json.rejected'))).toBe(false)
+    expect(read('session.json')).toBe(pinOf(PIN_A))
+  })
+})
+
+describe('settleProject', () => {
+  const bot = 'test-settle'
+  let root: string
+  const run = () => runDirFor(bot, root)
+  beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-settle-'))); mkdirSync(run(), { recursive: true }) })
+  afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+  test('leaves a configured current project alone', () => {
+    const work = join(root, 'work')
+    mkdirSync(work)
+    writeFileSync(join(run(), 'project'), 'work\n')
+    expect(settleProject(bot, { token: 't', label: 'S', projects: { work } }, root)).toMatchObject({ name: 'work', named: true })
+    expect(readFileSync(join(run(), 'project'), 'utf8')).toBe('work\n')
+  })
+
+  test('moves a bot whose current project is no longer configured to default, keeping its conversation parked', () => {
+    const id = '11111111-1111-4111-8111-111111111111'
+    writeFileSync(join(run(), 'project'), 'removed\n')
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: id, transcript_path: '/t', cwd: '/old' }))
+    const resolved = settleProject(bot, { token: 't', label: 'S', project: join(root, 'd') }, root)
+    expect(resolved).toMatchObject({ name: 'default', named: false })
+    expect(readFileSync(join(run(), 'project'), 'utf8').trim()).toBe('default')
+    expect(JSON.parse(readFileSync(join(run(), 'pins/removed.json'), 'utf8')).session_id).toBe(id)
+    expect(existsSync(join(run(), 'session.json'))).toBe(false)
+  })
+
+  test('does nothing for a bot that never chose a project, or whose file holds junk', () => {
+    expect(settleProject(bot, { token: 't', label: 'S' }, root)).toMatchObject({ name: 'default' })
+    writeFileSync(join(run(), 'project'), '../etc\n')
+    expect(settleProject(bot, { token: 't', label: 'S' }, root)).toMatchObject({ name: 'default' })
+    expect(existsSync(join(run(), 'pins'))).toBe(false)
+  })
+})
+

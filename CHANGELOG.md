@@ -19,7 +19,7 @@ Updating from 2.0 needs nothing in `bots.json`: `/update`, and every key below i
 ### Changed
 
 - A saved conversation is resumed only if it was made in the folder the bot works in. After you change a bot's `project`, its next message starts a new conversation, and the old one stays on disk. Conversations saved by 2.0 carry no folder and keep resuming.
-- Nothing fails silently. If a new conversation cannot be started, the bot says so. If a switch of project cannot be done, the bot says so and stays where it was; an awake bot keeps its session. If the folder of the project a bot works in is gone, a message to the sleeping bot is answered with a notice and the bot stays asleep. If that project is removed from `projects`, the bot goes back to its main folder and says so; its conversation there returns if the project is configured again.
+- Nothing fails silently. If a new conversation cannot be started, the bot says so. If a switch of project cannot be done, the bot says so and stays where it was; an awake bot keeps its session. If the folder of the project a bot works in is gone, a message to the sleeping bot is answered with a notice and the bot stays asleep. If that project is removed from `projects`, the bot goes back to its main folder and says so; its conversation there is kept, and you get back to it by adding the project again and sending `/project <name>`.
 - A `/new` or `/project` request made in a session is never lost, even if the daemon restarts before it is carried out.
 - A project whose folder does not exist is not offered to an awake bot until the folder exists at its next session.
 - `/doctor` reads the marker left by `/new` as healthy: a new conversation starts on the next message.

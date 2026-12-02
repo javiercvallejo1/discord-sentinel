@@ -88,6 +88,7 @@ valid_bot_names() {
 # Print the PID in a bot's lock file if that process is alive.
 live_lock_pid() {
   local pid
+  [ -f "${SENTINEL_DIR}/locks/$1.lock" ] || return 1
   pid="$(tr -d '[:space:]' 2>/dev/null <"${SENTINEL_DIR}/locks/$1.lock")" || return 1
   # 0 and 1 are never a session, and `kill -0 0` would succeed.
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "1" ] || return 1
@@ -188,6 +189,23 @@ same_directory() {
   [ -n "$a" ] && [ "$a" = "$b" ]
 }
 
+# Whether a pin made in folder $1 belongs to the launch folder $2 of a "named" or
+# "default" project. A named project's folder must exist (it is never made); the
+# default project's folder is made again at launch, so when it is missing the two
+# paths are compared as text, without trailing slashes.
+same_launch_folder() {
+  local a b
+  if same_directory "$1" "$2"; then
+    return 0
+  fi
+  [ "$3" = "named" ] && return 1
+  case "$1" in /*) ;; *) return 1 ;; esac
+  [ -d "$1" ] && [ -d "$2" ] && return 1
+  a="$(printf '%s' "$1" | sed 's:/*$::')"
+  b="$(printf '%s' "$2" | sed 's:/*$::')"
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
 # What the bot's next message does, from the files alone: pinned (a valid pin
 # whose transcript exists, made in the folder of the current project), new-on-
 # next-message (a pin file that will not be resumed: the reset marker, an
@@ -198,8 +216,19 @@ same_directory() {
 # when it is running.
 conversation_state() {
   local file="${SENTINEL_DIR}/run/$1/session.json" verdict="" pin_folder=""
+  # A current project that is no longer configured is settled to default at the
+  # next launch, which resumes default's parked pin: that is the file to judge.
+  if [ "${4:-}" = "unconfigured" ]; then
+    file="${SENTINEL_DIR}/run/$1/pins/default.json"
+  fi
   if [ ! -e "$file" ]; then
     printf none
+    return
+  fi
+  # Anything that exists and is not an ordinary file is a pin file that cannot be
+  # resumed. It is never opened: a FIFO would block the reader.
+  if [ ! -f "$file" ]; then
+    printf new-on-next-message
     return
   fi
   verdict="$(jq -r '
@@ -216,7 +245,7 @@ conversation_state() {
         pin_folder="$(jq -r '.cwd | strings' "$file" 2>/dev/null)"
         if [ -z "$pin_folder" ]; then
           [ "$3" = "named" ] || { printf pinned; return; }
-        elif same_directory "$pin_folder" "$2"; then
+        elif same_launch_folder "$pin_folder" "$2" "$3"; then
           printf pinned
           return
         fi
@@ -256,7 +285,7 @@ service_state() {
 
 # ── --status ────────────────────────────────────────────────────────────────
 print_status() {
-  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation current kind folder
+  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation current kind folder unconfigured
 
   if ! have jq; then
     echo "doctor: jq is required for --status" >&2
@@ -271,7 +300,11 @@ print_status() {
       [ -f "${SENTINEL_DIR}/personalities/${name}.md" ] && personality=true
       current="$(current_project_name "$name")"
       IFS=$'\t' read -r kind folder <<<"$(current_folder "$name" "$current")"
-      conversation="$(conversation_state "$name" "$folder" "$kind")"
+      unconfigured=""
+      if [ "$kind" = "default" ] && [ "$current" != "-" ] && [ "$current" != "default" ]; then
+        unconfigured="unconfigured"
+      fi
+      conversation="$(conversation_state "$name" "$folder" "$kind" "$unconfigured")"
       rows="${rows}${name} ${pid} ${personality} ${conversation} ${current}"$'\n'
     done < <(valid_bot_names)
   elif [ -e "$BOTS_FILE" ]; then
@@ -629,6 +662,11 @@ check_pin() {
   local bot="$1" file="${SENTINEL_DIR}/run/$1/session.json" transcript
   if [ ! -e "$file" ]; then
     report PASS pin "${bot}: no saved conversation yet"
+    return
+  fi
+  # Never opened unless it is an ordinary file: a FIFO would block the reader.
+  if [ ! -f "$file" ]; then
+    report WARN pin "${bot}: the saved conversation file is not an ordinary file; the next session starts a fresh conversation"
     return
   fi
   # The daemon writes this when a new conversation was asked for: the pin is gone

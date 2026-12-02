@@ -156,7 +156,7 @@ Run these inside Claude Code.
 | `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation. | The bot tells you at once that your next message starts a new conversation. No session starts. |
 | `/new some text` | Send `/new` first, then your message. | Starts a new conversation with `some text` as its first message, like any other wake. |
 
-`/new` is not case sensitive when the bot is asleep. The previous conversation is kept on disk and the bot's memory files are untouched.
+The previous conversation is kept on disk and the bot's memory files are untouched.
 
 **Why start new conversations.** A bot resumes its saved conversation on every wake, and that conversation grows with every wake: each one re-attaches the whole conversation's context before your message is read, so a long-lived conversation costs more to wake than a new one. Send `/new` when a topic is finished, or set `new_conversation_after_hours` so that a conversation that has been quiet for that long is replaced at the next wake by itself. Limiting a bot's plugins trims the start-up of a session, but does not stop the growth.
 

@@ -985,6 +985,9 @@ export interface StatusFile {
     model: string | null
     effort: string | null
     permission_mode: ReturnType<typeof normalizePermissionMode>
+    plugins: string[] | null  // What the bot keeps besides Discord; null for no restriction
+    new_conversation_after_hours: number | null
+    conversation: ConversationState
     session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
   }>
 }
@@ -996,6 +999,7 @@ export function buildStatus(i: {
   now: number
   bots: Map<string, BotState>
   defaultProject: string
+  conversationOf?: (botName: string) => ConversationState  // Reads the bot's run directory by default
 }): StatusFile {
   const iso = (ms: number) => new Date(ms).toISOString()
   const entries: StatusFile['bots'] = {}
@@ -1009,6 +1013,9 @@ export function buildStatus(i: {
       model: config.model || null,
       effort: config.effort || null,
       permission_mode: normalizePermissionMode(config.permission_mode),
+      plugins: Array.isArray(config.plugins) ? config.plugins.filter(entry => typeof entry === 'string') : null,
+      new_conversation_after_hours: conversationLimit(config.new_conversation_after_hours),
+      conversation: (i.conversationOf ?? (botName => conversationState(runDirFor(botName))))(name),
       session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
         ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
         : null,
@@ -1430,8 +1437,14 @@ export function sameFolder(pinFolder: string | undefined, launchFolder: string):
  * above zero) means never. bots.json is edited by hand, so text is read as a number.
  */
 export function conversationExpired(transcriptMtime: number, hours: unknown, now = Date.now()): boolean {
+  const limit = conversationLimit(hours)
+  return limit !== null && now - transcriptMtime > limit * 3_600_000
+}
+
+/** A bot's new_conversation_after_hours as a number above zero, or null for never. */
+function conversationLimit(hours: unknown): number | null {
   const limit = typeof hours === 'number' ? hours : typeof hours === 'string' && hours.trim() ? Number(hours) : NaN
-  return Number.isFinite(limit) && limit > 0 && now - transcriptMtime > limit * 3_600_000
+  return Number.isFinite(limit) && limit > 0 ? limit : null
 }
 
 /** What session.json says about the conversation: a saved one, a reset, or nothing usable. */

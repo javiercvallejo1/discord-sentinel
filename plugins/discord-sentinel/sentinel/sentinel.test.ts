@@ -11,6 +11,7 @@ import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdir
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
+  type ConversationState,
   adoptionVerdict,
   applyRegistry,
   adoptSession,
@@ -3168,9 +3169,43 @@ describe('buildStatus', () => {
         'agent-1': {
           label: 'Agent 1', status: 'idle', project: '/home/u/Documents',
           model: null, effort: null, permission_mode: 'bypass', session: null,
+          plugins: null, new_conversation_after_hours: null, conversation: 'none',
         },
       },
     })
+  })
+
+  test('says which plugins a bot keeps, its age limit and where its conversation stands', () => {
+    const entry = (config: object, conversation?: ConversationState) => buildStatus({
+      version: '2.1.0', pid: 1, startedAt, now: startedAt, defaultProject: '/p',
+      bots: new Map([['a', newBotState({ token, label: 'A', ...config })]]),
+      conversationOf: conversation && (() => conversation),
+    }).bots.a
+    expect(entry({ plugins: [] })).toMatchObject({ plugins: [], new_conversation_after_hours: null })
+    expect(entry({ plugins: ['remember', 'tools@m'], new_conversation_after_hours: 12 }))
+      .toMatchObject({ plugins: ['remember', 'tools@m'], new_conversation_after_hours: 12 })
+    expect(entry({ plugins: 'remember', new_conversation_after_hours: '6' })).toMatchObject({ plugins: null, new_conversation_after_hours: 6 })
+    for (const nonsense of [0, -1, 'soon', null, NaN]) {
+      expect(entry({ new_conversation_after_hours: nonsense }).new_conversation_after_hours).toBeNull()
+    }
+    for (const conversation of ['pinned', 'new-on-next-message', 'none'] as const) {
+      expect(entry({}, conversation).conversation).toBe(conversation)
+    }
+  })
+
+  test('reads the conversation from the bot\'s run directory unless told otherwise', () => {
+    const name = `test-status-${process.pid}`
+    const status = () => buildStatus({
+      version: '2.1.0', pid: 1, startedAt, now: startedAt, defaultProject: '/p',
+      bots: new Map([[name, newBotState({ token, label: 'A' })]]),
+    }).bots[name].conversation
+    try {
+      expect(status()).toBe('none')
+      resetConversation(name)
+      expect(status()).toBe('new-on-next-message')
+    } finally {
+      rmSync(runDirFor(name), { recursive: true, force: true })
+    }
   })
 
   test('describes the session of an active bot', () => {
@@ -3181,6 +3216,7 @@ describe('buildStatus', () => {
     expect(status.bots.a).toEqual({
       label: 'A', status: 'active', project: '/p', model: 'opus', effort: 'high', permission_mode: 'manual',
       session: { pid: 456, started_at: '2026-12-01T10:00:00.000Z', session_id: UUID, ready: true },
+      plugins: null, new_conversation_after_hours: null, conversation: 'none',
     })
     expect(JSON.stringify(status)).not.toContain(token)
     expect(JSON.stringify(status)).not.toContain('wake-secret')

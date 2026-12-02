@@ -4925,6 +4925,19 @@ describe('the current project', () => {
     expect(readCurrentProject(rv)).toBe('default')
   })
 
+  test('reads the file as the hook and the doctor do: space and tab trimmed, nothing else, and nothing big', () => {
+    say('work \t\n')
+    expect(readCurrentProject(rv)).toBe('work')
+    for (const text of ['work\r\n', 'work\f\n', 'work\v\n', '\nwork\n']) {
+      say(text)
+      expect(readCurrentProject(rv)).toBe('default')
+    }
+    say('work\n' + 'x'.repeat(5000))  // a name is short: a big file is not one
+    expect(readCurrentProject(rv)).toBe('default')
+    say('a'.repeat(5_000_000))
+    expect(readCurrentProject(rv)).toBe('default')
+  })
+
   test('falls back to the default folder of the daemon for a bot with no project of its own', () => {
     expect(resolveProject(rv, { token: 't', label: 'Cur' }).folder).toBe(resolveProject(rv, { token: 't', label: 'Cur' }).folder)
     expect(resolveProject(rv, { token: 't', label: 'Cur' }).named).toBe(false)

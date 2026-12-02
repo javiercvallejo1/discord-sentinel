@@ -1490,10 +1490,17 @@ export function parseProjects(value: unknown): { projects: Record<string, string
   return { projects, problems }
 }
 
-/** The name in run/<bot>/project: its first line, if it is a name; otherwise `default`. Whether it is configured is resolveProject's business. */
+/**
+ * The name in run/<bot>/project: its first line, without surrounding spaces and tabs
+ * (the hook and the doctor read it the same way), if it is a name; otherwise `default`.
+ * A file bigger than a name could be is not read. Whether the name is configured is
+ * resolveProject's business.
+ */
 export function readCurrentProject(botName: string, sentinelDir = SENTINEL_DIR): string {
   try {
-    const first = readFileSync(join(runDirFor(botName, sentinelDir), 'project'), 'utf8').split('\n')[0].trim()
+    const file = join(runDirFor(botName, sentinelDir), 'project')
+    if (statSync(file).size > 4096) return 'default'
+    const first = readFileSync(file, 'utf8').split('\n')[0].replace(/^[ \t]+|[ \t]+$/g, '')
     return PROJECT_NAME_RE.test(first) ? first : 'default'
   } catch {
     return 'default'

@@ -1916,6 +1916,149 @@ describe('doctor.sh', () => {
       expect(r.code).toBe(0)
     })
 
+    describe('the projects check', () => {
+      const folder = (name: string) => {
+        const path = join(outer, 'projects', name)
+        mkdirSync(path, { recursive: true })
+        return path
+      }
+      const lines = (r: ReturnType<typeof doctor>, id: string) => r.lines.filter(l => l.includes(` ${id} — `))
+
+      for (const [name, extra] of [['absent', {}], ['null', { projects: null }], ['empty', { projects: {} }]] as const) {
+        test(`${name}: nothing about projects, and one project line and one trust line as before`, () => {
+          oneBot(extra)
+          const r = doctor()
+          expect(lines(r, 'projects')).toEqual([])
+          expect(lines(r, 'project')).toHaveLength(1)
+          expect(lines(r, 'trust')).toHaveLength(1)
+        })
+      }
+
+      test('valid projects: one PASS naming them, and the project and trust checks run for every folder', () => {
+        const alpha = folder('alpha'), beta = folder('beta')
+        trust(project, alpha, beta)
+        oneBot({ projects: { alpha, beta } })
+        const r = doctor()
+        expect(lines(r, 'projects')).toEqual(['PASS projects — test-one: 2 projects besides default: alpha, beta'])
+        expect(lines(r, 'project')).toEqual([
+          `PASS project — test-one: ${project}`,
+          `PASS project — test-one (project alpha): ${alpha}`,
+          `PASS project — test-one (project beta): ${beta}`,
+        ])
+        expect(lines(r, 'trust')).toEqual([
+          `PASS trust — test-one: ${project} is trusted`,
+          `PASS trust — test-one (project alpha): ${alpha} is trusted`,
+          `PASS trust — test-one (project beta): ${beta} is trusted`,
+        ])
+        expect(r.lines.filter(l => l.startsWith('WARN') || l.startsWith('FAIL'))).toEqual([expect.stringContaining('WARN service')])
+        expect(r.code).toBe(0)
+      })
+
+      test('one project is "1 project", not "1 projects"', () => {
+        const alpha = folder('alpha')
+        trust(project, alpha)
+        oneBot({ projects: { alpha } })
+        expect(lines(doctor(), 'projects')).toEqual(['PASS projects — test-one: 1 project besides default: alpha'])
+      })
+
+      test('a folder Claude Code does not trust is a trust warning that names the folder and the project', () => {
+        const alpha = folder('alpha')
+        trust(project)
+        oneBot({ projects: { alpha } })
+        const r = doctor()
+        expect(lines(r, 'trust').find(l => l.startsWith('WARN'))).toContain(`test-one (project alpha): ${alpha}`)
+        expect(r.code).toBe(0)
+      })
+
+      test('a folder that does not exist: one warning, no project or trust line for it, never a failure', () => {
+        const gone = join(outer, 'projects', 'gone')
+        oneBot({ projects: { gone } })
+        const r = doctor()
+        expect(lines(r, 'projects').filter(l => l.startsWith('WARN'))).toEqual([
+          `WARN projects — test-one: the folder of project gone does not exist (${gone}); switching to it will fail`,
+        ])
+        expect(lines(r, 'project')).toEqual([`PASS project — test-one: ${project}`])
+        expect(lines(r, 'trust')).toHaveLength(1)
+        expect(r.find('FAIL', 'project')).toEqual([])
+        expect(r.code).toBe(0)
+      })
+
+      for (const [name, value] of [['a string', '/a'], ['a list', ['/a']], ['a number', 3], ['true', true]] as const) {
+        test(`projects as ${name} is ignored with one warning`, () => {
+          oneBot({ projects: value })
+          const r = doctor()
+          expect(lines(r, 'projects')).toEqual([`WARN projects — test-one: "projects" is not an object, so it is ignored`])
+          expect(lines(r, 'project')).toHaveLength(1)
+          expect(r.code).toBe(0)
+        })
+      }
+
+      for (const bad of ['Alpha', 'a b', '-x', '_x', 'x'.repeat(33), '../x', 'a.b', 'ünï', '', 'a;b', "a'b"]) {
+        test(`the name ${JSON.stringify(bad)} is ignored with one warning`, () => {
+          const alpha = folder('alpha')
+          trust(project, alpha)
+          oneBot({ projects: { [bad]: alpha, ok: alpha } })
+          const r = doctor()
+          expect(lines(r, 'projects').filter(l => l.startsWith('WARN'))).toEqual([
+            `WARN projects — test-one: project name ${JSON.stringify(bad)} is not valid (lower case letters, digits, - and _, at most 32, starting with a letter or digit), so it is ignored`,
+          ])
+          // the valid one next to it is still checked
+          expect(lines(r, 'project')).toContain(`PASS project — test-one (project ok): ${alpha}`)
+        })
+      }
+
+      test('a name of 32 characters is valid', () => {
+        const alpha = folder('alpha')
+        trust(project, alpha)
+        oneBot({ projects: { ['a'.repeat(32)]: alpha } })
+        expect(lines(doctor(), 'projects').filter(l => l.startsWith('WARN'))).toEqual([])
+      })
+
+      test('"default" cannot be listed: it is the bot\'s own project', () => {
+        const alpha = folder('alpha')
+        oneBot({ projects: { default: alpha } })
+        const r = doctor()
+        expect(lines(r, 'projects')).toEqual([
+          'WARN projects — test-one: "default" is the bot\'s own project and cannot be listed in "projects", so that entry is ignored',
+        ])
+        expect(lines(r, 'project')).toHaveLength(1)
+      })
+
+      for (const [name, value] of [
+        ['relative', 'sub/dir'], ['dot', '.'], ['home shorthand', '~/x'], ['empty', ''], ['a number', 5], ['null', null], ['a list', ['/a']], ['an object', {}],
+      ] as const) {
+        test(`a ${name} folder is ignored with one warning`, () => {
+          oneBot({ projects: { alpha: value } })
+          const r = doctor()
+          expect(lines(r, 'projects')).toEqual([
+            `WARN projects — test-one: project alpha must be an absolute folder path (got ${JSON.stringify(value)}), so it is ignored`,
+          ])
+          expect(lines(r, 'project')).toHaveLength(1)
+        })
+      }
+
+      test('a token pasted into a name or a folder is not printed', () => {
+        oneBot({ projects: { [SHAPED]: '/a', alpha: TOKEN } })
+        const r = doctor()
+        expect(lines(r, 'projects').filter(l => l.startsWith('WARN'))).toHaveLength(2)
+      })
+
+      test('each bot is judged on its own', () => {
+        const alpha = folder('alpha')
+        trust(project, alpha)
+        writeBots({
+          'test-one': { token: TOKEN, project, projects: { alpha } },
+          'test-two': { token: TOKEN, project },
+          'test-three': { token: TOKEN, project, projects: 'x' },
+        })
+        const r = doctor()
+        expect(lines(r, 'projects').map(l => l.slice(0, 40))).toEqual([
+          'PASS projects — test-one: 1 project besi',
+          'WARN projects — test-three: "projects" i',
+        ])
+      })
+    })
+
     describe('the conversation check', () => {
       const lines = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / conversation — /.test(l))
 
@@ -2206,7 +2349,7 @@ describe('doctor.sh', () => {
     const settings = {
       label: 'One', project: null, model: null, effort: null, permission_mode: null, approval_channel: null,
       idle_timeout_minutes: null, timeout_hours: null, auto_recover_rate_limit: null,
-      plugins: null, new_conversation_after_hours: null, conversation: 'none',
+      plugins: null, new_conversation_after_hours: null, conversation: 'none', projects: null, current_project: 'default',
     }
     const pinFile = (body: unknown) => put(inTarget('run/test-one/session.json'), JSON.stringify(body))
 
@@ -2267,6 +2410,124 @@ describe('doctor.sh', () => {
         oneBot()
         mkdirSync(inTarget('run/test-one/session.json'), { recursive: true })
         expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+    })
+
+    describe('projects and the current project', () => {
+      const states = (out: any) => out.bots['test-one']
+      const current = (text: string | null) => {
+        mkdirSync(inTarget('run/test-one'), { recursive: true })
+        if (text !== null) writeFileSync(inTarget('run/test-one/project'), text)
+      }
+
+      for (const source of ['fallback', 'daemon'] as const) {
+        describe(`from ${source}`, () => {
+          const arrange = () => { if (source === 'daemon') daemonStatus(5) }
+
+          for (const [name, value, expected] of [
+            ['absent', undefined, null], ['null', null, null], ['empty', {}, {}], ['a string', '/a', null], ['a list', ['/a'], null], ['a number', 3, null],
+            ['valid entries', { alpha: '/a', beta: '/b/c' }, { alpha: '/a', beta: '/b/c' }],
+          ] as const) {
+            test(`projects ${name}`, () => {
+              arrange()
+              oneBot(value === undefined ? {} : { projects: value })
+              expect(states(status()).projects).toEqual(expected)
+            })
+          }
+
+          test('entries that would be ignored are left out', () => {
+            arrange()
+            oneBot({
+              projects: {
+                alpha: '/a', Bad: '/b', 'a b': '/c', default: '/d', rel: 'x/y', dot: '.', num: 5, nil: null, list: ['/a'],
+                ['x'.repeat(33)]: '/e', ['y'.repeat(32)]: '/f', 'tilde': '~/x', empty: '',
+              },
+            })
+            expect(states(status()).projects).toEqual({ alpha: '/a', ['y'.repeat(32)]: '/f' })
+          })
+
+          test('a token pasted into a name or a folder is not printed', () => {
+            arrange()
+            oneBot({ projects: { alpha: TOKEN, [SHAPED]: '/x' } })
+            expect(JSON.stringify(states(status()).projects)).not.toContain(TOKEN)
+          })
+
+          test('an entry that has a newline in its name does not get in', () => {
+            arrange()
+            oneBot({ projects: { 'alpha\n': '/a', beta: '/b' } })
+            expect(states(status()).projects).toEqual({ beta: '/b' })
+          })
+
+          for (const [name, text, expected] of [
+            ['absent', null, 'default'], ['empty', '', 'default'], ['default', 'default\n', 'default'],
+            ['a configured project', 'alpha\n', 'alpha'], ['no final newline', 'alpha', 'alpha'],
+            ['not configured', 'gamma\n', 'default'], ['an invalid name', 'Alpha\n', 'default'], ['a path', '../x\n', 'default'],
+            ['with trailing blanks', 'alpha \t\n', 'alpha'], ['a second line', 'alpha\nbeta\n', 'alpha'],
+          ] as const) {
+            test(`current_project is ${expected} when run/<bot>/project is ${name}`, () => {
+              arrange()
+              oneBot({ projects: { alpha: '/a', beta: '/b' } })
+              current(text)
+              expect(states(status()).current_project).toBe(expected)
+            })
+          }
+
+          test('a project that is no longer configured is default', () => {
+            arrange()
+            oneBot({ projects: { beta: '/b' } })
+            current('alpha\n')
+            expect(states(status()).current_project).toBe('default')
+          })
+
+          test('without any projects the current one is default whatever the file says', () => {
+            arrange()
+            oneBot()
+            current('alpha\n')
+            expect(states(status()).current_project).toBe('default')
+          })
+
+          test('a current-project file that is a directory or enormous is default', () => {
+            arrange()
+            oneBot({ projects: { alpha: '/a' } })
+            mkdirSync(inTarget('run/test-one/project'), { recursive: true })
+            expect(states(status()).current_project).toBe('default')
+            rmSync(inTarget('run/test-one/project'), { recursive: true })
+            current('alpha'.padEnd(300_000, 'x'))
+            expect(states(status()).current_project).toBe('default')
+          })
+        })
+      }
+
+      describe('what the daemon says', () => {
+        const daemonSays = (value: unknown) => put(inTarget('status.json'), JSON.stringify({
+          version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+          bots: { 'test-one': { status: 'idle', session: null, current_project: value } },
+        }))
+
+        test('its current project wins over the file', () => {
+          oneBot({ projects: { alpha: '/a', beta: '/b' } })
+          current('alpha\n')
+          daemonSays('beta')
+          expect(states(status()).current_project).toBe('beta')
+        })
+
+        for (const [name, value] of [['absent', undefined], ['a number', 3], ['null', null], ['an invalid name', 'Not Valid'], ['a path', '/a']] as const) {
+          test(`${name} falls back to the file`, () => {
+            oneBot({ projects: { alpha: '/a' } })
+            current('alpha\n')
+            daemonSays(value)
+            expect(states(status()).current_project).toBe('alpha')
+          })
+        }
+
+        test('the projects themselves still come from bots.json', () => {
+          oneBot({ projects: { alpha: '/a' } })
+          put(inTarget('status.json'), JSON.stringify({
+            version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+            bots: { 'test-one': { status: 'idle', session: null, projects: { other: '/o' } } },
+          }))
+          expect(states(status()).projects).toEqual({ alpha: '/a' })
+        })
       })
     })
 

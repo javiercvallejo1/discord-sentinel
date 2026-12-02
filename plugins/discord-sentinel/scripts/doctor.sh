@@ -127,6 +127,29 @@ service_is_ours() {
   [ "$(resolve_path "$1")" = "$(resolve_path "${HOME}/.claude/discord-sentinel")" ]
 }
 
+# The name in run/<bot>/project (its first line, without surrounding blanks) when
+# it is a valid project name, else "-". Whether it is still configured is for the
+# caller: this does not read bots.json.
+current_project_name() {
+  local LC_ALL=C
+  local file="${SENTINEL_DIR}/run/$1/project" line="" bytes
+  local re='^[a-z0-9][a-z0-9_-]{0,31}$'
+  if [ -f "$file" ] && [ -r "$file" ]; then
+    bytes="$(wc -c <"$file" 2>/dev/null)" || bytes=0
+    # A name is short: anything big is not one.
+    if [ "$((bytes))" -le 4096 ]; then
+      IFS= read -r line <"$file" 2>/dev/null || true
+      line="${line#"${line%%[! $'\t']*}"}"
+      line="${line%"${line##*[! $'\t']}"}"
+    fi
+  fi
+  if [[ "$line" =~ $re ]]; then
+    printf '%s' "$line"
+  else
+    printf -- '-'
+  fi
+}
+
 # What the bot's next message does, from run/<bot>/session.json alone: pinned (a
 # valid pin whose transcript exists), new-on-next-message (a pin file that will
 # not be resumed: the reset marker, an unusable file, a transcript that is gone)
@@ -187,7 +210,7 @@ service_state() {
 
 # ── --status ────────────────────────────────────────────────────────────────
 print_status() {
-  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation
+  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation current
 
   if ! have jq; then
     echo "doctor: jq is required for --status" >&2
@@ -201,7 +224,8 @@ print_status() {
       personality=false
       [ -f "${SENTINEL_DIR}/personalities/${name}.md" ] && personality=true
       conversation="$(conversation_state "$name")"
-      rows="${rows}${name} ${pid} ${personality} ${conversation}"$'\n'
+      current="$(current_project_name "$name")"
+      rows="${rows}${name} ${pid} ${personality} ${conversation} ${current}"$'\n'
     done < <(valid_bot_names)
   elif [ -e "$BOTS_FILE" ]; then
     echo "doctor: bots.json is not valid JSON or cannot be read; run doctor for details" >&2
@@ -230,7 +254,7 @@ print_status() {
       (try ($st.updated_at | sub("\\.[0-9]+"; "") | fromdateiso8601) catch null) as $updated
     | ($updated != null and (now - $updated) <= 120) as $fresh
     | ($rows | split("\n") | map(select(length > 0) | split(" ")
-        | {(.[0]): {pid: ((.[1] | tonumber?) // null), personality: (.[2] == "true"), conversation: .[3]}})
+        | {(.[0]): {pid: ((.[1] | tonumber?) // null), personality: (.[2] == "true"), conversation: .[3], current: .[4]}})
         | add // {}) as $local
     | {
         source: (if $fresh then "daemon" else "fallback" end),
@@ -243,7 +267,11 @@ print_status() {
         bots: ($entries | with_entries(
           .key as $name
           | (.value | object_or_empty) as $e
-          | ($local[$name] // {pid: null, personality: false, conversation: "none"}) as $l
+          | ($local[$name] // {pid: null, personality: false, conversation: "none", current: "-"}) as $l
+          | ($e.projects | if type == "object"
+              then with_entries(select((.key | test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")) and .key != "default"
+                and (.value | type == "string" and startswith("/"))))
+              else null end) as $projects
           | (if $fresh then ($st.bots | object_or_empty | .[$name] | objects) // null else null end) as $d
           | .value = (
               ($e | {label, project, model, effort, permission_mode, approval_channel,
@@ -251,6 +279,10 @@ print_status() {
                      plugins: (.plugins | if type == "array" and all(.[]; type == "string") then . else null end),
                      new_conversation_after_hours:
                        (.new_conversation_after_hours | if type == "number" and . > 0 then . else null end)})
+              + {projects: $projects,
+                 current_project: ((($d // {}).current_project
+                   | select(type == "string" and test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")))
+                   // (if $l.current != "-" and $projects != null and ($projects | has($l.current)) then $l.current else "default" end))}
               + {personality: $l.personality,
                  conversation: ((($d // {}).conversation
                    | select(. == "pinned" or . == "new-on-next-message" or . == "none")) // $l.conversation)}
@@ -573,6 +605,52 @@ check_pin() {
   fi
 }
 
+# What the bot's "projects" setting holds, and the checks of each folder in it.
+# A project is a name and an absolute folder; "default" is the bot's own project.
+check_projects() {
+  local bot="$1" tag a b name path listed="" count=0
+  local -a valid=()
+  while IFS=$'\t' read -r tag a b; do
+    case "$tag" in
+      B) report WARN projects "${bot}: \"projects\" is not an object, so it is ignored" ;;
+      N) report WARN projects "${bot}: project name ${a} is not valid (lower case letters, digits, - and _, at most 32, starting with a letter or digit), so it is ignored" ;;
+      D) report WARN projects "${bot}: \"default\" is the bot's own project and cannot be listed in \"projects\", so that entry is ignored" ;;
+      V) report WARN projects "${bot}: project ${a} must be an absolute folder path (got ${b}), so it is ignored" ;;
+      P) valid+=("$a") ;;
+    esac
+  done < <(jq -r --arg b "$bot" '
+    .[$b] | objects | .projects as $p
+    | if $p == null then empty
+      elif ($p | type) != "object" then "B"
+      else ($p | to_entries[]
+        | if (.key | test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")) | not then "N\t\(.key | @json)"
+          elif .key == "default" then "D"
+          elif (.value | type == "string" and startswith("/")) | not then "V\t\(.key)\t\(.value | @json)"
+          else "P\t\(.key)" end)
+      end' "$BOTS_FILE" 2>/dev/null)
+
+  [ "${#valid[@]}" -gt 0 ] || return 0
+  for name in "${valid[@]}"; do
+    listed="${listed:+${listed}, }${name}"
+    count=$((count + 1))
+  done
+  if [ "$count" -eq 1 ]; then
+    report PASS projects "${bot}: 1 project besides default: ${listed}"
+  else
+    report PASS projects "${bot}: ${count} projects besides default: ${listed}"
+  fi
+
+  for name in "${valid[@]}"; do
+    path="$(jq -r --arg b "$bot" --arg n "$name" '.[$b].projects[$n]' "$BOTS_FILE" 2>/dev/null)"
+    if [ -d "$path" ]; then
+      check_project "${bot} (project ${name})" "$path"
+      check_trust "${bot} (project ${name})" "$path"
+    else
+      report WARN projects "${bot}: the folder of project ${name} does not exist (${path}); switching to it will fail"
+    fi
+  done
+}
+
 # The installed plugin ids (the keys of installed_plugins.json) as a JSON array.
 # Fails when the file cannot be read as that.
 installed_plugin_ids() {
@@ -754,6 +832,7 @@ for bot in "${BOTS[@]}"; do
   project="$(bot_project "$bot")"
   check_project "$bot" "$project"
   check_trust "$bot" "$project"
+  check_projects "$bot"
   check_personality "$bot"
   check_lock "$bot"
   check_pin "$bot"

@@ -282,7 +282,7 @@ export const MESSAGES: Record<string, string> = {
   project_unknown: '**{label}** has no project named **{name}**. Projects: {names}.',
   project_none: '**{label}** has one project folder, `{path}`. More can be added with /configure.',
   project_missing: '⚠️ **{label}** cannot start: the folder of its project **{project}** (`{path}`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.',
-  project_removed: '**{label}** went back to its main folder: its project **{project}** is no longer configured. Its conversation there is kept and returns if the project is configured again.',
+  project_removed: '**{label}** went back to its main folder: its project **{project}** is no longer configured. Its conversation there is kept; add the project again and send **/project {project}** to return to it.',
   project_failed: '⚠️ **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',

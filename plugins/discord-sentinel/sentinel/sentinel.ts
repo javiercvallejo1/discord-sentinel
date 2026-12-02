@@ -38,6 +38,7 @@ import {
   fstatSync,
   rmSync,
   renameSync,
+  realpathSync,
 } from 'fs'
 import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
@@ -98,6 +99,7 @@ interface BotConfig {
   effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
   permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
   idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
+  new_conversation_after_hours?: number  // A wake starts a new conversation when the saved one was last written more than this many hours ago. Omit for never.
   plugins?: string[]  // Plugins the bot's sessions keep besides Discord: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only Discord.
 }
 
@@ -1230,8 +1232,11 @@ export function hasResumableSession(projectDir: string, claudeDir?: string): boo
   }
 }
 
+/** Why a launch starts a new conversation although the bot has a pin file. */
+export type FreshReason = 'reset' | 'folder' | 'expired'
+
 /** Which conversation a new session picks up. */
-export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh' }
+export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh'; why?: FreshReason }
 
 export interface LaunchOptions {
   claudeBin: string
@@ -1368,6 +1373,7 @@ export function buildBotSettings(i: {
 export interface SessionPin {
   sessionId: string
   transcriptPath: string
+  cwd?: string  // The folder the session ran in; pins from 2.0 do not record it
   source: string
   at: number  // mtime of session.json in epoch ms; the JSON's own "at" only has second resolution
 }
@@ -1382,13 +1388,14 @@ export function readSessionPin(runDir: string): SessionPin | null {
     const fd = openSync(join(runDir, 'session.json'), 'r')
     try {
       const raw = JSON.parse(readFileSync(fd, 'utf8'))
-      const { session_id: sessionId, transcript_path: transcriptPath, source } = raw ?? {}
+      const { session_id: sessionId, transcript_path: transcriptPath, source, cwd } = raw ?? {}
       // The id ends up on a command line.
       if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) return null
       if (typeof transcriptPath !== 'string' || !transcriptPath) return null
       return {
         sessionId,
         transcriptPath,
+        cwd: typeof cwd === 'string' && cwd ? cwd : undefined,
         source: typeof source === 'string' ? source : '',
         at: fstatSync(fd).mtimeMs,
       }
@@ -1400,21 +1407,69 @@ export function readSessionPin(runDir: string): SessionPin | null {
   }
 }
 
+/** A path as the file system sees it: links resolved, or just made absolute when it is not there. */
+function realPath(path: string): string {
+  try { return realpathSync(path) } catch { return resolve(path) }
+}
+
+/** Whether a conversation that ran in `pinFolder` belongs to `launchFolder`. A pin without a folder does. */
+export function sameFolder(pinFolder: string | undefined, launchFolder: string): boolean {
+  return !pinFolder || realPath(pinFolder) === realPath(launchFolder)
+}
+
+/** What session.json says about the conversation: a saved one, a reset, or nothing usable. */
+export type ConversationState = 'pinned' | 'new-on-next-message' | 'none'
+
+function isResetMarker(runDir: string): boolean {
+  try {
+    return JSON.parse(readFileSync(join(runDir, 'session.json'), 'utf8'))?.reset === true
+  } catch {
+    return false
+  }
+}
+
+export function conversationState(runDir: string): ConversationState {
+  if (isResetMarker(runDir)) return 'new-on-next-message'
+  return readSessionPin(runDir) ? 'pinned' : 'none'
+}
+
+/**
+ * Start the bot's next conversation from scratch. The one place that does it:
+ * `/new` and the age limit both come here. The saved conversation moves to
+ * session.json.previous (one generation) and a marker takes its place: the file
+ * still exists, so the next launch is fresh and never --continue.
+ */
+export function resetConversation(botName: string, sentinelDir = SENTINEL_DIR) {
+  const runDir = runDirFor(botName, sentinelDir)
+  const pin = join(runDir, 'session.json')
+  ensurePrivateDir(join(sentinelDir, 'run'))
+  ensurePrivateDir(runDir)
+  if (isResetMarker(runDir)) return
+  if (existsSync(pin)) renameSync(pin, join(runDir, 'session.json.previous'))
+  writePrivateFile(pin, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n')
+}
+
 /**
  * Which conversation the next session picks up. Once a bot has a pin file,
  * --continue is never used again: it takes whatever conversation is newest in the
- * project folder. It remains for a bot that has not been pinned yet.
+ * project folder, which may be the one the owner just left. It remains for a bot
+ * that has not been pinned yet.
  */
 export function chooseResume(i: {
   pinFileExists: boolean
   pin: SessionPin | null
   transcriptExists: boolean
   projectHasSessions: boolean
+  reset?: boolean  // The pin file is a reset marker
+  sameFolder?: boolean  // The pin's folder is the one this launch runs in (default: yes)
+  expired?: boolean  // The conversation is older than the bot's limit
 }): ResumeMode {
-  if (i.pinFileExists) {
-    return i.pin && i.transcriptExists ? { kind: 'pinned', sessionId: i.pin.sessionId } : { kind: 'fresh' }
-  }
-  return { kind: i.projectHasSessions ? 'continue' : 'fresh' }
+  if (!i.pinFileExists) return { kind: i.projectHasSessions ? 'continue' : 'fresh' }
+  if (i.reset) return { kind: 'fresh', why: 'reset' }
+  if (!i.pin || !i.transcriptExists) return { kind: 'fresh' }
+  if (i.sameFolder === false) return { kind: 'fresh', why: 'folder' }
+  if (i.expired) return { kind: 'fresh', why: 'expired' }
+  return { kind: 'pinned', sessionId: i.pin.sessionId }
 }
 
 /** The DM that woke a bot. */
@@ -1620,7 +1675,11 @@ export async function spawnSession(
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
-        : resume.kind === 'continue' ? '--continue (no pin yet)' : 'fresh'
+        : resume.kind === 'continue' ? '--continue (no pin yet)'
+        : resume.why === 'reset' ? 'fresh (new conversation requested)'
+        : resume.why === 'folder' ? 'fresh (saved conversation belongs to another folder)'
+        : resume.why === 'expired' ? `fresh (conversation older than ${config.new_conversation_after_hours} h)`
+        : 'fresh'
       log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
@@ -1649,6 +1708,8 @@ export async function spawnSession(
       pin,
       transcriptExists: !!pin && existsSync(pin.transcriptPath),
       projectHasSessions: hasResumableSession(project),
+      reset: isResetMarker(runDir),
+      sameFolder: sameFolder(pin?.cwd, project),
     })
 
     let launched = resume

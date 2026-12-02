@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
@@ -21,6 +21,7 @@ import {
   buildWakeFile,
   captureScreen,
   chooseResume,
+  conversationState,
   createSyncState,
   decideSync,
   DEFAULT_RUNTIME_FILES,
@@ -55,7 +56,9 @@ import {
   removeObsoleteFiles,
   redactSecrets,
   renderMessage,
+  resetConversation,
   resolveClaudeBin,
+  sameFolder,
   resolvePlugins,
   runDirFor,
   runPluginSync,
@@ -476,6 +479,102 @@ describe('chooseResume', () => {
   test('without a pin file, continues the project conversation if there is one', () => {
     expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: true })).toEqual({ kind: 'continue' })
     expect(chooseResume({ pinFileExists: false, pin: null, transcriptExists: false, projectHasSessions: false })).toEqual({ kind: 'fresh' })
+  })
+})
+
+describe('chooseResume with a reset, a folder and an age', () => {
+  const pin = { sessionId: UUID, transcriptPath: '/t.jsonl', source: 'startup', at: 1 }
+  const base = { pinFileExists: true, pin, transcriptExists: true, projectHasSessions: true }
+
+  test('a reset marker means fresh, never --continue, whatever else is on disk', () => {
+    expect(chooseResume({ ...base, pin: null, transcriptExists: false, reset: true })).toEqual({ kind: 'fresh', why: 'reset' })
+    expect(chooseResume({ ...base, reset: true })).toEqual({ kind: 'fresh', why: 'reset' })
+  })
+
+  test('a pin from another folder or past its age means fresh, and says why', () => {
+    expect(chooseResume({ ...base, sameFolder: false })).toEqual({ kind: 'fresh', why: 'folder' })
+    expect(chooseResume({ ...base, expired: true })).toEqual({ kind: 'fresh', why: 'expired' })
+    expect(chooseResume({ ...base, sameFolder: true, expired: false })).toEqual({ kind: 'pinned', sessionId: UUID })
+  })
+
+  test('an unusable pin file stays fresh without a reason, and the first launch still continues', () => {
+    expect(chooseResume({ ...base, transcriptExists: false })).toEqual({ kind: 'fresh' })
+    expect(chooseResume({ ...base, pin: null })).toEqual({ kind: 'fresh' })
+    expect(chooseResume({ ...base, pinFileExists: false, pin: null })).toEqual({ kind: 'continue' })
+  })
+})
+
+describe('the pin file: folder, reset marker, conversation state', () => {
+  let dir: string
+  let run: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-pinfile-')); run = join(dir, 'run', 'a'); mkdirSync(run, { recursive: true }) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  const pinFile = (extra: object = {}) =>
+    writeFileSync(join(run, 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: '/t.jsonl', source: 'startup', ...extra }))
+
+  test('reads the folder a session ran in, and tolerates a pin without one', () => {
+    pinFile({ cwd: '/work/a' })
+    expect(readSessionPin(run)).toMatchObject({ sessionId: UUID, cwd: '/work/a' })
+    pinFile()
+    expect(readSessionPin(run)!.cwd).toBeUndefined()
+    pinFile({ cwd: 7 })
+    expect(readSessionPin(run)!.cwd).toBeUndefined()
+  })
+
+  test('compares folders by their real paths, and a pin without a folder matches', () => {
+    mkdirSync(join(dir, 'real'))
+    symlinkSync(join(dir, 'real'), join(dir, 'link'))
+    expect(sameFolder(join(dir, 'link'), join(dir, 'real'))).toBe(true)
+    expect(sameFolder(join(dir, 'real') + '/', join(dir, 'real'))).toBe(true)
+    expect(sameFolder(join(dir, 'real'), join(dir, 'other'))).toBe(false)
+    expect(sameFolder(undefined, join(dir, 'real'))).toBe(true)
+    expect(sameFolder('/gone/a', '/gone/a')).toBe(true)  // neither exists: the paths themselves
+  })
+
+  test('tells a saved conversation, a reset and nothing apart', () => {
+    expect(conversationState(run)).toBe('none')
+    pinFile()
+    expect(conversationState(run)).toBe('pinned')
+    writeFileSync(join(run, 'session.json'), '{}\n')  // a pin set aside after a failed resume
+    expect(conversationState(run)).toBe('none')
+    writeFileSync(join(run, 'session.json'), 'not json')
+    expect(conversationState(run)).toBe('none')
+    resetConversation('a', dir)
+    expect(conversationState(run)).toBe('new-on-next-message')
+  })
+
+  describe('resetConversation', () => {
+    const read = (name: string) => readFileSync(join(run, name), 'utf8')
+
+    test('keeps the conversation as session.json.previous and leaves a private marker', () => {
+      pinFile({ cwd: '/work/a' })
+      const before = read('session.json')
+      resetConversation('a', dir)
+      expect(read('session.json.previous')).toBe(before)
+      const marker = JSON.parse(read('session.json'))
+      expect(marker.reset).toBe(true)
+      expect(Date.parse(marker.at)).toBeGreaterThan(Date.now() - 60_000)
+      expect(mode(join(run, 'session.json'))).toBe(0o600)
+      expect(readSessionPin(run)).toBeNull()
+    })
+
+    test('writes the marker where there is no conversation yet', () => {
+      resetConversation('a', dir)
+      expect(conversationState(run)).toBe('new-on-next-message')
+      expect(existsSync(join(run, 'session.json.previous'))).toBe(false)
+    })
+
+    test('never moves a marker to .previous, and keeps one generation', () => {
+      pinFile({ cwd: '/work/a' })
+      const first = read('session.json')
+      resetConversation('a', dir)
+      resetConversation('a', dir)
+      expect(read('session.json.previous')).toBe(first)
+      pinFile({ cwd: '/work/b' })
+      const second = read('session.json')
+      resetConversation('a', dir)
+      expect(read('session.json.previous')).toBe(second)
+    })
   })
 })
 
@@ -921,6 +1020,46 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
       .toEqual(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: WAKE_BOT, approval: true }))
   }, 20000)
+
+  describe('what the pin on disk allows', () => {
+    const transcript = () => join(dir, `${UUID}.jsonl`)
+    const pinWith = (extra: object) => {
+      writeFileSync(transcript(), '{}\n')
+      mkdirSync(run(), { recursive: true })
+      writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript(), source: 'startup', ...extra }))
+    }
+    const launch = async () => {
+      const launched = await spawnSession(WAKE_BOT, config())
+      pid = launched?.pid ?? null
+      return launched
+    }
+
+    test('starts fresh after a reset, and says so', async () => {
+      pinWith({})
+      resetConversation(WAKE_BOT)
+      expect((await launch())?.resume).toBe('fresh')
+      const args = await recordedArgs(dir)
+      expect(args).not.toContain('--resume')
+      expect(args).not.toContain('--continue')
+      expect(logged()).toContain(`[${WAKE_BOT}] Launch: fresh (new conversation requested)`)
+    }, 20000)
+
+    test('starts fresh for a conversation that ran in another folder, and says so', async () => {
+      pinWith({ cwd: join(dir, 'elsewhere') })
+      expect((await launch())?.resume).toBe('fresh')
+      expect(logged()).toContain(`[${WAKE_BOT}] Launch: fresh (saved conversation belongs to another folder)`)
+    }, 20000)
+
+    test('resumes a conversation of the same folder, or one that records no folder', async () => {
+      mkdirSync(project, { recursive: true })
+      pinWith({ cwd: project })
+      expect((await launch())?.resume).toBe('pinned')
+      quitScreen(`claude-${WAKE_BOT}`)
+      rmSync(join(dir, 'done'), { force: true })
+      pinWith({})
+      expect((await launch())?.resume).toBe('pinned')
+    }, 40000)
+  })
 
   describe('plugins', () => {
     const installedFile = () => join(dir, 'installed_plugins.json')

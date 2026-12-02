@@ -275,6 +275,11 @@ export const MESSAGES: Record<string, string> = {
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
   already_idle: '**{label}** is already asleep. Send any message to wake it.',
   new_failed: '⚠️ **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
+  project_switched: '**{label}** now works in **{project}** (`{path}`). {conversation}',
+  project_list: '**{label}** is working in **{project}** (`{path}`). Projects: {names}. Send **/project <name>** to switch.',
+  project_unknown: '**{label}** has no project named **{name}**. Projects: {names}.',
+  project_none: '**{label}** has one project folder, `{path}`. More can be added with /configure.',
+  project_failed: '⚠️ **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
   failure_exited: '⚠️ **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.',
@@ -1618,7 +1623,7 @@ function isResetMarker(runDir: string): boolean {
 
 export function conversationState(
   runDir: string,
-  launch: { folder?: string; hours?: unknown; now?: number } = {},
+  launch: { folder?: string; hours?: unknown; now?: number; named?: boolean } = {},
 ): ConversationState {
   if (!existsSync(join(runDir, 'session.json'))) return 'none'
   const pin = readSessionPin(runDir)
@@ -1628,7 +1633,8 @@ export function conversationState(
     transcriptExists: !!pin && existsSync(pin.transcriptPath),
     projectHasSessions: false,
     reset: isResetMarker(runDir),
-    sameFolder: launch.folder === undefined || sameFolder(pin?.cwd, launch.folder),
+    sameFolder: launch.folder === undefined || sameFolder(pin?.cwd, launch.folder, launch.named),
+    namedProject: launch.named,
     expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), launch.hours, launch.now),
   })
   return resume.kind === 'pinned' ? 'pinned' : 'new-on-next-message'
@@ -2119,11 +2125,11 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
  * in any case, alone or followed by whitespace and more; `/newer` is not one.
  * Anything else, other /words too, wakes the bot.
  */
-const IDLE_COMMANDS = { '/new': 'new', '/sleep': 'sleep' } as const
+const IDLE_COMMANDS = { '/new': 'new', '/sleep': 'sleep', '/project': 'project', '/projects': 'project' } as const
 
-export function parseIdleCommand(content: string): { name: 'new' | 'sleep'; rest: string } | null {
+export function parseIdleCommand(content: string): { name: 'new' | 'sleep' | 'project'; rest: string } | null {
   const match = content.trim().match(/^(\/\S+)(?:\s+([\s\S]*))?$/)
-  const name = match && (IDLE_COMMANDS as Record<string, 'new' | 'sleep'>)[match[1].toLowerCase()]
+  const name = match && (IDLE_COMMANDS as Record<string, 'new' | 'sleep' | 'project'>)[match[1].toLowerCase()]
   return name ? { name, rest: (match![2] ?? '').trim() } : null
 }
 
@@ -2138,16 +2144,39 @@ function startNewConversation(botName: string): boolean {
   }
 }
 
+/** The owner's own text, as it may appear in a message or a log: at most 32 characters, letters, digits, - and _ only. */
+export function cleanProjectText(text: string): string {
+  return text.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '') || '?'
+}
+
+/** What the next message does about the conversation of the bot's current project, by the rule the launch uses. */
+export function nextConversationText(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string): string {
+  const now = resolveProject(botName, config, sentinelDir)
+  const state = conversationState(runDirFor(botName, sentinelDir), {
+    folder: now.folder, hours: config.new_conversation_after_hours, named: now.named,
+  })
+  const continues = state === 'pinned' || (state === 'none' && !now.named && hasResumableSession(now.folder, claudeDir))
+  return continues ? 'Your next message continues its conversation there.' : 'Your next message starts a new conversation there.'
+}
+
+const projectNames = (projects: Record<string, string>) => ['default', ...Object.keys(projects)]
+
+const SWITCH_FAILED_REASONS = {
+  folder: 'its folder does not exist',
+  files: 'its saved conversation files could not be updated',
+  unknown: 'it is not a configured project',
+} as const
+
 /** The owner DMed an idle bot: start its session and hand it the message. */
 export async function handleWake(botName: string, state: BotState, data: any, io: WakeIO, now = Date.now()) {
   if (state.status !== 'idle') return
 
   // Best-effort: a reply that fails changes nothing else.
-  const answer = async (key: string) => {
+  const answer = async (key: string, vars: Record<string, string> = {}) => {
     try {
       // state.config, not the config the client was created with: bots.json
       // may have been reloaded since.
-      await io.reply(data, renderMessage(key, { label: state.config.label }))
+      await io.reply(data, renderMessage(key, { label: state.config.label, ...vars }))
     } catch (err: any) {
       log(`[${botName}] Could not answer a DM: ${err.message}`)
     }
@@ -2162,6 +2191,30 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     return answer(reset ? 'new_done' : 'new_failed')
   }
 
+  // "/project": a list, a refusal or a switch answer at once; "/project <name> text" is a wake in that project.
+  let switchTo: string | null = null
+  let wakeText = command?.rest ?? ''
+  if (command?.name === 'project') {
+    const where = settleProject(botName, state.config)
+    const names = projectNames(where.projects).join(', ')
+    const [, wanted = '', after = ''] = command.rest.match(/^(\S*)\s*([\s\S]*)$/) ?? []
+    if (!wanted) {
+      return answer(Object.keys(where.projects).length ? 'project_list' : 'project_none', { project: where.name, path: where.folder, names })
+    }
+    const target = projectNames(where.projects).find(n => n === wanted.toLowerCase())
+    if (!target) return answer('project_unknown', { name: cleanProjectText(wanted), names })
+    if (after) {
+      switchTo = target
+      wakeText = after
+    } else {
+      const moved = switchProject(botName, target, state.config)
+      publishStatus()
+      if (!moved.ok) return answer('project_failed', { project: target, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
+      const here = resolveProject(botName, state.config)
+      return answer('project_switched', { project: here.name, path: here.folder, conversation: nextConversationText(botName, state.config) })
+    }
+  }
+
   if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
     if (state.cooldownAnswered) return
     state.cooldownAnswered = true
@@ -2172,6 +2225,11 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // "/new text" is a wake with `text` on a new conversation. If the conversation
   // cannot be replaced the owner is told, and nothing else happens: no wake, no cooldown.
   if (command?.name === 'new' && !startNewConversation(botName)) return answer('new_failed')
+  if (switchTo) {
+    const moved = switchProject(botName, switchTo, state.config)
+    publishStatus()
+    if (!moved.ok) return answer('project_failed', { project: switchTo, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
+  }
   state.lastWakeAt = now
   state.cooldownAnswered = false
 
@@ -2179,7 +2237,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   publishStatus()
 
   try {
-    const wake = wakeFromPayload(command ? { ...data, content: command.rest } : data)
+    const wake = wakeFromPayload(command ? { ...data, content: wakeText } : data)
     await answer('wake_ack')
     log(`[${botName}] DM from ${wake.author} — spawning session`)
 

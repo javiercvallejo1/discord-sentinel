@@ -45,6 +45,7 @@ import {
   monitorTick,
   newBotState,
   parseIdleCommand,
+  nextConversationText,
   parseProjects,
   validPlugins,
   normalizePermissionMode,
@@ -3601,7 +3602,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
     })
 
     test('any other text wakes the bot as before, other /words included', async () => {
-      for (const text of ['hello', '/newer', '/project x', 'please /new']) {
+      for (const text of ['hello', '/newer', '/projectx', 'please /new', 'please /project work']) {
         const state = newState()
         await handleWake(name, state, say(text), io)
         expect(spawned.at(-1)).toEqual({ ...wakeFromPayload(data), content: text })
@@ -3613,6 +3614,198 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       state.status = 'active'
       await handleWake(name, state, say('/new'), io)
       expect(replies).toEqual([])
+    })
+  })
+
+  describe('/project to an idle bot', () => {
+    let base: string
+    let defaultFolder: string
+    let workFolder: string
+    let playFolder: string
+    const say = (content: string) => ({ ...data, content })
+    const run = () => runDirFor(name)
+    const label = { label: 'Test Handle' }
+    const projectsState = (extra: object = {}) => newBotState({
+      token: 't', label: 'Test Handle', project: defaultFolder, projects: { work: workFolder, play: playFolder }, ...extra,
+    })
+    const current = () => readCurrentProject(name)
+    const text = {
+      list: (project = 'default', path = () => defaultFolder) =>
+        `**Test Handle** is working in **${project}** (\`${path()}\`). Projects: default, work, play. Send **/project <name>** to switch.`,
+      switched: (project: string, path: string, what: string) => `**Test Handle** now works in **${project}** (\`${path}\`). Your next message ${what} there.`,
+    }
+    const NEW = 'starts a new conversation'
+    const CONTINUES = 'continues its conversation'
+
+    beforeEach(() => {
+      base = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-idleproject-')))
+      defaultFolder = join(base, 'default'); workFolder = join(base, 'work'); playFolder = join(base, 'play')
+      for (const folder of [defaultFolder, workFolder, playFolder]) mkdirSync(folder)
+      rmSync(run(), { recursive: true, force: true })
+      mkdirSync(run(), { recursive: true, mode: 0o700 })
+    })
+    afterEach(() => { rmSync(run(), { recursive: true, force: true }); rmSync(base, { recursive: true, force: true }) })
+
+    const savePinIn = (folder: string, id = UUID) => {
+      writeFileSync(join(base, `${id}.jsonl`), '{}\n')
+      writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: id, transcript_path: join(base, `${id}.jsonl`), cwd: folder, source: 'startup' }))
+    }
+    const noWake = (state: any) => { expect([spawned.length, connects, state.status, state.lastWakeAt]).toEqual([0, 0, 'idle', undefined]) }
+
+    test('/project lists the projects and says where the bot is working, in either spelling', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project'), io)
+      await handleWake(name, state, say('  /Projects '), io)
+      expect(replies).toEqual([text.list(), text.list()])
+      noWake(state)
+    })
+
+    test('names the current project in the list', async () => {
+      switchProject(name, 'work', projectsState().config)
+      const state = projectsState()
+      await handleWake(name, state, say('/project'), io)
+      expect(replies).toEqual([text.list('work', () => workFolder)])
+    })
+
+    test('says there is one folder when the bot has no projects', async () => {
+      const state = projectsState({ projects: undefined })
+      await handleWake(name, state, say('/project'), io)
+      expect(replies).toEqual([`**Test Handle** has one project folder, \`${defaultFolder}\`. More can be added with /configure.`])
+      noWake(state)
+    })
+
+    test('says there is one folder also when every entry is invalid', async () => {
+      await handleWake(name, projectsState({ projects: { Bad: '/x', rel: 'a/b' } }), say('/project'), io)
+      expect(replies[0]).toContain('has one project folder')
+    })
+
+    test('answers an unknown name with the list, changing nothing', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project nope'), io)
+      await handleWake(name, state, say('/project nope and some text'), io)
+      expect(replies).toEqual(Array(2).fill('**Test Handle** has no project named **nope**. Projects: default, work, play.'))
+      expect(existsSync(join(run(), 'project'))).toBe(false)
+      noWake(state)
+    })
+
+    test("shows the owner's text only cut and stripped", async () => {
+      const state = projectsState()
+      await handleWake(name, state, say("/project ../../ev'il<script>@everyone"), io)
+      await handleWake(name, state, say(`/project ${'a'.repeat(40)}`), io)
+      await handleWake(name, state, say('/project <<>>'), io)
+      await handleWake(name, state, say('/project `**x**`'), io)
+      expect(replies.map(r => r.match(/named \*\*(.*)\*\*\. Projects/)![1])).toEqual(['evilscripteveryone'.slice(0, 32), 'a'.repeat(32), '?', 'x'])
+    })
+
+    test('switches with a name alone: no wake, no cooldown, one answer', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work'), io, 1_000_000)
+      expect(replies).toEqual([text.switched('work', workFolder, NEW)])
+      expect(current()).toBe('work')
+      noWake(state)
+      await handleWake(name, state, say('hello'), io, 1_000_001)  // no cooldown to answer
+      expect(spawned).toHaveLength(1)
+    })
+
+    test('matches a name whatever its case, and answers the same when already there', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/PROJECT Work'), io)
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual(Array(2).fill(text.switched('work', workFolder, NEW)))
+      noWake(state)
+    })
+
+    test('says the saved conversation continues when the project has one the next launch resumes', async () => {
+      const state = projectsState()
+      savePinIn(defaultFolder)
+      await handleWake(name, state, say('/project work'), io)
+      savePinIn(workFolder, '44444444-4444-4444-8444-444444444444')
+      await handleWake(name, state, say('/project default'), io)
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual([
+        text.switched('work', workFolder, NEW),
+        text.switched('default', defaultFolder, CONTINUES),
+        text.switched('work', workFolder, CONTINUES),
+      ])
+    })
+
+    test('says it continues for the default project with no pin file when the launch would use --continue', () => {
+      const config = projectsState().config
+      const claudeDir = join(base, 'claude')
+      const sentence = () => nextConversationText(name, config, process.env.SENTINEL_DIR, claudeDir)
+      expect(sentence()).toBe('Your next message starts a new conversation there.')
+      // The default project's folder holds a conversation of its own.
+      mkdirSync(projectSessionsDir(defaultFolder, claudeDir), { recursive: true })
+      writeFileSync(join(projectSessionsDir(defaultFolder, claudeDir), 'earlier.jsonl'), '{}\n')
+      expect(sentence()).toBe('Your next message continues its conversation there.')
+      // A named project never does, whatever its folder holds.
+      mkdirSync(projectSessionsDir(workFolder, claudeDir), { recursive: true })
+      writeFileSync(join(projectSessionsDir(workFolder, claudeDir), 'earlier.jsonl'), '{}\n')
+      switchProject(name, 'work', config)
+      expect(sentence()).toBe('Your next message starts a new conversation there.')
+    })
+
+    test('with text, switches and then wakes the bot in the new project with that text', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('/project work  what is up'), io)
+      expect(current()).toBe('work')
+      expect(spawned).toEqual([{ ...wakeFromPayload(data), content: 'what is up' }])
+      expect(replies).toEqual([renderMessage('wake_ack', label)])
+    })
+
+    test('with text inside the cooldown, answers the cooldown and switches nothing', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      state.status = 'idle'
+      await handleWake(name, state, say('/project work again'), io, 1_000_500)
+      expect(current()).toBe('default')
+      expect(replies.at(-1)).toBe(renderMessage('wake_cooldown', label))
+      expect(spawned).toHaveLength(1)
+    })
+
+    test('a name alone inside the cooldown still switches, like /new alone', async () => {
+      const state = projectsState()
+      await handleWake(name, state, say('hello'), io, 1_000_000)
+      state.status = 'idle'
+      await handleWake(name, state, say('/project work'), io, 1_000_500)
+      expect(current()).toBe('work')
+      expect(replies.at(-1)).toBe(text.switched('work', workFolder, NEW))
+    })
+
+    test('says why a switch failed, and wakes nothing and starts no cooldown', async () => {
+      rmSync(workFolder, { recursive: true })
+      const state = projectsState()
+      const failed = '⚠️ **Test Handle** could not switch to **work**: its folder does not exist. It is still working in **default**.'
+      await handleWake(name, state, say('/project work'), io)
+      await handleWake(name, state, say('/project work with text'), io)
+      expect(replies).toEqual([failed, failed])
+      expect(current()).toBe('default')
+      noWake(state)
+    })
+
+    test('says the files could not be updated, naming where the bot is now', async () => {
+      const state = projectsState()
+      mkdirSync(join(run(), 'pins', 'work.json'), { recursive: true })  // installing the pin of work cannot succeed
+      writeFileSync(join(run(), 'session.json'), JSON.stringify({ reset: true, at: 'x' }))
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual(['⚠️ **Test Handle** could not switch to **work**: its saved conversation files could not be updated. It is still working in **work**.'])
+      noWake(state)
+    })
+
+    test('moves a bot whose project is no longer configured back to the default one first', async () => {
+      writeFileSync(join(run(), 'project'), 'removed\n')
+      const state = projectsState()
+      await handleWake(name, state, say('/project'), io)
+      expect(replies).toEqual([text.list()])
+      expect(current()).toBe('default')
+    })
+
+    test('does nothing for a bot that is not idle', async () => {
+      const state = projectsState()
+      state.status = 'active'
+      await handleWake(name, state, say('/project work'), io)
+      expect(replies).toEqual([])
+      expect(existsSync(join(run(), 'project'))).toBe(false)
     })
   })
 
@@ -4108,8 +4301,15 @@ describe('parseIdleCommand', () => {
     expect(parseIdleCommand('/sleep now please')).toEqual({ name: 'sleep', rest: 'now please' })
   })
 
+  test('reads /project and /projects the same way', () => {
+    expect(parseIdleCommand('/project')).toEqual({ name: 'project', rest: '' })
+    expect(parseIdleCommand(' /Projects ')).toEqual({ name: 'project', rest: '' })
+    expect(parseIdleCommand('/project work')).toEqual({ name: 'project', rest: 'work' })
+    expect(parseIdleCommand('/PROJECT work  fix the\nbuild ')).toEqual({ name: 'project', rest: 'work  fix the\nbuild' })
+  })
+
   test('leaves everything else to wake the bot', () => {
-    for (const text of ['', 'hello', 'please /new', '/newer', '/new-chat', '/project x', '/', '//new', '/sleeping', 'new']) {
+    for (const text of ['', 'hello', 'please /new', '/newer', '/new-chat', '/projectx', '/project-x', '/', '//new', '/sleeping', 'new']) {
       expect(parseIdleCommand(text)).toBeNull()
     }
   })

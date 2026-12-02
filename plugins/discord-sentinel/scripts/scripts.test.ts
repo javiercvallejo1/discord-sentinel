@@ -69,6 +69,7 @@ function sessionInstructions(sentinelDir = dir): string {
     '=== SESSION INSTRUCTIONS ===',
     `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
+    `If the user sends '/new' or asks to start a new conversation: reply with one short line, then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
@@ -84,7 +85,8 @@ describe('bot-hook.sh session-start', () => {
     expect(r.code).toBe(0)
     const file = join(runDir(), 'session.json')
     const pin = JSON.parse(readFileSync(file, 'utf8'))
-    expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    expect(Object.keys(pin).sort()).toEqual(['at', 'cwd', 'session_id', 'source', 'transcript_path'])
+    expect(pin.cwd).toBe('/p')
     expect(pin.session_id).toBe(SESSION_ID)
     expect(pin.transcript_path).toBe('/t.jsonl')
     expect(pin.source).toBe('resume')
@@ -93,6 +95,30 @@ describe('bot-hook.sh session-start', () => {
     expect(mode(runDir())).toBe(0o700)
     // no temp file left behind
     expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+  })
+
+  for (const [name, cwd] of [
+    ['missing', undefined], ['empty', ''], ['a number', 5], ['null', null], ['a list', ['/p']],
+  ] as const) {
+    test(`a ${name} cwd is left out of the pin, which is still written`, () => {
+      runHook(['session-start', BOT], { ...startInput('resume'), cwd })
+      const pin = JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8'))
+      expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    })
+  }
+
+  test('the cwd is written as it comes, whatever characters it holds', () => {
+    const odd = `/p/it's "quoted" and has spaces\\and a backslash`
+    runHook(['session-start', BOT], { ...startInput('resume'), cwd: odd })
+    expect(JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8')).cwd).toBe(odd)
+  })
+
+  test('tells the model how to start a new conversation, with the exact command', () => {
+    const r = runHook(['session-start', BOT], startInput('resume'))
+    expect(r.stdout).toContain(`run exactly: touch '${dir}/run/${BOT}/new'\n`)
+    // The two commands are on separate lines and differ.
+    const commands = [...r.stdout.matchAll(/run exactly: (touch '[^\n]*)\n/g)].map(m => m[1])
+    expect(commands).toEqual([`touch '${dir}/run/${BOT}/sleep'`, `touch '${dir}/run/${BOT}/new'`])
   })
 
   test('marks the session ready with an empty private file', () => {
@@ -789,10 +815,10 @@ describe('discord-approve.sh', () => {
     expect(r.calls).toEqual([])
   })
 
-  describe("the bot's own sleep command", () => {
+  for (const word of ['sleep', 'new']) describe(`the bot's own ${word} command`, () => {
     const SLEEPER = 'test-salesforce'
     const asBot = { DISCORD_BOT_NAME: SLEEPER }
-    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/sleep'`
+    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/${word}'`
 
     for (const [name, wrap] of [
       ['exactly', (c: string) => c],
@@ -821,7 +847,7 @@ describe('discord-approve.sh', () => {
 
     for (const [name, botName] of [['unset', ''], ['invalid', '../run/test-salesforce']]) {
       test(`there is no exemption when DISCORD_BOT_NAME is ${name}`, () => {
-        const command = botName ? `touch '${dir}/run/${botName}/sleep'` : sleepCommand()
+        const command = botName ? `touch '${dir}/run/${botName}/${word}'` : sleepCommand()
         const r = runApprove(bash(command), { DISCORD_BOT_NAME: botName })
         expect(sent(r.calls)).toHaveLength(1)
       })
@@ -831,11 +857,45 @@ describe('discord-approve.sh', () => {
       const odd = join(outer, "o'brien force")
       deployHook(odd)
       const hook = runHook(['session-start', SLEEPER], startInput('resume'), { sentinelDir: odd })
-      const command = hook.stdout.match(/run exactly: (.*)$/m)![1]
+      const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
       const r = runApprove(bash(command), asBot, { sentinelDir: odd })
       expect(r.code).toBe(0)
       expect(r.calls).toEqual([])
     })
+  })
+
+  test('a directory with many apostrophes still gets its commands through', () => {
+    // Each apostrophe is four characters in the quoted command.
+    const odd = join(outer, "q'".repeat(120) + 'dir')
+    deployHook(odd)
+    const hook = runHook(['session-start', 'test-salesforce'], startInput('resume'), { sentinelDir: odd })
+    for (const word of ['sleep', 'new']) {
+      const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
+      const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' }, { sentinelDir: odd })
+      expect([word, r.code, r.calls]).toEqual([word, 0, []])
+    }
+  })
+
+  describe('the exempt commands are exact strings', () => {
+    const BOTNAME = 'test-salesforce'
+    const asBot = { DISCORD_BOT_NAME: BOTNAME }
+    for (const [name, command] of [
+      ['a longer word', () => `touch '${dir}/run/${BOTNAME}/newer'`],
+      ['a shorter word', () => `touch '${dir}/run/${BOTNAME}/ne'`],
+      ['a subfolder', () => `touch '${dir}/run/${BOTNAME}/new/x'`],
+      ['a glob', () => `touch '${dir}/run/${BOTNAME}/*'`],
+      ['a pattern for the word', () => `touch '${dir}/run/${BOTNAME}/{new,sleep}'`],
+      ['both files in one command', () => `touch '${dir}/run/${BOTNAME}/new' '${dir}/run/${BOTNAME}/sleep'`],
+      ['another word', () => `touch '${dir}/run/${BOTNAME}/ready'`],
+      ['rm instead of touch', () => `rm '${dir}/run/${BOTNAME}/new'`],
+    ] as const) {
+      test(`${name} is not exempt (it still matches the keyword rules where it should)`, () => {
+        const r = runApprove(bash(command()), asBot)
+        // None of these may pass as an exempt command: the keyword "force" in the
+        // bot's name makes every one of them a request.
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
   })
 
   for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {

@@ -206,7 +206,7 @@ A bot works in the folder of its `project`. If you use one Discord chat for seve
 - **A project's first conversation always starts new.** It never picks up conversations you had in that folder yourself.
 - **The bot works in one project at a time.** A switch ends the session if one is running. For real parallel work, keep one bot per project.
 - **The folder must exist and be trusted.** The bot never creates a project's folder. A project whose folder does not exist is not offered to an awake bot until the folder exists at the bot's next session. A switch to a missing folder is refused and the bot stays where it was, whichever way you ask for it. If the folder of the project the bot works in disappears, a message to the sleeping bot is answered with a notice and the bot stays asleep until you restore the folder or send `/project default` (that switch works even if the main folder is missing: it is created again at the next wake, as before). Trust each folder as described in [Trusting the project folder](#trusting-the-project-folder).
-- **Names and mistakes.** A name that does not fit the rule, or a value that is not an absolute path, is ignored, and `/doctor` warns about it. If you remove the project the bot is working in from `projects`, the sleeping bot goes back to `default` and tells you; its conversation there is kept and returns if you add the project again.
+- **Names and mistakes.** A name that does not fit the rule, or a value that is not an absolute path, is ignored, and `/doctor` warns about it. If you remove the project the bot is working in from `projects`, the sleeping bot goes back to `default` and tells you; its conversation there is kept, and you get back to it by adding the project again and sending `/project <name>`.
 
 `/configure` adds, changes and removes projects, and `/bots` shows each bot's current project.
 
@@ -266,7 +266,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | **Agent 1** has no project named **docz**. Projects: default, docs, api. | Check the name. |
 | **Agent 1** has one project folder, `/home/me/code/app`. More can be added with /configure. | Nothing: the answer to `/project` when the bot has no `projects`. |
 | ⚠️ **Agent 1** could not switch to **docs**: its folder does not exist. It is still working in **default**. | Create the folder, or fix the path with `/configure`. The other reasons are "its saved conversation files could not be updated" (run `/doctor`) and "it is not a configured project" (it was removed from `projects` a moment ago). |
-| **Agent 1** went back to its main folder: its project **docs** is no longer configured. Its conversation there is kept and returns if the project is configured again. | Nothing, unless the removal was a mistake: add the project back with `/configure`. |
+| **Agent 1** went back to its main folder: its project **docs** is no longer configured. Its conversation there is kept; add the project again and send **/project docs** to return to it. | Nothing, unless the removal was a mistake: add the project back with `/configure`, then send `/project docs`. |
 | ⚠️ **Agent 1** cannot start: the folder of its project **docs** (`/home/me/code/docs`) does not exist. Restore the folder, or send **/project default** to go back to its main folder. | Restore the folder, or send `/project default`. The bot stays asleep and your message was not delivered. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |

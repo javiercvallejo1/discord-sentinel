@@ -57,6 +57,7 @@ SENTINEL_DIR="$(resolve_sentinel_dir "$(cd "$(dirname "${BASH_SOURCE[0]}")" && p
 BOTS_FILE="${SENTINEL_DIR}/bots.json"
 STATUS_FILE="${SENTINEL_DIR}/status.json"
 LOGS_DIR="${SENTINEL_DIR}/logs"
+INSTALLED_PLUGINS_FILE="${HOME}/.claude/plugins/installed_plugins.json"
 
 PLUGIN_ID="discord-sentinel@discord-sentinel"
 LAUNCHD_LABEL="com.claude.discord-sentinel"
@@ -126,6 +127,22 @@ service_is_ours() {
   [ "$(resolve_path "$1")" = "$(resolve_path "${HOME}/.claude/discord-sentinel")" ]
 }
 
+# Where a bot's conversation stands, from run/<bot>/session.json: pinned (a
+# resumable pin), new-on-next-message (the reset marker) or none.
+conversation_state() {
+  local file="${SENTINEL_DIR}/run/$1/session.json" state=""
+  if [ -f "$file" ]; then
+    state="$(jq -r '
+      if type == "object" and .reset == true then "new-on-next-message"
+      elif type == "object"
+        and (.session_id | type) == "string"
+        and (.session_id | test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+        and (.transcript_path | type) == "string" and .transcript_path != "" then "pinned"
+      else "none" end' "$file" 2>/dev/null)"
+  fi
+  printf '%s' "${state:-none}"
+}
+
 # running, stopped or unknown.
 service_state() {
   local listing
@@ -156,7 +173,7 @@ service_state() {
 
 # ── --status ────────────────────────────────────────────────────────────────
 print_status() {
-  local bots_in=/dev/null status_in=/dev/null rows="" name pid personality
+  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation
 
   if ! have jq; then
     echo "doctor: jq is required for --status" >&2
@@ -169,13 +186,17 @@ print_status() {
       pid="$(live_lock_pid "$name")" || pid="-"
       personality=false
       [ -f "${SENTINEL_DIR}/personalities/${name}.md" ] && personality=true
-      rows="${rows}${name} ${pid} ${personality}"$'\n'
+      conversation="$(conversation_state "$name")"
+      rows="${rows}${name} ${pid} ${personality} ${conversation}"$'\n'
     done < <(valid_bot_names)
   elif [ -e "$BOTS_FILE" ]; then
     echo "doctor: bots.json is not valid JSON or cannot be read; run doctor for details" >&2
   fi
   if is_json_object "$STATUS_FILE"; then
     status_in="$STATUS_FILE"
+  fi
+  if is_json_object "$INSTALLED_PLUGINS_FILE"; then
+    installed_in="$INSTALLED_PLUGINS_FILE"
   fi
 
   # The output is built field by field: nothing else from bots.json can get in.
@@ -184,7 +205,8 @@ print_status() {
     --arg rows "$rows" \
     --arg shape "$TOKEN_RE" \
     --slurpfile registry "$bots_in" \
-    --slurpfile daemon_status "$status_in" '
+    --slurpfile daemon_status "$status_in" \
+    --slurpfile installed "$installed_in" '
     def object_or_empty: if type == "object" then . else {} end;
     ($registry[0]) as $reg
     | ($daemon_status[0]) as $st
@@ -194,24 +216,30 @@ print_status() {
       (try ($st.updated_at | sub("\\.[0-9]+"; "") | fromdateiso8601) catch null) as $updated
     | ($updated != null and (now - $updated) <= 120) as $fresh
     | ($rows | split("\n") | map(select(length > 0) | split(" ")
-        | {(.[0]): {pid: ((.[1] | tonumber?) // null), personality: (.[2] == "true")}})
+        | {(.[0]): {pid: ((.[1] | tonumber?) // null), personality: (.[2] == "true"), conversation: .[3]}})
         | add // {}) as $local
     | {
         source: (if $fresh then "daemon" else "fallback" end),
         service: $service,
         daemon: (if $fresh then $st | {version, pid, started_at, updated_at} else null end),
+        installed_plugins: (($installed[0] | objects | .plugins | if type == "object" then keys else [] end) // []),
         config: (if $reg == null then null
                  else $reg._config | object_or_empty
                    | {owner_id: (.owner_id | if type == "string" then . else null end), default_project} end),
         bots: ($entries | with_entries(
           .key as $name
           | (.value | object_or_empty) as $e
-          | ($local[$name] // {pid: null, personality: false}) as $l
+          | ($local[$name] // {pid: null, personality: false, conversation: "none"}) as $l
           | (if $fresh then ($st.bots | object_or_empty | .[$name] | objects) // null else null end) as $d
           | .value = (
               ($e | {label, project, model, effort, permission_mode, approval_channel,
-                     idle_timeout_minutes, timeout_hours, auto_recover_rate_limit})
-              + {personality: $l.personality}
+                     idle_timeout_minutes, timeout_hours, auto_recover_rate_limit,
+                     plugins: (.plugins | if type == "array" and all(.[]; type == "string") then . else null end),
+                     new_conversation_after_hours:
+                       (.new_conversation_after_hours | if type == "number" and . > 0 then . else null end)})
+              + {personality: $l.personality,
+                 conversation: ((($d // {}).conversation
+                   | select(. == "pinned" or . == "new-on-next-message" or . == "none")) // $l.conversation)}
               + (if $d != null then
                    {status: $d.status,
                     session: ($d.session
@@ -517,12 +545,77 @@ check_pin() {
     report PASS pin "${bot}: no saved conversation yet"
     return
   fi
+  # The daemon writes this when a new conversation was asked for: the pin is gone
+  # on purpose, and the next message starts a conversation of its own.
+  if jq -e 'type == "object" and .reset == true' "$file" >/dev/null 2>&1; then
+    report PASS pin "${bot}: a new conversation starts on the next message"
+    return
+  fi
   transcript="$(jq -r '.transcript_path | strings' "$file" 2>/dev/null)"
   if [ -n "$transcript" ] && [ -f "$transcript" ]; then
     report PASS pin "${bot}: saved conversation found"
   else
     report WARN pin "${bot}: the saved conversation's transcript is missing; the next session starts a fresh conversation"
   fi
+}
+
+# The installed plugin ids (the keys of installed_plugins.json) as a JSON array.
+# Fails when the file cannot be read as that.
+installed_plugin_ids() {
+  jq -ec '.plugins | if type == "object" then keys else empty end' "$INSTALLED_PLUGINS_FILE" 2>/dev/null
+}
+
+# What a bot's "plugins" setting makes of the installed plugins. An entry is a
+# full id (name@marketplace) or a bare name, which matches every installed id of
+# that name; the Discord channel plugin is always kept.
+check_plugins() {
+  local bot="$1" kind ids tag value kept="" unkept=""
+  kind="$(jq -r --arg b "$bot" '.[$b] | objects
+    | if has("plugins") then
+        (.plugins | if type == "array" then (if all(.[]; type == "string") then "list" else "bad" end)
+                    elif type == "null" then "absent" else "bad" end)
+      else "absent" end' "$BOTS_FILE" 2>/dev/null)"
+
+  case "$kind" in
+    list) ;;
+    bad)
+      report WARN plugins "${bot}: \"plugins\" is not a list of names, so the bot is not restricted"
+      return
+      ;;
+    *)
+      report PASS plugins "${bot}: no restriction, every installed plugin is kept"
+      return
+      ;;
+  esac
+
+  if ! ids="$(installed_plugin_ids)"; then
+    report WARN plugins "${bot}: the installed plugins cannot be read (${INSTALLED_PLUGINS_FILE}), so the \"plugins\" restriction is not applied"
+    return
+  fi
+
+  # U<TAB><entry as JSON>: nothing installed matches it. K<TAB><n of m>: how many
+  # installed plugins are kept. R<TAB><id>: an installed remember that is not kept.
+  while IFS=$'\t' read -r tag value; do
+    case "$tag" in
+      U) report WARN plugins "${bot}: ${value} matches no installed plugin" ;;
+      K) kept="$value" ;;
+      R) unkept="${unkept:+${unkept}, }${value}" ;;
+    esac
+  done < <(jq -r --arg b "$bot" --argjson ids "$ids" '
+    def name: split("@")[0];
+    def matches($e; $id): $e == $id or (($e | contains("@") | not) and ($id | name) == $e);
+    .[$b].plugins as $p
+    | [$ids[] | . as $id | select($id == "discord@claude-plugins-official" or ($p | any(matches(.; $id))))] as $kept
+    | ($p[] | . as $e | select(($ids | any(matches($e; .))) | not) | "U\t\(@json)"),
+      "K\t\($kept | length) of \($ids | length)",
+      ($ids[] | select(name == "remember" and (. as $id | $kept | any(. == $id) | not)) | "R\t\(.)")
+  ' "$BOTS_FILE" 2>/dev/null)
+
+  kept="keeps ${kept:-0 of 0} installed plugins"
+  if [ -n "$unkept" ]; then
+    kept="${kept}; ${unkept} is installed but not kept, so memory capture is off for this bot"
+  fi
+  report PASS plugins "${bot}: ${kept}"
 }
 
 check_relay() {
@@ -625,6 +718,7 @@ for bot in "${BOTS[@]}"; do
   check_personality "$bot"
   check_lock "$bot"
   check_pin "$bot"
+  check_plugins "$bot"
   if [ "$ONLINE" = "true" ]; then
     check_online "$bot"
   fi

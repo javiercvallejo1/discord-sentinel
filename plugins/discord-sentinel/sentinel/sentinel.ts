@@ -141,6 +141,7 @@ export interface BotState {
   sessionPid?: number  // For status.json
   sessionId?: string  // From this session's pin, for status.json
   newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
+  continuePending?: boolean  // The session was ended for /continue: the other conversation is pinned once it is gone
 }
 
 export function newBotState(config: BotConfig): BotState {
@@ -162,6 +163,7 @@ function resetSessionState(state: BotState) {
   state.limitPrompt = undefined
   state.noticeSent = undefined
   state.newPending = undefined
+  state.continuePending = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -512,12 +514,14 @@ export interface TickInput {
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
   switchRequested: boolean  // The model asked for another project (a file in run/<bot>/switch/)
-  dropped?: Array<{ name: string; why: 'folder' | 'unknown' }>  // Requests dropped while looking, for the owner to be told
+  continueRequested?: boolean  // The model asked for the folder's other conversation (run/<bot>/continue)
+  // Requests dropped while looking, for the owner to be told. `name` is a project, or for 'conversation' the folder.
+  dropped?: Array<{ name: string; why: 'folder' | 'unknown' | 'conversation' }>
   failure?: { type: string; at: number }
   failureHandledAt: number
 }
 
-export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
+export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
 
 export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
@@ -571,8 +575,9 @@ export function decideTick(i: TickInput): TickDecision {
 
   if (i.screenMisses >= 2) return { kill: 'stale-screen' }
   // Both asked for: the conversation is reset as well, which is the more.
-  if (i.sleepRequested && !i.newRequested) return { kill: 'sleep' }
+  if (i.sleepRequested && !i.newRequested && !i.continueRequested) return { kill: 'sleep' }
   if (i.newRequested) return { kill: 'new' }
+  if (i.continueRequested) return { kill: 'continue' }
   if (i.switchRequested) return { kill: 'switch' }
   if (i.screen === 'trust-prompt') return { kill: 'trust-prompt', notify: 'trust_prompt' }
   if (i.screen === 'rate-limit' && i.autoRecoverRateLimit && stuckAtLimit(i)) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
@@ -1415,11 +1420,11 @@ export function buildBotSettings(i: {
     }]
   }
 
-  // Byte for byte the commands bot-hook.sh tells the model to run for /sleep and
-  // /new, so a bot that asks for permissions does not ask for these.
+  // Byte for byte the commands bot-hook.sh tells the model to run for /sleep,
+  // /new and /continue, so a bot that asks for permissions does not ask for these.
   const runDir = runDirFor(i.botName, i.sentinelDir)
   const allow = [
-    ...['sleep', 'new'].map(name => `Bash(touch '${sq(join(runDir, name))}')`),
+    ...['sleep', 'new', 'continue'].map(name => `Bash(touch '${sq(join(runDir, name))}')`),
     ...(i.projectNames ?? []).map(name => `Bash(touch '${sq(join(runDir, 'switch', name))}')`),
   ]
   const settings = { permissions: { allow }, hooks }
@@ -1843,6 +1848,12 @@ function honourNewRequest(botName: string): boolean {
 
 const newRequestExists = (botName: string) => existsSync(join(runDirFor(botName), 'new'))
 
+const continueRequestExists = (botName: string) => existsSync(join(runDirFor(botName), 'continue'))
+
+function removeContinueRequest(botName: string) {
+  try { rmSync(join(runDirFor(botName), 'continue'), { recursive: true, force: true }) } catch {}
+}
+
 const switchDirFor = (botName: string) => join(runDirFor(botName), 'switch')
 
 const warnedSwitchDirs = new Set<string>()
@@ -1903,7 +1914,7 @@ function clearSwitchRequests(botName: string) {
 }
 
 const anyRequestExists = (botName: string) => {
-  if (newRequestExists(botName)) return true
+  if (newRequestExists(botName) || continueRequestExists(botName)) return true
   if (!switchDirUsable(botName)) return false
   try { return readdirSync(switchDirFor(botName)).length > 0 } catch { return false }
 }
@@ -1914,16 +1925,25 @@ export interface Honoured {
   target?: string  // The project a request asked for
   switched?: SwitchResult
   reset?: boolean  // true: the conversation was reset; false: it could not be
+  continued?: ContinueResult
+  removed?: string  // A project no longer configured, left before continuing
 }
 
 /**
  * Carries out the requests a session left in run/<bot>/: first a switch of
- * project, then a new conversation, which applies to the project switched to.
- * Both files are always removed. Synchronous from the first look to the last
- * removal, so that nothing can honour the same request twice.
+ * project, then a new conversation or another one, which applies to the project
+ * switched to. A new conversation wins over another one. All request files are
+ * always removed. Synchronous from the first look to the last removal, so that
+ * nothing can honour the same request twice.
  * Only for a bot with no live session and no launch in progress.
+ * `ended` says what the session was ended for, in case its file is gone.
  */
-function honourRequests(botName: string, config: BotConfig, forceNew = false): Honoured {
+function honourRequests(
+  botName: string,
+  config: BotConfig,
+  ended: { forNew?: boolean; forContinue?: boolean } = {},
+  claudeDir?: string,
+): Honoured {
   const out: Honoured = {}
   const { name: asked, unknown } = pendingSwitch(botName, config)
   if (unknown.length) out.unknown = unknown
@@ -1932,13 +1952,32 @@ function honourRequests(botName: string, config: BotConfig, forceNew = false): H
   } finally {
     clearSwitchRequests(botName)
   }
-  if (forceNew || newRequestExists(botName)) out.reset = honourNewRequest(botName)
+  if (ended.forNew || newRequestExists(botName)) {
+    out.reset = honourNewRequest(botName)
+    removeContinueRequest(botName)
+  } else if (ended.forContinue || continueRequestExists(botName)) {
+    try {
+      // First leave a project that is no longer configured, or its pin would be
+      // the one replaced, and the new one then parked as that project's.
+      const { removed } = settleProject(botName, config)
+      if (removed) out.removed = removed
+      out.continued = continueConversation(botName, config, SENTINEL_DIR, claudeDir)
+    } finally {
+      removeContinueRequest(botName)
+    }
+  }
   return out
+}
+
+/** The message about a /continue: its key in MESSAGES and what it says. */
+function continueNotice(r: ContinueResult): [string, Record<string, string>] {
+  if (r.ok) return ['continue_done', { when: agoText(Date.now() - r.lastUsedAt), path: r.folder }]
+  return [r.reason === 'none' ? 'continue_none' : 'continue_failed', { path: r.folder }]
 }
 
 /** Tells the owner what honourRequests did. One message for a switch that also reset. */
 function announceHonoured(botName: string, state: BotState, honoured: Honoured, io: Pick<MonitorIO, 'notify'>) {
-  const { switched, reset } = honoured
+  const { switched, reset, continued, removed } = honoured
   const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
   for (const name of honoured.unknown ?? []) {
     notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(name), names } })
@@ -1958,6 +1997,11 @@ function announceHonoured(botName: string, state: BotState, honoured: Honoured, 
   }
   // The switch notice already says the next message starts a new conversation.
   if (reset !== undefined && !(switched?.ok && reset)) notifyBot(botName, state, reset ? 'new_done' : 'new_failed', io, { urgent: true })
+  if (removed) notifyBot(botName, state, 'project_removed', io, { urgent: true, vars: { project: removed } })
+  if (continued) {
+    const [key, vars] = continueNotice(continued)
+    notifyBot(botName, state, key, io, { urgent: true, vars })
+  }
 }
 
 /**
@@ -2219,7 +2263,8 @@ export async function spawnSession(
   botName: string,
   config: BotConfig,
   wake?: WakeMessage,
-  options: { installedPluginsPath?: string } = {},  // Where to read the installed plugins from (tests)
+  // Where to read the installed plugins and the saved conversations from (tests)
+  options: { installedPluginsPath?: string; claudeDir?: string } = {},
 ): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
   const permissionMode = normalizePermissionMode(config.permission_mode)
   if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
@@ -2230,7 +2275,7 @@ export async function spawnSession(
     // Requests a session left behind come first, whatever the files say: a switch
     // decides the launch folder and a reset decides the conversation. If a reset
     // cannot be done the launch is still fresh: the owner asked.
-    const honoured = honourRequests(botName, config)
+    const honoured = honourRequests(botName, config, {}, options.claudeDir)
     const newFailed = honoured.reset === false
     const current = settleProject(botName, config)
     const project = current.folder
@@ -2440,6 +2485,7 @@ export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegist
   reply: (data: any, text: string) => Promise<void>
   disconnect: (botName: string, state: BotState) => Promise<void>
   spawn: typeof spawnSession
+  claudeDir?: string  // Where the saved conversations are (tests)
 }
 
 /** A bot a restart would cost a DM: its session is starting, or has not answered. */
@@ -2455,11 +2501,13 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
  * in any case, alone or followed by whitespace and more; `/newer` is not one.
  * Anything else, other /words too, wakes the bot.
  */
-const IDLE_COMMANDS = { '/new': 'new', '/sleep': 'sleep', '/project': 'project', '/projects': 'project' } as const
+const IDLE_COMMANDS = { '/new': 'new', '/continue': 'continue', '/sleep': 'sleep', '/project': 'project', '/projects': 'project' } as const
 
-export function parseIdleCommand(content: string): { name: 'new' | 'sleep' | 'project'; rest: string } | null {
+type IdleCommand = typeof IDLE_COMMANDS[keyof typeof IDLE_COMMANDS]
+
+export function parseIdleCommand(content: string): { name: IdleCommand; rest: string } | null {
   const match = content.trim().match(/^(\/\S+)(?:\s+([\s\S]*))?$/)
-  const name = match && (IDLE_COMMANDS as Record<string, 'new' | 'sleep' | 'project'>)[match[1].toLowerCase()]
+  const name = match && (IDLE_COMMANDS as Record<string, IdleCommand>)[match[1].toLowerCase()]
   return name ? { name, rest: (match![2] ?? '').trim() } : null
 }
 
@@ -2520,6 +2568,12 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     publishStatus()
     return answer(reset ? 'new_done' : 'new_failed')
   }
+  const carryOnElsewhere = () => continueConversation(botName, state.config, SENTINEL_DIR, io.claudeDir)
+  if (command?.name === 'continue' && !command.rest) {
+    const continued = carryOnElsewhere()
+    publishStatus()
+    return answer(...continueNotice(continued))
+  }
 
   // "/project": a list, a refusal or a switch answer at once; "/project <name> text" is a wake in that project.
   let switchTo: string | null = null
@@ -2562,6 +2616,11 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // "/new text" is a wake with `text` on a new conversation. If the conversation
   // cannot be replaced the owner is told, and nothing else happens: no wake, no cooldown.
   if (command?.name === 'new' && !startNewConversation(botName)) return answer('new_failed')
+  // "/continue text" likewise, on the folder's other conversation; with none, or on failure, no wake.
+  if (command?.name === 'continue') {
+    const continued = carryOnElsewhere()
+    if (!continued.ok) return answer(...continueNotice(continued))
+  }
   if (switchTo) {
     const moved = switchProject(botName, switchTo, state.config)
     publishStatus()
@@ -2642,6 +2701,7 @@ export interface ConnectDeps {
   createClient: (botName: string, config: BotConfig) => Client
   isRegistered: (botName: string, state: BotState) => boolean
   notify?: (message: string, viaBot: BotConfig) => Promise<void>  // For what is found on connecting
+  claudeDir?: string  // Where the saved conversations are (tests)
 }
 
 const connectDeps: ConnectDeps = {
@@ -2670,9 +2730,9 @@ export async function connectBot(botName: string, state: BotState, deps: Connect
     notifyBot(botName, state, 'project_removed', { notify: deps.notify ?? notifyOwner }, { urgent: true, vars: { project: settled.removed } })
   }
 
-  // A /new or /project request left by a session that is gone: honoured now, never dropped.
+  // A /new, /continue or /project request left by a session that is gone: honoured now, never dropped.
   if (anyRequestExists(botName)) {
-    announceHonoured(botName, state, honourRequests(botName, state.config), { notify: deps.notify ?? notifyOwner })
+    announceHonoured(botName, state, honourRequests(botName, state.config, {}, deps.claudeDir), { notify: deps.notify ?? notifyOwner })
   }
 
   state.status = 'connecting'
@@ -2757,6 +2817,7 @@ export interface MonitorIO {
   notify: (message: string, viaBot: BotConfig) => Promise<void>
   connect: (botName: string, state: BotState) => Promise<void>
   isRegistered: (botName: string, state: BotState) => boolean  // False once removed from bots.json
+  claudeDir?: string  // Where the saved conversations are (tests)
 }
 
 const monitorIO: MonitorIO = {
@@ -2840,7 +2901,7 @@ async function checkScreen(botName: string, state: BotState, io: MonitorIO): Pro
  * Collect what is known about a bot. Also latches readiness and what was seen on
  * screen, which build up over several ticks.
  */
-function gatherTick(botName: string, state: BotState, sighting: ScreenSighting | undefined): TickInput {
+function gatherTick(botName: string, state: BotState, sighting: ScreenSighting | undefined, claudeDir?: string): TickInput {
   const sessionActive = isSessionActive(botName)
   const runDir = runDirFor(botName)
   // A pin from before this session says nothing about it: its transcript never changes.
@@ -2872,6 +2933,22 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
       log(`[${botName}] Dropped a request to switch to ${asked}: its folder does not exist`)
       dropped.push({ name: asked, why: 'folder' })
     } else switchRequested = true
+  }
+
+  // A /new beats a /continue. Like a switch, one that cannot succeed is dropped and
+  // the session stays; with a switch pending, the folder to look in is not this one.
+  let continueRequested = continueRequestExists(botName)
+  if (continueRequested && newRequestExists(botName)) {
+    removeContinueRequest(botName)
+    continueRequested = false
+  } else if (continueRequested && sessionActive && state.status === 'active' && !switchRequested) {
+    const { folder, found } = findContinuation(botName, state.config, SENTINEL_DIR, claudeDir)
+    if (!found) {
+      removeContinueRequest(botName)
+      state.continuePending = undefined
+      dropped.push({ name: folder, why: 'conversation' })
+      continueRequested = false
+    }
   }
 
   const readyAt = during('ready')
@@ -2944,6 +3021,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     // Any `new` file counts, whatever its age: a request is never lost.
     newRequested: newRequestExists(botName),
     switchRequested,
+    continueRequested,
     ...(dropped.length ? { dropped } : {}),
     failure,
     failureHandledAt: state.failureHandledAt ?? 0,
@@ -2980,12 +3058,12 @@ async function reclaimBot(
   io: MonitorIO,
   notify?: string,
   failure?: { type: string; wakePending: boolean },  // Recorded, and not yet reported
-  newConversation = false,  // The session ended for /new
+  ended: { forNew?: boolean; forContinue?: boolean } = {},  // What the session was ended for
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
-  const honoured = honourRequests(botName, state.config, newConversation)
+  const honoured = honourRequests(botName, state.config, ended, io.claudeDir)
   // The configuration may have changed during the session: an idle bot is always settled.
   const settled = settleProject(botName, state.config)
   resetSessionState(state)
@@ -3063,18 +3141,20 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     const hadWake = !!state.pendingWake
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
-    const input = gatherTick(botName, state, sighting)
+    const input = gatherTick(botName, state, sighting, io.claudeDir)
     for (const drop of input.dropped ?? []) {
       const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
-      if (drop.why === 'folder') {
+      if (drop.why === 'conversation') {
+        notifyBot(botName, state, 'continue_none', io, { urgent: true, vars: { path: drop.name } })
+      } else if (drop.why === 'folder') {
         notifyBot(botName, state, 'project_failed', io, { urgent: true, vars: { project: drop.name, reason: SWITCH_FAILED_REASONS.folder, current: readCurrentProject(botName) } })
       } else {
         notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(drop.name), names } })
       }
     }
-    // A /new or /project request with no session to carry it: the bot is idle, so honour it.
+    // A /new, /continue or /project request with no session to carry it: the bot is idle, so honour it.
     if (state.status === 'idle' && !input.sessionActive && anyRequestExists(botName)) {
-      announceHonoured(botName, state, honourRequests(botName, state.config), io)
+      announceHonoured(botName, state, honourRequests(botName, state.config, {}, io.claudeDir), io)
     }
     const { transition, kill, notify } = decideTick(input)
 
@@ -3090,8 +3170,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       const { failure } = input
       const unreported = failure && failure.at > input.failureHandledAt && state.noticeSent?.failureAt !== failure.at
       if (unreported) state.failureHandledAt = failure.at
-      const newConversation = input.newRequested || !!state.newPending
-      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined, newConversation)
+      const ended = { forNew: input.newRequested || !!state.newPending, forContinue: !!state.continuePending }
+      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined, ended)
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
@@ -3135,8 +3215,9 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || kill === 'new' || kill === 'switch' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || notify) state.pendingWake = undefined
         if (kill === 'new') state.newPending = true
+        if (kill === 'continue') state.continuePending = true
         state.screenMisses = 0
         state.limitPrompt = undefined
         // Without its screen the PID may be anyone's by now: never signal it.

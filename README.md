@@ -187,7 +187,7 @@ Each entry is a full id (`name@marketplace`) or a bare `name`, which matches eve
 What to know before you use it:
 
 - Plugins left out do not load in that bot's sessions, so **their hooks stop running there**. Nothing is uninstalled, and your own sessions are not affected.
-- Discord and `remember` are always kept. Memory is stored per folder, so each project of a bot has its own memory, and bots that share a folder share one.
+- Discord and `remember` are always kept. `remember` stores memory per folder, and git worktrees of one repository share that repository's memory. So each project of a bot has its own memory unless two projects are worktrees of the same repository, and bots that share a folder (or worktrees of one repository) share one.
 - The change applies from the bot's next session, and `/configure` lists the installed plugins to choose from.
 - If the list of installed plugins cannot be read, the bot is not limited at all; the daemon logs it and `/doctor` warns.
 

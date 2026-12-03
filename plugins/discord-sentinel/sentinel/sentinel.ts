@@ -277,6 +277,9 @@ export const MESSAGES: Record<string, string> = {
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
   already_idle: '**{label}** is already asleep. Send any message to wake it.',
   new_failed: '⚠️ **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
+  continue_done: '**{label}** will pick up the conversation last used {when} in `{path}` with your next message. The one it had is kept on disk.',
+  continue_none: '**{label}** found no other conversation in `{path}`. Nothing changed.',
+  continue_failed: '⚠️ **{label}** could not change conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
   project_switched: '**{label}** now works in **{project}** (`{path}`). {conversation}',
   project_list: '**{label}** is working in **{project}** (`{path}`). Projects: {names}. Send **/project <name>** to switch.',
   project_unknown: '**{label}** has no project named **{name}**. Projects: {names}.',
@@ -296,6 +299,16 @@ export const MESSAGES: Record<string, string> = {
 /** The copy for `key`, with each {name} replaced by vars[name]. */
 export function renderMessage(key: string, vars: Record<string, string>): string {
   return (MESSAGES[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name) => vars[name] ?? placeholder)
+}
+
+/** How long ago, for a message: whole minutes, hours or days, rounded down. */
+export function agoText(ms: number): string {
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 1) return 'less than a minute ago'
+  const [count, unit] = minutes < 60 ? [minutes, 'minute']
+    : minutes < 24 * 60 ? [Math.floor(minutes / 60), 'hour']
+    : [Math.floor(minutes / (24 * 60)), 'day']
+  return `${count} ${unit}${count === 1 ? '' : 's'} ago`
 }
 
 // ── Health notifications ───────────────────────────────────────────────────────
@@ -1660,6 +1673,11 @@ export function conversationExpired(transcriptMtime: number, hours: unknown, now
   return limit !== null && now - transcriptMtime > limit * 3_600_000
 }
 
+/** conversationExpired for a pin. One chosen with /continue was chosen on purpose, however old it is. */
+function pinExpired(pin: SessionPin, hours: unknown, now?: number): boolean {
+  return pin.source !== 'continue' && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), hours, now)
+}
+
 /** A bot's new_conversation_after_hours when it is a finite number above zero; null (never) otherwise. */
 function conversationLimit(hours: unknown): number | null {
   // The largest double and above is not a limit (the doctor reads it the same way).
@@ -1697,7 +1715,7 @@ export function conversationState(
     reset: isResetMarker(runDir),
     sameFolder: launch.folder === undefined || sameFolder(pin?.cwd, launch.folder, launch.named),
     namedProject: launch.named,
-    expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), launch.hours, launch.now),
+    expired: !!pin && pinExpired(pin, launch.hours, launch.now),
   })
   return resume.kind === 'pinned' ? 'pinned' : 'new-on-next-message'
 }
@@ -1735,6 +1753,76 @@ export function resetConversation(botName: string, sentinelDir = SENTINEL_DIR) {
     }
     throw err
   }
+}
+
+/**
+ * The conversation /continue would pick up: the most recently used one in the
+ * folder of the bot's current project, other than the pinned one (after a reset
+ * there is none to leave out). Reads only.
+ */
+function findContinuation(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string): {
+  folder: string
+  found?: { sessionId: string; transcriptPath: string; lastUsedAt: number }
+} {
+  const { folder } = resolveProject(botName, config, sentinelDir)
+  const sessions = resolve(projectSessionsDir(folder, claudeDir))
+  const current = readSessionPin(runDirFor(botName, sentinelDir))?.sessionId
+  let names: string[]
+  try { names = readdirSync(sessions) } catch { return { folder } }
+
+  let best: { sessionId: string; transcriptPath: string; lastUsedAt: number } | undefined
+  for (const name of names) {
+    const sessionId = name.slice(0, -'.jsonl'.length)
+    if (!name.endsWith('.jsonl') || !UUID_RE.test(sessionId) || sessionId === current) continue
+    const transcriptPath = join(sessions, name)
+    let info
+    try { info = lstatSync(transcriptPath) } catch { continue }
+    if (!info.isFile() || info.size === 0) continue
+    const lastUsedAt = info.mtimeMs
+    if (!best || lastUsedAt > best.lastUsedAt || (lastUsedAt === best.lastUsedAt && sessionId > best.sessionId)) {
+      best = { sessionId, transcriptPath, lastUsedAt }
+    }
+  }
+  return { folder, found: best }
+}
+
+export type ContinueResult =
+  | { ok: true; sessionId: string; lastUsedAt: number; folder: string }
+  | { ok: false; reason: 'none' | 'files'; folder: string }
+
+/**
+ * Pins the conversation findContinuation names, so the next launch resumes it.
+ * The pin it replaces is kept as session.json.previous, with the same care as in
+ * resetConversation. Only for a bot with no live session.
+ */
+export function continueConversation(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string, now = Date.now()): ContinueResult {
+  const { folder, found } = findContinuation(botName, config, sentinelDir, claudeDir)
+  if (!found) return { ok: false, reason: 'none', folder }
+
+  const runDir = runDirFor(botName, sentinelDir)
+  const pin = join(runDir, 'session.json')
+  const previous = join(runDir, 'session.json.previous')
+  const nextTemp = `${pin}.tmp-${process.pid}`
+  const previousTemp = `${previous}.tmp-${process.pid}`
+  try {
+    ensurePrivateDir(join(sentinelDir, 'run'))
+    ensurePrivateDir(runDir)
+    const next = { session_id: found.sessionId, transcript_path: found.transcriptPath, cwd: folder, source: 'continue', at: new Date(now).toISOString() }
+    writeFileSync(nextTemp, JSON.stringify(next) + '\n', { mode: 0o600 })
+    chmodSync(nextTemp, 0o600)
+    if (existsSync(pin) && !isResetMarker(runDir)) {
+      copyFileSync(pin, previousTemp)
+      renameSync(previousTemp, previous)
+    }
+    renameSync(nextTemp, pin)
+  } catch (err: any) {
+    for (const leftover of [nextTemp, previousTemp]) {
+      try { rmSync(leftover, { force: true }) } catch {}
+    }
+    log(`[${botName}] Could not continue another conversation: ${err.message}`)
+    return { ok: false, reason: 'files', folder }
+  }
+  return { ok: true, sessionId: found.sessionId, lastUsedAt: found.lastUsedAt, folder }
 }
 
 /**
@@ -2192,7 +2280,7 @@ export async function spawnSession(
       projectHasSessions: hasResumableSession(project),
       reset: isResetMarker(runDir),
       sameFolder: sameFolder(pin?.cwd, project, current.named),
-      expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), config.new_conversation_after_hours),
+      expired: !!pin && pinExpired(pin, config.new_conversation_after_hours),
       namedProject: current.named,
     })
     // The pin itself is not resumable now. Moving it aside is what makes the

@@ -15,6 +15,8 @@ import {
   adoptionVerdict,
   applyRegistry,
   adoptSession,
+  agoText,
+  continueConversation,
   buildStatus,
   createStatusPublisher,
   buildBotSettings,
@@ -615,6 +617,14 @@ describe('the pin file: folder, reset marker, conversation state', () => {
       expect(state(4)).toBe('pinned')
       for (const nonsense of [undefined, 0, -1, '2', null]) expect(state(nonsense)).toBe('pinned')
     })
+
+    test('never says it for a conversation chosen with /continue, however old', () => {
+      mkdirSync(folder())
+      saved({ source: 'continue' })
+      const at = new Date(Date.now() - 500 * 3_600_000)
+      utimesSync(transcript(), at, at)
+      expect(state(2)).toBe('pinned')
+    })
   })
 
   describe('resetConversation', () => {
@@ -649,6 +659,132 @@ describe('the pin file: folder, reset marker, conversation state', () => {
       resetConversation('a', dir)
       expect(read('session.json.previous')).toBe(second)
     })
+  })
+})
+
+describe('continueConversation', () => {
+  const [A, B, C] = ['a', 'b', 'c'].map(c => `${c.repeat(8)}-0000-4000-8000-000000000000`)
+  const bot = 'test-cont'
+  let dir: string
+  let claudeDir: string
+  let folder: string
+  const config = () => ({ token: 't', label: 'C', project: folder })
+  const run = () => runDirFor(bot, dir)
+  const pinPath = () => join(run(), 'session.json')
+  const previous = () => join(run(), 'session.json.previous')
+  const transcript = (id: string) => join(projectSessionsDir(folder, claudeDir), `${id}.jsonl`)
+  const NOW = Date.parse('2026-12-01T12:00:00Z')
+  const talk = (name: string, hoursAgo: number, content = '{}\n') => {
+    const path = join(projectSessionsDir(folder, claudeDir), name)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, content)
+    const at = new Date(NOW - hoursAgo * 3_600_000)
+    utimesSync(path, at, at)
+  }
+  const pinTo = (id: string) => {
+    mkdirSync(run(), { recursive: true })
+    writeFileSync(pinPath(), JSON.stringify({ session_id: id, transcript_path: transcript(id), cwd: folder, source: 'startup' }))
+  }
+  const go = () => continueConversation(bot, config(), dir, claudeDir, NOW)
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-continue-'))
+    claudeDir = join(dir, 'claude')
+    folder = join(dir, 'project')
+  })
+  afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+  test('pins the most recently used other conversation, keeping the one it had', () => {
+    talk(`${A}.jsonl`, 1); talk(`${B}.jsonl`, 5); talk(`${C}.jsonl`, 3)
+    pinTo(A)
+    const before = readFileSync(pinPath(), 'utf8')
+    expect(go()).toEqual({ ok: true, sessionId: C, lastUsedAt: NOW - 3 * 3_600_000, folder })
+    expect(JSON.parse(readFileSync(pinPath(), 'utf8'))).toEqual({
+      session_id: C, transcript_path: transcript(C), cwd: folder, source: 'continue', at: '2026-12-01T12:00:00.000Z',
+    })
+    expect(mode(pinPath())).toBe(0o600)
+    expect(readFileSync(previous(), 'utf8')).toBe(before)
+    expect(readdirSync(run()).sort()).toEqual(['session.json', 'session.json.previous'])
+  })
+
+  test('has no current one after a reset, and leaves .previous as it is', () => {
+    talk(`${A}.jsonl`, 1); talk(`${B}.jsonl`, 5)
+    pinTo(A)
+    resetConversation(bot, dir)
+    const kept = readFileSync(previous(), 'utf8')
+    expect(go()).toMatchObject({ ok: true, sessionId: A })
+    expect(readFileSync(previous(), 'utf8')).toBe(kept)
+  })
+
+  test('takes the newest where the bot has no pin file yet', () => {
+    talk(`${A}.jsonl`, 5); talk(`${B}.jsonl`, 1)
+    expect(go()).toMatchObject({ ok: true, sessionId: B })
+    expect(existsSync(previous())).toBe(false)
+  })
+
+  test('breaks a tie by the greater name', () => {
+    talk(`${B}.jsonl`, 2); talk(`${C}.jsonl`, 2); talk(`${A}.jsonl`, 2)
+    expect(go()).toMatchObject({ sessionId: C })
+  })
+
+  test('counts only non-empty regular <uuid>.jsonl files directly in the folder, and writes nothing without one', () => {
+    expect(go()).toEqual({ ok: false, reason: 'none', folder })  // no sessions directory at all
+    talk(`${A}.jsonl`, 9)
+    pinTo(A)
+    const before = readFileSync(pinPath(), 'utf8')
+    talk(`${B}.jsonl`, 1, '')
+    talk('notes.jsonl', 1)
+    talk(`${C}.txt`, 1)
+    talk(join('sub', `${C}.jsonl`), 1)
+    mkdirSync(transcript('dddddddd-0000-4000-8000-000000000000'))
+    symlinkSync(transcript(A), transcript('eeeeeeee-0000-4000-8000-000000000000'))
+    expect(go()).toEqual({ ok: false, reason: 'none', folder })
+    expect(readFileSync(pinPath(), 'utf8')).toBe(before)
+    expect(readdirSync(run())).toEqual(['session.json'])
+  })
+
+  test('looks in the folder of the current project', () => {
+    const work = join(dir, 'work')
+    mkdirSync(join(projectSessionsDir(work, claudeDir)), { recursive: true })
+    writeFileSync(join(projectSessionsDir(work, claudeDir), `${B}.jsonl`), '{}\n')
+    talk(`${A}.jsonl`, 1)
+    mkdirSync(run(), { recursive: true })
+    writeFileSync(join(run(), 'project'), 'work\n')
+    expect(continueConversation(bot, { ...config(), projects: { work } }, dir, claudeDir)).toMatchObject({ sessionId: B, folder: work })
+  })
+
+  test('says the files failed, and changes nothing', () => {
+    talk(`${A}.jsonl`, 1); talk(`${B}.jsonl`, 2)
+    pinTo(A)
+    const before = readFileSync(pinPath(), 'utf8')
+    mkdirSync(join(previous(), 'keep'), { recursive: true })
+    expect(go()).toEqual({ ok: false, reason: 'files', folder })
+    expect(readFileSync(pinPath(), 'utf8')).toBe(before)
+    expect(readdirSync(run()).sort()).toEqual(['session.json', 'session.json.previous'])
+    rmSync(run(), { recursive: true })
+    writeFileSync(run(), 'not a directory')
+    expect(go()).toEqual({ ok: false, reason: 'files', folder })
+  })
+})
+
+describe('the words for /continue', () => {
+  test('are the contract notices', () => {
+    const vars = { label: 'A', path: '/p', when: '2 hours ago' }
+    expect(renderMessage('continue_done', vars))
+      .toBe('**A** will pick up the conversation last used 2 hours ago in `/p` with your next message. The one it had is kept on disk.')
+    expect(renderMessage('continue_none', vars)).toBe('**A** found no other conversation in `/p`. Nothing changed.')
+    expect(renderMessage('continue_failed', vars))
+      .toBe('⚠️ **A** could not change conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.')
+  })
+
+  test('count whole units, rounded down', () => {
+    const s = 1000, m = 60 * s, h = 60 * m, d = 24 * h
+    const cases: Array<[number, string]> = [
+      [-5 * m, 'less than a minute ago'], [0, 'less than a minute ago'], [59 * s + 999, 'less than a minute ago'],
+      [m, '1 minute ago'], [2 * m - 1, '1 minute ago'], [2 * m, '2 minutes ago'], [h - 1, '59 minutes ago'],
+      [h, '1 hour ago'], [2 * h, '2 hours ago'], [d - 1, '23 hours ago'],
+      [d, '1 day ago'], [2 * d - 1, '1 day ago'], [40 * d, '40 days ago'],
+    ]
+    for (const [ms, text] of cases) expect(agoText(ms)).toBe(text)
   })
 })
 
@@ -1273,6 +1409,16 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
         }
         expect(existsSync(previous())).toBe(false)
       }, 60000)
+
+      test('never expires a conversation chosen with /continue', async () => {
+        pinWith({ source: 'continue' })
+        ago(500)
+        const logs = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+        logs.mark()
+        expect((await launchWith(2))?.resume).toBe('pinned')
+        expect(logs.read()).toContain(`[${WAKE_BOT}] Launch: pinned ${UUID.slice(0, 8)}`)
+        expect(existsSync(previous())).toBe(false)
+      }, 20000)
 
       test('gives another reason precedence, and resets nothing for it', async () => {
         pinWith({ cwd: join(dir, 'elsewhere') })

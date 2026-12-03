@@ -126,6 +126,47 @@ describe('plugin manifests', () => {
     for (const needle of ['remember', 'Discord', '[]']) expect(section).toContain(needle)
   })
 
+  // `remember` is required: what gives a bot its memory between conversations.
+  describe('the remember plugin is documented as required', () => {
+    const text = (path: string) => readFileSync(join(PLUGIN_ROOT, path), 'utf8')
+    const id = 'remember@claude-plugins-official'
+
+    test('/install installs it instead of asking', () => {
+      const install = text('commands/install.md')
+      expect(install).toContain(`claude plugin install ${id}`)
+      expect(install).not.toMatch(/optional/i)
+      expect(install).not.toContain('Want me to install it')
+    })
+
+    test('/configure never offers it as a choice', () => {
+      expect(text('commands/configure.md')).toMatch(/Discord channel plugin and `remember` are always kept/)
+    })
+
+    test('/doctor describes the memory check and no longer the not-kept note', () => {
+      const doctor = text('commands/doctor.md')
+      expect(doctor).toMatch(/^\| `memory` \|/m)
+      expect(doctor).not.toContain('not kept')
+      expect(doctor).not.toContain('left out')
+    })
+
+    test('both READMEs list it as required, and the plugins section explains per-folder memory', () => {
+      const root = text('../../README.md')
+      expect(root).toMatch(/memory is stored per folder/i)
+      expect(root).not.toContain('Leaving out `remember`')
+      expect(root).toContain('| `[]` | Only the Discord channel plugin and `remember`. |')
+      expect(root).toContain('context7')
+      expect(root).not.toContain('["remember"')
+      expect(text('README.md')).toContain('remember')
+    })
+
+    test('the changelog says it is required', () => {
+      const changelog = text('../../CHANGELOG.md').split('## [2.0.0]')[0]
+      expect(changelog).toMatch(/`remember`[^\n]*required|required[^\n]*`remember`/)
+      expect(changelog).not.toContain('Leaving out `remember`')
+      expect(changelog).not.toContain('`[]` keeps only Discord')
+    })
+  })
+
   test('/configure offers the plugins and the conversation setting, from doctor --status', () => {
     const configure = readFileSync(join(COMMANDS_DIR, 'configure.md'), 'utf8')
     for (const needle of ['plugins', 'new_conversation_after_hours', 'installed_plugins', 'projects', 'current_project']) {

@@ -1043,6 +1043,14 @@ exit "$FAKE_EXIT"
     nothingAtAll(runPrompt(wrapped(), {}, { path: pathWithoutJq() }))
   })
 
+  test('without curl nothing is printed and one failed lookup is logged', () => {
+    const bin = pathWithoutJq()
+    symlinkSync(Bun.which('jq')!, join(bin, 'jq'))
+    const r = runPrompt(wrapped(), {}, { path: bin })
+    expect(r.stdout).toBe('')
+    expect(r.lines).toEqual([logLine('reply=lookup-failed http=none')])
+  })
+
   for (const [name, env, http] of [
     ['an HTTP 404', { FAKE_HTTP: '404' }, '404'],
     ['an HTTP 429', { FAKE_HTTP: '429' }, '429'],

@@ -12,7 +12,8 @@
 #                  e.g. rate_limit)
 #   prompt         when the incoming Discord message replies to an earlier one,
 #                  looks that one up (Discord REST, with DISCORD_BOT_TOKEN) and
-#                  prints it for the model
+#                  prints it for the model (a second request when the first
+#                  answer leaves the earlier message out)
 #
 # The daemon wires these into each bot session through run/<bot>/settings.json.
 # This script is deployed into the sentinel directory, so it takes that
@@ -282,6 +283,63 @@ stop_failure() {
   hooklog "type=${TYPE} action=record"
 }
 
+# GET one message of a channel: $1 API base, $2 token, $3 channel id, $4 message
+# id. Sets GET_RC (curl), GET_CODE (HTTP status or none) and GET_BODY.
+get_message() {
+  local response
+  GET_RC=0
+  # The token reaches curl in a config line on stdin, never on its command line.
+  # The status follows the body on a line of its own.
+  response="$(printf 'header = "Authorization: Bot %s"\n' "$2" |
+    curl -s --connect-timeout 3 --max-time 6 --config - -w '\n%{http_code}' \
+      "$1/channels/$3/messages/$4" 2>/dev/null)" || GET_RC=$?
+  GET_CODE="${response##*$'\n'}"
+  GET_BODY="${response%$'\n'*}"
+  # curl reports 000 when there was no answer.
+  [[ "$GET_CODE" =~ ^[1-9][0-9][0-9]$ ]] || GET_CODE="none"
+}
+
+# What an answer about the incoming message means. $1 the answer, $2 chat id, $3
+# message id. First line: what to log, or "fetch <id>" when the earlier message
+# has to be asked for by itself. The rest: what to print. The message text stays
+# inside jq and printf '%s'; the shell never reads it as anything else.
+reply_report() {
+  printf '%s' "$1" | jq -rs --arg chat "$2" --arg message "$3" '
+    def digits: type == "string" and test("\\A[0-9]+\\z");
+    if length != 1 or (.[0] | type) != "object" then error("not a message") else .[0] end
+    | "[discord-sentinel] The Discord message with message_id \($message) is a reply to an earlier message" as $head
+    | ((.message_reference | objects) // {}) as $to
+    | if (.referenced_message | type) == "object" then
+        .referenced_message as $ref
+        | if $ref.id | digits | not then error("no id") else . end
+        # The earlier text must not look like the lines around it, so every
+        # line of it is quoted. This order is the one the daemon follows too:
+        # one kind of line break, cut by code points, no trailing breaks.
+        | ($ref.content | if type == "string" then . else "" end
+            | gsub("\r\n"; "\n") | gsub("[\r\u2028\u2029]"; "\n")) as $all
+        | (($all | length) > 4000) as $cut
+        | ($all | .[0:4000] | sub("\n+\\z"; "")
+            | if $cut then . + " … (cut)" else . end
+            | if . == "" then "(no text)" else . end) as $text
+        | ($ref.attachments | if type == "array" then length else 0 end) as $files
+        | "added ref=\($ref.id)",
+          "\($head) in the same chat.",
+          "in reply to: message \($ref.id) from \($ref.author.username? // "unknown")\(if $ref.author.bot? == true then " (you, this bot)" else "" end) sent \($ref.timestamp // "unknown")",
+          (if $files > 0 then "replied-to attachments: \($files) (use download_attachment with chat_id \($chat) and that message id)" else empty end),
+          "replied-to message:",
+          ($text | split("\n")[] | "> " + .),
+          "=== END OF REPLIED-TO MESSAGE ==="
+      elif .type != 19 then "none"
+      # No word about the earlier message at all (null would mean deleted): ask
+      # for it, if the reference names a message of this chat.
+      elif (has("referenced_message") | not) and ($to.message_id | digits)
+        and ($to.channel_id == null or $to.channel_id == $chat) then
+        "fetch \($to.message_id)"
+      else "unavailable", "\($head) that is no longer available."
+      end
+  ' 2>/dev/null
+}
+
 # The Discord plugin passes no reply information, so ask Discord about the message
 # that just came in. Its channel tag is the first line of the prompt; nothing
 # further down is read, since that is the sender's own text.
@@ -295,7 +353,7 @@ reply_context() {
   local token_re='^[^[:space:]"\\]+$'
   local token="${DISCORD_BOT_TOKEN:-}"
   local api="${SENTINEL_DISCORD_API:-https://discord.com/api/v10}"
-  local response rc=0 code body result status
+  local result status ref_id answer
 
   command -v jq >/dev/null 2>&1 || return 0
   first="$(printf '%s' "$INPUT" | jq -r '.prompt | strings | split("\n") | .[0] // empty' 2>/dev/null)"
@@ -310,52 +368,33 @@ reply_context() {
   message_id="${BASH_REMATCH[1]}"
   [[ "$token" =~ $token_re ]] || return 0
 
-  # The token reaches curl in a config line on stdin, never on its command line.
-  # The status follows the body on a line of its own.
-  response="$(printf 'header = "Authorization: Bot %s"\n' "$token" |
-    curl -s --connect-timeout 3 --max-time 6 --config - -w '\n%{http_code}' \
-      "${api}/channels/${chat_id}/messages/${message_id}" 2>/dev/null)" || rc=$?
-  code="${response##*$'\n'}"
-  body="${response%$'\n'*}"
-  # curl reports 000 when there was no answer.
-  [[ "$code" =~ ^[1-9][0-9][0-9]$ ]] || code="none"
-
-  # First line: what to log. The rest: what to print. The message text stays
-  # inside jq and printf '%s'; the shell never reads it as anything else.
+  get_message "$api" "$token" "$chat_id" "$message_id"
   result=""
-  if [ "$rc" -eq 0 ] && [ "$code" = "200" ]; then
-    result="$(printf '%s' "$body" | jq -rs --arg chat "$chat_id" --arg message "$message_id" '
-      if length != 1 or (.[0] | type) != "object" then error("not a message") else .[0] end
-      | "[discord-sentinel] The Discord message with message_id \($message) is a reply to an earlier message" as $head
-      | if (.referenced_message | type) == "object" then
-          .referenced_message as $ref
-          | if ($ref.id | type) != "string" or ($ref.id | test("\\A[0-9]+\\z") | not)
-            then error("no id") else . end
-          # The earlier text must not look like the lines around it, so every
-          # line of it is quoted. This order is the one the daemon follows too:
-          # one kind of line break, cut by code points, no trailing breaks.
-          | ($ref.content | if type == "string" then . else "" end
-              | gsub("\r\n"; "\n") | gsub("[\r\u2028\u2029]"; "\n")) as $all
-          | (($all | length) > 4000) as $cut
-          | ($all | .[0:4000] | sub("\n+\\z"; "")
-              | if $cut then . + " … (cut)" else . end
-              | if . == "" then "(no text)" else . end) as $text
-          | ($ref.attachments | if type == "array" then length else 0 end) as $files
-          | "added ref=\($ref.id)",
-            "\($head) in the same chat.",
-            "in reply to: message \($ref.id) from \($ref.author.username? // "unknown")\(if $ref.author.bot? == true then " (you, this bot)" else "" end) sent \($ref.timestamp // "unknown")",
-            (if $files > 0 then "replied-to attachments: \($files) (use download_attachment with chat_id \($chat) and that message id)" else empty end),
-            "replied-to message:",
-            ($text | split("\n")[] | "> " + .),
-            "=== END OF REPLIED-TO MESSAGE ==="
-        elif .type == 19 then
-          "unavailable", "\($head) that is no longer available."
-        else "none" end
-    ' 2>/dev/null)" || result=""
+  if [ "$GET_RC" -eq 0 ] && [ "$GET_CODE" = "200" ]; then
+    result="$(reply_report "$GET_BODY" "$chat_id" "$message_id")" || result=""
   fi
 
+  # A second request at most: 12 seconds in all, inside the hook's 15.
+  case "$result" in
+    "fetch "*)
+      ref_id="${result#fetch }"
+      get_message "$api" "$token" "$chat_id" "$ref_id"
+      result=""
+      if [ "$GET_RC" -eq 0 ] && [ "$GET_CODE" = "200" ]; then
+        # Read as if the first answer had carried it.
+        answer="$(printf '%s' "$GET_BODY" |
+          jq -cs 'if length == 1 and (.[0] | type) == "object" then {type: 19, referenced_message: .[0]}
+                  else error("not a message") end' 2>/dev/null)" &&
+          result="$(reply_report "$answer" "$chat_id" "$message_id")" || result=""
+      elif [ "$GET_RC" -eq 0 ] && [ "$GET_CODE" = "404" ]; then
+        # The same answer as for a null: reply_report words it.
+        result="$(reply_report '{"type":19}' "$chat_id" "$message_id")" || result=""
+      fi
+      ;;
+  esac
+
   if [ -z "$result" ]; then
-    hooklog "reply=lookup-failed http=${code}"
+    hooklog "reply=lookup-failed http=${GET_CODE}"
     return 0
   fi
   status="${result%%$'\n'*}"

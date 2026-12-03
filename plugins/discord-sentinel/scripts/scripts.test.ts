@@ -906,6 +906,10 @@ describe('bot-hook.sh prompt (reply context)', () => {
   const REPLY_CURL = `#!/bin/bash
 printf '%s\\n' "$*" >>"$FAKE_CURL_LOG.args"
 cat >>"$FAKE_CURL_LOG.stdin"
+# The message replied to, asked for by itself, has its own answer.
+case "$*" in
+  *"/messages/$FAKE_REF") printf '%s\\n%s' "$FAKE_BODY2" "$FAKE_HTTP2"; exit "$FAKE_EXIT2" ;;
+esac
 printf '%s\\n%s' "$FAKE_BODY" "$FAKE_HTTP"
 exit "$FAKE_EXIT"
 `
@@ -919,7 +923,8 @@ exit "$FAKE_EXIT"
       path: opts.path ?? `${fakeBin}:${process.env.PATH ?? ''}`,
       env: {
         SENTINEL_DISCORD_API: API, DISCORD_BOT_TOKEN: TOKEN,
-        FAKE_CURL_LOG: log, FAKE_BODY: reply(), FAKE_HTTP: '200', FAKE_EXIT: '0', ...env,
+        FAKE_CURL_LOG: log, FAKE_BODY: reply(), FAKE_HTTP: '200', FAKE_EXIT: '0',
+        FAKE_REF: REF, FAKE_BODY2: JSON.stringify(target()), FAKE_HTTP2: '200', FAKE_EXIT2: '0', ...env,
       },
     })
     const read = (file: string) => existsSync(file) ? readFileSync(file, 'utf8') : ''
@@ -1037,6 +1042,77 @@ exit "$FAKE_EXIT"
       expect(r.lines).toEqual([logLine('reply=unavailable')])
     })
   }
+
+  // A reply whose answer leaves the earlier message out altogether.
+  const bare = (reference: unknown = { message_id: REF, channel_id: CHAT }, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ id: MSG, type: 19, message_reference: reference, ...extra })
+  const requests = (r: ReturnType<typeof runPrompt>) =>
+    r.args.split('\n').filter(Boolean).map(line => line.split('/messages/')[1])
+  const gone = `[discord-sentinel] The Discord message with message_id ${MSG} is a reply to an earlier message that is no longer available.\n`
+
+  for (const [name, reference] of [
+    ['of this channel', { message_id: REF, channel_id: CHAT }],
+    ['naming no channel', { message_id: REF }],
+  ] as const) {
+    test(`a reply without the earlier message asks for it by its reference ${name}`, () => {
+      const r = runPrompt(wrapped(), {
+        FAKE_BODY: bare(reference),
+        FAKE_BODY2: JSON.stringify(target({ author: { username: 'helper', bot: true }, content: 'a\r\nb', attachments: [{}] })),
+      })
+      expect(r.stdout).toBe(block({ author: 'helper (you, this bot)', attachments: 1, content: 'a\nb' }))
+      expect(r.lines).toEqual([logLine(`reply=added ref=${REF}`)])
+      expect(requests(r)).toEqual([MSG, REF])
+      const [first, second] = r.args.split('\n')
+      expect(second).toBe(first!.replace(`/messages/${MSG}`, `/messages/${REF}`))
+      expect(r.curlStdin).toBe(`header = "Authorization: Bot ${TOKEN}"\n`.repeat(2))
+    })
+  }
+
+  test('a 404 for the earlier message says it is no longer available', () => {
+    const r = runPrompt(wrapped(), { FAKE_BODY: bare(), FAKE_BODY2: '{"message":"Unknown Message"}', FAKE_HTTP2: '404' })
+    expect(r.stdout).toBe(gone)
+    expect(r.lines).toEqual([logLine('reply=unavailable')])
+    expect(requests(r)).toEqual([MSG, REF])
+  })
+
+  for (const [name, env, http] of [
+    ['an HTTP 403', { FAKE_HTTP2: '403' }, '403'],
+    ['a timeout', { FAKE_BODY2: '', FAKE_HTTP2: '000', FAKE_EXIT2: '28' }, 'none'],
+    ['a 404 cut short', { FAKE_HTTP2: '404', FAKE_EXIT2: '28' }, '404'],
+    ['invalid JSON', { FAKE_BODY2: '{' }, '200'],
+    ['a list', { FAKE_BODY2: '[]' }, '200'],
+    ['an object that is no message', { FAKE_BODY2: '{}' }, '200'],
+  ] as const) {
+    test(`${name} for the earlier message prints nothing and logs one failed lookup`, () => {
+      const r = runPrompt(wrapped(), { FAKE_BODY: bare(), ...env })
+      expect(r.stdout).toBe('')
+      expect(r.lines).toEqual([logLine(`reply=lookup-failed http=${http}`)])
+      expect(requests(r)).toEqual([MSG, REF])
+    })
+  }
+
+  for (const [name, body] of [
+    ['an earlier message that is null', bare(undefined, { referenced_message: null })],
+    ['no reference', bare(null)],
+    ['a reference without a message id', bare({ channel_id: CHAT })],
+    ['a reference id that is a path', bare({ message_id: '../../users/@me' })],
+    ['a reference id that ends in a line break', bare({ message_id: `${REF}\n` })],
+    ['a reference to another channel', bare({ message_id: REF, channel_id: '222333444555666777' })],
+  ] as const) {
+    test(`${name} means no second request`, () => {
+      const r = runPrompt(wrapped(), { FAKE_BODY: body })
+      expect(r.stdout).toBe(gone)
+      expect(r.lines).toEqual([logLine('reply=unavailable')])
+      expect(requests(r)).toEqual([MSG])
+    })
+  }
+
+  test('one request is made when the first answer is enough, and none after one that is no reply', () => {
+    expect(requests(runPrompt(wrapped()))).toEqual([MSG])
+    rmSync(join(outer, 'curl.args'))
+    const plain = JSON.stringify({ id: MSG, type: 0, message_reference: { message_id: REF } })
+    expect(requests(runPrompt(wrapped(), { FAKE_BODY: plain }))).toEqual([MSG])
+  })
 
   test('a message that is not a reply prints and logs nothing', () => {
     const r = runPrompt(wrapped(), { FAKE_BODY: JSON.stringify({ id: MSG, type: 0, content: 'the text' }) })

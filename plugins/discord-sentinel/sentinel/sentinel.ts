@@ -1901,6 +1901,17 @@ export interface WakeMessage {
   author: string
   content: string
   attachmentCount: number
+  replyTo?: ReplyContext | 'unavailable'  // Absent when the message is not a reply
+}
+
+/** The earlier message the waking DM replies to. */
+export interface ReplyContext {
+  messageId: string
+  author: string
+  fromBot: boolean
+  ts: string
+  content: string
+  attachmentCount: number
 }
 
 /**
@@ -1909,6 +1920,22 @@ export interface WakeMessage {
  * can be read by other local users with `ps`.
  */
 export const WAKE_PROMPT = '[discord-sentinel] A Discord DM woke you. It arrived before this session connected, so it will not come through the channel again. Its details are in your context between the "=== WAKE MESSAGE ===" markers. Handle it now and answer with the Discord reply tool, then call fetch_messages once for that chat_id to catch anything sent while you were starting.'
+
+const REPLY_CONTENT_MAX = 4000  // Characters (code points, so none is cut in half)
+
+/** What buildWakeFile says about a reply. bot-hook.sh words it the same way for a running session. */
+function replyLines(r: ReplyContext | 'unavailable'): string[] {
+  if (r === 'unavailable') return ['in reply to: an earlier message that is no longer available']
+  const characters = Array.from(r.content)
+  const content = characters.length > REPLY_CONTENT_MAX ? `${characters.slice(0, REPLY_CONTENT_MAX).join('')} … (cut)` : r.content
+  return [
+    `in reply to: message ${r.messageId} from ${r.author}${r.fromBot ? ' (you, this bot)' : ''} sent ${r.ts}`,
+    ...(r.attachmentCount > 0 ? [`replied-to attachments: ${r.attachmentCount} (use download_attachment with this chat_id and that message id)`] : []),
+    'replied-to message:',
+    content || '(no text)',
+    '=== END OF REPLIED-TO MESSAGE ===',
+  ]
+}
 
 /** The content of run/<bot>/wake.txt, which the hook prints once and deletes. */
 export function buildWakeFile(m: WakeMessage): string {
@@ -1920,6 +1947,7 @@ export function buildWakeFile(m: WakeMessage): string {
     `message_id: ${m.messageId}`,
     `from: ${m.author}`,
     `attachments: ${attachments}`,
+    ...(m.replyTo ? replyLines(m.replyTo) : []),
     'message:',
     m.content,
   ].join('\n')
@@ -2295,12 +2323,25 @@ const SPAWN_COOLDOWN_MS = 15_000
 
 /** The waking DM, from the gateway payload: it needs no request that could fail. */
 export function wakeFromPayload(data: any): WakeMessage {
+  const earlier = data.referenced_message
+  // 19 is a reply; one whose target was deleted arrives with referenced_message null.
+  const replyTo: WakeMessage['replyTo'] = typeof earlier?.id === 'string'
+    ? {
+        messageId: earlier.id,
+        author: earlier.author?.username ?? 'unknown',
+        fromBot: earlier.author?.bot === true,
+        ts: earlier.timestamp ?? 'unknown',
+        content: earlier.content ?? '',
+        attachmentCount: earlier.attachments?.length ?? 0,
+      }
+    : data.type === 19 ? 'unavailable' : undefined
   return {
     chatId: data.channel_id,
     messageId: data.id,
     author: data.author.username,
     content: data.content ?? '',
     attachmentCount: data.attachments?.length ?? 0,
+    ...(replyTo ? { replyTo } : {}),
   }
 }
 

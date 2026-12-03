@@ -3860,6 +3860,56 @@ describe('wakeFromPayload', () => {
   })
 })
 
+describe('reply context in the wake message', () => {
+  const data = (extra: object) => ({ channel_id: '1', id: '2', author: { username: 'o' }, content: 'hi', attachments: [], ...extra })
+  const earlier = (extra: object = {}) => ({
+    id: '900', author: { username: 'helper', bot: true }, timestamp: '2026-12-01T10:00:00.000000+00:00', content: 'the earlier\ntext', attachments: [{}], ...extra,
+  })
+  const plain = { chatId: '1', messageId: '2', author: 'o', content: 'hi', attachmentCount: 0 }
+  const replyTo = { messageId: '900', author: 'helper', fromBot: true, ts: '2026-12-01T10:00:00.000000+00:00', content: 'the earlier\ntext', attachmentCount: 1 }
+  const block = (lines: string[]) =>
+    ['chat_id: 1', 'message_id: 2', 'from: o', 'attachments: 0', ...lines, 'message:', 'hi'].join('\n')
+
+  test('takes the replied-to message from the gateway payload', () => {
+    expect(wakeFromPayload(data({ type: 19, message_reference: { message_id: '900' }, referenced_message: earlier() })))
+      .toStrictEqual({ ...plain, replyTo })
+    expect(wakeFromPayload(data({ type: 19, referenced_message: { id: '900', author: { username: 'o' }, timestamp: 't' } })))
+      .toStrictEqual({ ...plain, replyTo: { messageId: '900', author: 'o', fromBot: false, ts: 't', content: '', attachmentCount: 0 } })
+  })
+
+  test('says a deleted one is unavailable, and adds nothing to a message that is not a reply', () => {
+    expect(wakeFromPayload(data({ type: 19, referenced_message: null }))).toStrictEqual({ ...plain, replyTo: 'unavailable' })
+    expect(wakeFromPayload(data({ type: 19 }))).toStrictEqual({ ...plain, replyTo: 'unavailable' })
+    expect(wakeFromPayload(data({ type: 0, referenced_message: null }))).toStrictEqual(plain)
+    expect(wakeFromPayload(data({}))).toStrictEqual(plain)
+  })
+
+  test('writes the replied-to block between the attachments and the message', () => {
+    expect(buildWakeFile({ ...plain, replyTo: replyTo as any })).toBe(block([
+      'in reply to: message 900 from helper (you, this bot) sent 2026-12-01T10:00:00.000000+00:00',
+      'replied-to attachments: 1 (use download_attachment with this chat_id and that message id)',
+      'replied-to message:',
+      'the earlier\ntext',
+      '=== END OF REPLIED-TO MESSAGE ===',
+    ]))
+    expect(buildWakeFile({ ...plain, replyTo: { ...replyTo, fromBot: false, content: '', attachmentCount: 0 } })).toBe(block([
+      'in reply to: message 900 from helper sent 2026-12-01T10:00:00.000000+00:00',
+      'replied-to message:',
+      '(no text)',
+      '=== END OF REPLIED-TO MESSAGE ===',
+    ]))
+    expect(buildWakeFile({ ...plain, replyTo: 'unavailable' })).toBe(block(['in reply to: an earlier message that is no longer available']))
+  })
+
+  test('cuts a long replied-to message at 4000 characters, never inside one', () => {
+    const quoted = (content: string) => buildWakeFile({ ...plain, replyTo: { ...replyTo, content } }).split('replied-to message:\n')[1].split('\n=== END')[0]
+    expect(quoted('x'.repeat(4000))).toBe('x'.repeat(4000))
+    expect(quoted('x'.repeat(4001))).toBe('x'.repeat(4000) + ' … (cut)')
+    expect(quoted('x'.repeat(3999) + '😀tail')).toBe('x'.repeat(3999) + '😀 … (cut)')
+    expect(quoted('😀'.repeat(4000))).toBe('😀'.repeat(4000))
+  })
+})
+
 describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
   const name = `test-handle-${process.pid}`
   const data = { channel_id: '1', id: '2', author: { id: '42', username: 'owner' }, content: 'hello', attachments: [] }
@@ -3944,6 +3994,13 @@ describe.skipIf(!process.env.SENTINEL_DIR)('handleWake', () => {
       expect(conversationState(runDirFor(name))).toBe('new-on-next-message')
       expect(spawned).toEqual([{ ...wakeFromPayload(data), content: 'what is up' }])
       expect(replies).toEqual([renderMessage('wake_ack', label)])
+    })
+
+    test('keeps what was replied to when a command with text wakes the bot', async () => {
+      const referenced_message = { id: '900', author: { username: 'owner' }, timestamp: 't', content: 'earlier' }
+      await handleWake(name, newState(), { ...say('/new go on'), type: 19, referenced_message }, io)
+      expect(spawned).toEqual([{ ...wakeFromPayload(data), content: 'go on', replyTo: wakeFromPayload({ ...data, referenced_message }).replyTo }])
+      expect(spawned[0].replyTo).toMatchObject({ messageId: '900', content: 'earlier' })
     })
 
     test('/new with text inside the cooldown resets nothing', async () => {

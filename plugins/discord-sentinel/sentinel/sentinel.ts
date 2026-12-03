@@ -1390,6 +1390,8 @@ export function buildBotSettings(i: {
     SessionStart: [{ matcher: '', hooks: botHook('session-start') }],
     Stop: [{ hooks: botHook('stop') }],
     StopFailure: FAILURE_TYPES.map(type => ({ matcher: type, hooks: botHook('stop-failure', type) })),
+    // Runs for every message the channel delivers; the script bounds its own lookup well within this.
+    UserPromptSubmit: [{ hooks: [{ ...botHook('prompt')[0], timeout: 15 }] }],
   }
   if (i.approval) {
     // A hook that Claude Code cancels does not block the tool, so the timeout is

@@ -657,7 +657,7 @@ describe('buildBotSettings', () => {
 
   test('wires the session hooks to the deployed hook script, shell-quoted', () => {
     const s = buildBotSettings({ sentinelDir: "/home/o'brien/s", botName: 'agent-1', approval: false })
-    expect(Object.keys(s.hooks)).toEqual(['SessionStart', 'Stop', 'StopFailure'])
+    expect(Object.keys(s.hooks)).toEqual(['SessionStart', 'Stop', 'StopFailure', 'UserPromptSubmit'])
     expect(JSON.stringify(s)).toContain(`'/home/o'\\\\''brien/s/bot-hook.sh' session-start 'agent-1'`)
     expect((s.hooks.StopFailure as any[]).map(e => e.matcher)).toEqual([...FAILURE_TYPES])
   })
@@ -672,6 +672,8 @@ describe('buildBotSettings', () => {
         Stop: [{ hooks: hook("'/s/bot-hook.sh' stop 'agent-1'") }],
         StopFailure: ['rate_limit', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',
           'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown'].map(failure),
+        // Every message the channel delivers: the hook adds what a reply replies to.
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: "'/s/bot-hook.sh' prompt 'agent-1'", timeout: 15 }] }],
         // Explicit: a hook that Claude Code cancels does not block the tool.
         PreToolUse: [{ matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: "'/s/discord-approve.sh'", timeout: 300 }] }],
       },

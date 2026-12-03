@@ -10,6 +10,9 @@
 #                  nothing is left pending
 #   stop-failure   marks the end of a turn and records why it failed ([type],
 #                  e.g. rate_limit)
+#   prompt         when the incoming Discord message replies to an earlier one,
+#                  looks that one up (Discord REST, with DISCORD_BOT_TOKEN) and
+#                  prints it for the model
 #
 # The daemon wires these into each bot session through run/<bot>/settings.json.
 # This script is deployed into the sentinel directory, so it takes that
@@ -33,7 +36,7 @@ valid_bot_name() {
 
 # Nothing may be written before both arguments are known to be good.
 case "$EVENT" in
-  session-start | stop | stop-failure) ;;
+  session-start | stop | stop-failure | prompt) ;;
   *) exit 0 ;;
 esac
 valid_bot_name "$BOT" || exit 0
@@ -45,7 +48,8 @@ RUN_DIR="${SENTINEL_DIR}/run/${BOT}"
 PERSONALITY_FILE="${SENTINEL_DIR}/personalities/${BOT}.md"
 NOW="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
-mkdir -p "$RUN_DIR" 2>/dev/null
+# prompt runs for every message and writes nothing there.
+[ "$EVENT" = "prompt" ] || mkdir -p "$RUN_DIR" 2>/dev/null
 
 # One greppable line per call: <time> hook=<event> bot=<name> <details>
 hooklog() {
@@ -278,7 +282,84 @@ stop_failure() {
   hooklog "type=${TYPE} action=record"
 }
 
+# The Discord plugin passes no reply information, so ask Discord about the message
+# that just came in. Its channel tag is the first line of the prompt; nothing
+# further down is read, since that is the sender's own text.
+reply_context() {
+  local LC_ALL=C
+  local tag first chat_id message_id
+  local chat_re=' chat_id="([0-9]{17,20})"'
+  local message_re=' message_id="([0-9]{17,20})"'
+  # The characters refused here could change the meaning of curl's config line.
+  # Keep identical to discord-approve.sh.
+  local token_re='^[^[:space:]"\\]+$'
+  local token="${DISCORD_BOT_TOKEN:-}"
+  local api="${SENTINEL_DISCORD_API:-https://discord.com/api/v10}"
+  local response rc=0 code body result status
+
+  command -v jq >/dev/null 2>&1 || return 0
+  first="$(printf '%s' "$INPUT" | jq -r '.prompt | strings | split("\n") | .[0] // empty' 2>/dev/null)"
+  tag='<channel source="plugin:discord:discord" '
+  case "$first" in
+    "$tag"*) ;;
+    *) return 0 ;;
+  esac
+  [[ "$first" =~ $chat_re ]] || return 0
+  chat_id="${BASH_REMATCH[1]}"
+  [[ "$first" =~ $message_re ]] || return 0
+  message_id="${BASH_REMATCH[1]}"
+  [[ "$token" =~ $token_re ]] || return 0
+
+  # The token reaches curl in a config line on stdin, never on its command line.
+  # The status follows the body on a line of its own.
+  response="$(printf 'header = "Authorization: Bot %s"\n' "$token" |
+    curl -s --connect-timeout 3 --max-time 6 --config - -w '\n%{http_code}' \
+      "${api}/channels/${chat_id}/messages/${message_id}" 2>/dev/null)" || rc=$?
+  code="${response##*$'\n'}"
+  body="${response%$'\n'*}"
+  # curl reports 000 when there was no answer.
+  [[ "$code" =~ ^[1-9][0-9][0-9]$ ]] || code="none"
+
+  # First line: what to log. The rest: what to print. The message text stays
+  # inside jq and printf '%s'; the shell never reads it as anything else.
+  result=""
+  if [ "$rc" -eq 0 ] && [ "$code" = "200" ]; then
+    result="$(printf '%s' "$body" | jq -rs --arg chat "$chat_id" --arg message "$message_id" '
+      if length != 1 or (.[0] | type) != "object" then error("not a message") else .[0] end
+      | "[discord-sentinel] The Discord message with message_id \($message) is a reply to an earlier message" as $head
+      | if (.referenced_message | type) == "object" then
+          .referenced_message as $ref
+          | if ($ref.id | type) != "string" or ($ref.id | test("\\A[0-9]+\\z") | not)
+            then error("no id") else . end
+          | ($ref.content | if type == "string" then . else "" end) as $text
+          | ($ref.attachments | if type == "array" then length else 0 end) as $files
+          | "added ref=\($ref.id)",
+            "\($head) in the same chat.",
+            "in reply to: message \($ref.id) from \($ref.author.username? // "unknown")\(if $ref.author.bot? == true then " (you, this bot)" else "" end) sent \($ref.timestamp // "unknown")",
+            (if $files > 0 then "replied-to attachments: \($files) (use download_attachment with chat_id \($chat) and that message id)" else empty end),
+            "replied-to message:",
+            (if $text == "" then "(no text)"
+             elif ($text | length) > 4000 then $text[0:4000] + " … (cut)"
+             else $text end),
+            "=== END OF REPLIED-TO MESSAGE ==="
+        elif .type == 19 then
+          "unavailable", "\($head) that is no longer available."
+        else "none" end
+    ' 2>/dev/null)" || result=""
+  fi
+
+  if [ -z "$result" ]; then
+    hooklog "reply=lookup-failed http=${code}"
+    return 0
+  fi
+  status="${result%%$'\n'*}"
+  [ "$status" != "none" ] || return 0
+  printf '%s\n' "${result#*$'\n'}"
+  hooklog "reply=${status}"
+}
+
 case "$EVENT" in
+  prompt) reply_context ;;
   session-start) session_start ;;
   stop) stop ;;
   stop-failure) stop_failure ;;

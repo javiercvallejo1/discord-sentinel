@@ -502,8 +502,12 @@ check_version() {
     report WARN version "no deployed version in ${SENTINEL_DIR}/package.json; run /update"
     return
   fi
-  install_path="$(jq -r --arg id "$PLUGIN_ID" \
-    '.plugins[$id] | max_by(.lastUpdated) | .installPath | strings' "$registry" 2>/dev/null)"
+  install_path=""
+  # Never opened unless it is an ordinary file: a FIFO would block the reader.
+  if [ -f "$registry" ]; then
+    install_path="$(jq -r --arg id "$PLUGIN_ID" \
+      '.plugins[$id] | max_by(.lastUpdated) | .installPath | strings' "$registry" 2>/dev/null)"
+  fi
   installed="$(jq -r '.version | strings' "${install_path}/.claude-plugin/plugin.json" 2>/dev/null)"
   if [ -z "$install_path" ] || [ -z "$installed" ]; then
     report WARN version "daemon v${deployed}; the installed plugin could not be found to compare"
@@ -732,6 +736,8 @@ check_projects() {
 # The installed plugin ids (the keys of installed_plugins.json) as a JSON array.
 # Fails when the file cannot be read as that.
 installed_plugin_ids() {
+  # Never opened unless it is an ordinary file: a FIFO would block the reader.
+  [ -f "$INSTALLED_PLUGINS_FILE" ] || return 1
   jq -ec '.plugins | if type == "object" then keys else empty end' "$INSTALLED_PLUGINS_FILE" 2>/dev/null
 }
 
@@ -739,7 +745,7 @@ installed_plugin_ids() {
 # full id (name@marketplace) or a bare name, which matches every installed id of
 # that name; the Discord channel plugin is always kept.
 check_plugins() {
-  local bot="$1" kind ids tag value kept="" unkept=""
+  local bot="$1" kind ids tag value kept=""
   kind="$(jq -r --arg b "$bot" '.[$b] | objects
     | if has("plugins") then
         (.plugins | if type == "array" then (if all(.[]; type == "string") then "list" else "bad" end)
@@ -764,28 +770,44 @@ check_plugins() {
   fi
 
   # U<TAB><entry as JSON>: nothing installed matches it. K<TAB><n of m>: how many
-  # installed plugins are kept. R<TAB><id>: an installed remember that is not kept.
+  # installed plugins are kept. The channel plugin and remember are always kept.
   while IFS=$'\t' read -r tag value; do
     case "$tag" in
       U) report WARN plugins "${bot}: ${value} matches no installed plugin" ;;
       K) kept="$value" ;;
-      R) unkept="${unkept:+${unkept}, }${value}" ;;
     esac
   done < <(jq -r --arg b "$bot" --argjson ids "$ids" '
     def name: split("@")[0];
     def matches($e; $id): $e == $id or (($e | contains("@") | not) and ($id | name) == $e);
     .[$b].plugins as $p
-    | [$ids[] | . as $id | select($id == "discord@claude-plugins-official" or ($p | any(matches(.; $id))))] as $kept
+    | [$ids[] | . as $id | select($id == "discord@claude-plugins-official" or $id == "remember@claude-plugins-official" or ($p | any(matches(.; $id))))] as $kept
     | ($p[] | . as $e | select(($ids | any(matches($e; .))) | not) | "U\t\(@json)"),
-      "K\t\($kept | length) of \($ids | length)",
-      ($ids[] | select(name == "remember" and (. as $id | $kept | any(. == $id) | not)) | "R\t\(.)")
+      "K\t\($kept | length) of \($ids | length)"
   ' "$BOTS_FILE" 2>/dev/null)
 
-  kept="keeps ${kept:-0 of 0} installed plugins"
-  if [ -n "$unkept" ]; then
-    kept="${kept}; ${unkept} is installed but not kept, so memory capture is off for this bot"
+  report PASS plugins "${bot}: keeps ${kept:-0 of 0} installed plugins"
+}
+
+# The remember plugin is required: it is what lets bots keep memory between
+# conversations. Once per run, not per bot.
+check_memory() {
+  local ids settings="${HOME}/.claude/settings.json"
+  if ! ids="$(installed_plugin_ids)"; then
+    report WARN memory "the installed plugins cannot be read (${INSTALLED_PLUGINS_FILE}), so it cannot be told whether the remember plugin is installed"
+    return
   fi
-  report PASS plugins "${bot}: ${kept}"
+  if ! jq -e 'index("remember@claude-plugins-official")' <<<"$ids" >/dev/null 2>&1; then
+    report FAIL memory "the remember plugin is not installed, so bots keep no memory between conversations. Install it: claude plugin install remember@claude-plugins-official"
+    return
+  fi
+  # A missing, unreadable or invalid settings file, or anything but an ordinary
+  # file, counts as "not turned off".
+  if [ -f "$settings" ] \
+    && jq -e '.enabledPlugins | objects | .["remember@claude-plugins-official"] == false' "$settings" >/dev/null 2>&1; then
+    report FAIL memory "the remember plugin is installed but turned off in ${settings}, so bots keep no memory between conversations. Turn it on: claude plugin enable remember@claude-plugins-official"
+    return
+  fi
+  report PASS memory "the remember plugin is installed and every bot session keeps it"
 }
 
 # new_conversation_after_hours: absent or null means a saved conversation never
@@ -903,6 +925,7 @@ check_deps
 check_service
 check_version
 check_registry
+check_memory
 SCREENS="$(screen -ls 2>/dev/null)"
 for bot in "${BOTS[@]}"; do
   # An entry that is not an object is already reported by the registry check.

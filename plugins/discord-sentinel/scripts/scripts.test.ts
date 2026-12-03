@@ -1670,6 +1670,7 @@ describe('doctor.sh', () => {
   const trust = (...paths: string[]) =>
     put(join(home, '.claude.json'),
       JSON.stringify({ projects: Object.fromEntries(paths.map(p => [p, { hasTrustDialogAccepted: true }])) }))
+  const REMEMBER = 'remember@claude-plugins-official'
   const installedPlugin = (...entries: Array<[version: string, lastUpdated: string]>) => {
     const list = entries.map(([version, lastUpdated]) => {
       const installPath = sibling(`plugin-${version}`)
@@ -1677,7 +1678,7 @@ describe('doctor.sh', () => {
       return { installPath, lastUpdated }
     })
     put(join(home, '.claude', 'plugins', 'installed_plugins.json'),
-      JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list } }))
+      JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list, [REMEMBER]: [{ installPath: sibling('p-remember'), lastUpdated: '2026-12-01T00:00:00Z' }] } }))
   }
   /** installed_plugins.json with these ids besides the plugin itself (none: just that one). */
   const installedIds = (...ids: string[]) => {
@@ -1747,7 +1748,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
-      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'conversation', 'relay', 'logs']) {
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'memory', 'conversation', 'relay', 'logs']) {
         expect([id, r.find('PASS', id).length]).toEqual([id, 1])
       }
       expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
@@ -2128,8 +2129,120 @@ describe('doctor.sh', () => {
       })
     })
 
+    describe('the memory check', () => {
+      const file = () => join(home, '.claude', 'plugins', 'installed_plugins.json')
+      const settings = () => join(home, '.claude', 'settings.json')
+      const memory = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / memory — /.test(l))
+      const INSTALL_TEXT = 'FAIL memory — the remember plugin is not installed, so bots keep no memory between conversations. Install it: claude plugin install remember@claude-plugins-official'
+
+      test('installed and not turned off passes, once, with the fixed text', () => {
+        const r = doctor()
+        expect(memory(r)).toEqual(['PASS memory — the remember plugin is installed and every bot session keeps it'])
+        expect(r.code).toBe(0)
+      })
+
+      test('it is reported once however many bots there are, and with none', () => {
+        writeBots({ 'test-one': { token: TOKEN, project }, 'test-two': { token: TOKEN, project } })
+        expect(memory(doctor())).toHaveLength(1)
+        writeBots({})
+        expect(memory(doctor())).toHaveLength(1)
+      })
+
+      test('not installed fails with the install command, and the run exits 1', () => {
+        installedIds('discord@claude-plugins-official')
+        const r = doctor()
+        expect(memory(r)).toEqual([INSTALL_TEXT])
+        expect(r.code).toBe(1)
+      })
+
+      test('another marketplace\'s remember does not count as installed', () => {
+        installedIds('remember@mkt-a')
+        expect(memory(doctor())).toEqual([INSTALL_TEXT])
+      })
+
+      test('installed but turned off in settings.json fails, naming the file', () => {
+        put(settings(), JSON.stringify({ enabledPlugins: { [REMEMBER]: false } }))
+        const r = doctor()
+        expect(memory(r)).toEqual([`FAIL memory — the remember plugin is installed but turned off in ${settings()}, so bots keep no memory between conversations. Turn it on: claude plugin enable remember@claude-plugins-official`])
+        expect(r.code).toBe(1)
+      })
+
+      for (const [name, content] of [
+        ['true', { enabledPlugins: { [REMEMBER]: true } }],
+        ['another plugin turned off', { enabledPlugins: { 'other@x': false } }],
+        ['no enabledPlugins', {}],
+        ['enabledPlugins a list', { enabledPlugins: [] }],
+        ['the value the string "false"', { enabledPlugins: { [REMEMBER]: 'false' } }],
+        ['the value null', { enabledPlugins: { [REMEMBER]: null } }],
+        ['another marketplace turned off', { enabledPlugins: { 'remember@mkt-a': false } }],
+      ] as const) {
+        test(`settings.json with ${name} is not turned off`, () => {
+          put(settings(), JSON.stringify(content))
+          expect(memory(doctor())).toEqual(['PASS memory — the remember plugin is installed and every bot session keeps it'])
+        })
+      }
+
+      for (const [name, write] of [
+        ['missing', () => {}],
+        ['not JSON', () => put(settings(), '{')],
+        ['a list', () => put(settings(), '[]')],
+        ['empty', () => put(settings(), '')],
+        ['a directory', () => mkdirSync(settings(), { recursive: true })],
+      ] as const) {
+        test(`a ${name} settings.json counts as not turned off`, () => {
+          write()
+          const r = doctor()
+          expect(memory(r)).toEqual(['PASS memory — the remember plugin is installed and every bot session keeps it'])
+          expect(r.code).toBe(0)
+        })
+      }
+
+      test('a settings.json that is a FIFO does not hang the run, and counts as not turned off', () => {
+        mkdirSync(join(home, '.claude'), { recursive: true })
+        Bun.spawnSync(['mkfifo', settings()])
+        try {
+          const r = doctor()
+          expect(r.code).toBe(0)
+          expect(memory(r)).toHaveLength(1)
+        } finally {
+          Bun.spawnSync(['bash', '-c', 'exec 3<>"$1"', 'x', settings()], { timeout: 5000 })
+        }
+      }, 30000)
+
+      for (const [name, write] of [
+        ['missing', () => rmSync(file())],
+        ['not JSON', () => put(file(), '{')],
+        ['without a plugins object', () => put(file(), '{"plugins":[]}')],
+        ['a directory', () => { rmSync(file()); mkdirSync(file(), { recursive: true }) }],
+      ] as const) {
+        test(`an installed plugins file that is ${name} warns, naming the file, and does not fail`, () => {
+          write()
+          put(settings(), JSON.stringify({ enabledPlugins: { [REMEMBER]: false } }))
+          const r = doctor()
+          expect(memory(r)).toEqual([`WARN memory — the installed plugins cannot be read (${file()}), so it cannot be told whether the remember plugin is installed`])
+          expect(r.find('FAIL', 'memory')).toEqual([])
+        })
+      }
+
+      test('an installed plugins file that is a FIFO does not hang the run', () => {
+        rmSync(file())
+        Bun.spawnSync(['mkfifo', file()])
+        try {
+          const r = doctor()
+          expect(memory(r)).toHaveLength(1)
+          expect(memory(r)[0]).toStartWith('WARN memory')
+        } finally {
+          Bun.spawnSync(['bash', '-c', 'exec 3<>"$1"', 'x', file()], { timeout: 5000 })
+        }
+      }, 30000)
+
+      test('--status has no new field', () => {
+        expect(doctor(['--status']).stdout).not.toContain('memory')
+      })
+    })
+
     describe('the plugins check', () => {
-      const INSTALLED = ['discord@claude-plugins-official', 'remember@mkt-a', 'tools@mkt-a', 'tools@mkt-b', 'other@mkt-a']
+      const INSTALLED = ['discord@claude-plugins-official', REMEMBER, 'remember@mkt-a', 'tools@mkt-a', 'tools@mkt-b', 'other@mkt-a']
       const check = (plugins: unknown, installed: string[] | null = INSTALLED) => {
         if (installed) installedIds(...installed)
         else rmSync(join(home, '.claude', 'plugins', 'installed_plugins.json'))
@@ -2178,28 +2291,32 @@ describe('doctor.sh', () => {
         expect(r.find('WARN', 'plugins')).toHaveLength(2)
       })
 
-      test('an empty list keeps only the channel plugin, and says memory capture is off', () => {
+      test('an empty list keeps the channel plugin and remember, and never mentions memory capture being off', () => {
         const r = check([])
-        const note = lines(r).join('\n')
         expect(r.find('WARN', 'plugins')).toEqual([])
-        expect(note).toContain('remember')
-        expect(note).toContain('memory capture is off')
+        expect(lines(r)).toEqual(['PASS plugins — test-one: keeps 2 of 7 installed plugins'])
+        expect(r.stdout).not.toContain('memory capture')
         expect(r.code).toBe(0)
       })
 
-      test('no note when remember is kept, by either form', () => {
-        for (const entry of ['remember', 'remember@mkt-a']) {
-          expect(lines(check([entry])).join('\n')).not.toContain('memory capture')
+      test('remember is counted as kept whatever the list names, and nothing about it is said', () => {
+        for (const entries of [[], ['tools'], ['remember'], ['remember@mkt-a']]) {
+          const text = lines(check(entries)).join('\n')
+          expect(text).not.toContain('memory capture')
+          expect(text).not.toContain('not kept')
         }
+        // list [tools] keeps discord, remember (official) and the two tools
+        expect(lines(check(['tools']))).toEqual(['PASS plugins — test-one: keeps 4 of 7 installed plugins'])
       })
 
-      test('no note when remember is not installed', () => {
-        expect(lines(check([], ['discord@claude-plugins-official', 'tools@mkt-a'])).join('\n')).not.toContain('memory capture')
+      test('another marketplace\'s remember is kept only when the list names it', () => {
+        expect(lines(check([])).join('\n')).toContain('keeps 2 of 7')
+        expect(lines(check(['remember@mkt-a'])).join('\n')).toContain('keeps 3 of 7')
+        expect(lines(check(['remember'])).join('\n')).toContain('keeps 3 of 7')
       })
 
-      test('a note for every installed remember that is not kept', () => {
-        const r = check(['remember@mkt-a'], [...INSTALLED, 'remember@mkt-b'])
-        expect(lines(r).join('\n')).toContain('remember@mkt-b')
+      test('with remember not installed the kept count is only what is installed', () => {
+        expect(lines(check([], ['discord@claude-plugins-official', 'tools@mkt-a'])).join('\n')).toContain('keeps 1 of 3')
       })
 
       for (const [name, value] of [
@@ -2298,7 +2415,7 @@ describe('doctor.sh', () => {
       expect(doctor().find('PASS', 'version')).toHaveLength(1)
     })
 
-    for (const [name, content] of [['the file', null], ['the entry', '{"plugins":{}}'], ['valid JSON', '{']] as const) {
+    for (const [name, content] of [['the file', null], ['the entry', '{"plugins":{"remember@claude-plugins-official":[]}}'], ['valid JSON', '{']] as const) {
       test(`version only warns without ${name}`, () => {
         const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
         if (content === null) rmSync(file)
@@ -2385,7 +2502,7 @@ describe('doctor.sh', () => {
         service: 'unknown',
         daemon: { version: '2.0.0', pid: 123, started_at: expect.any(String), updated_at: expect.any(String) },
         config: { owner_id: '123456789', default_project: project },
-        installed_plugins: ['discord-sentinel@discord-sentinel'],
+        installed_plugins: ['discord-sentinel@discord-sentinel', REMEMBER],
         bots: {
           'test-one': {
             ...settings, auto_recover_rate_limit: false, timeout_hours: 0,
@@ -3068,7 +3185,7 @@ describe('doctor.sh', () => {
       const out = status({ SENTINEL_DIR: sibling('nothing-here') })
       expect(out).toEqual({
         source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {},
-        installed_plugins: ['discord-sentinel@discord-sentinel'],
+        installed_plugins: ['discord-sentinel@discord-sentinel', REMEMBER],
       })
     })
 

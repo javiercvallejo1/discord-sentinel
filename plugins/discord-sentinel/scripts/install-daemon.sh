@@ -10,8 +10,55 @@
 set -euo pipefail
 
 PLUGIN_ROOT="${1:-.}"
-SENTINEL_DIR="${HOME}/.claude/discord-sentinel"
+DEFAULT_SENTINEL_DIR="${HOME}/.claude/discord-sentinel"
+SENTINEL_DIR="${SENTINEL_DIR:-${DEFAULT_SENTINEL_DIR}}"
 OS="$(uname -s)"
+
+# Print $1 as an absolute path with symlinks, "." and ".." resolved. Parts that
+# do not exist yet are kept as written.
+resolve_path() {
+  local path="$1" out="" part
+  local -a parts
+  case "$path" in
+    /*) ;;
+    *) path="${PWD}/${path}" ;;
+  esac
+  IFS=/ read -r -a parts <<<"$path"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      "" | .) ;;
+      ..) out="${out%/*}" ;;
+      *)
+        out="${out}/${part}"
+        if [ -d "$out" ]; then
+          out="$(cd -P "$out" && pwd -P)"
+          out="${out%/}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s\n' "${out:-/}"
+}
+
+# The service units do not pass SENTINEL_DIR, so a service registered for another
+# directory would run its sentinel.ts against the default one and replace the
+# live daemon.
+check_install_dir() {
+  [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ] || return 0
+  if [ "$(resolve_path "$1")" != "$(resolve_path "$2")" ]; then
+    echo "Error: SENTINEL_DIR=$1 is not the default $2, and the service always manages the default directory." >&2
+    echo "Unset SENTINEL_DIR, or set SENTINEL_SKIP_SERVICE=1 to install files only." >&2
+    return 1
+  fi
+}
+
+check_install_dir "$SENTINEL_DIR" "$DEFAULT_SENTINEL_DIR" || exit 1
+if [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ]; then
+  # However it was spelled, the service gets the plain default path.
+  SENTINEL_DIR="$DEFAULT_SENTINEL_DIR"
+else
+  SENTINEL_DIR="$(resolve_path "$SENTINEL_DIR")"
+fi
 
 echo "Installing Discord Sentinel daemon..."
 echo "Detected OS: ${OS}"
@@ -32,38 +79,77 @@ if ! command -v screen &>/dev/null; then
   exit 1
 fi
 
-if ! command -v claude &>/dev/null; then
+if [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ] && ! command -v claude &>/dev/null; then
   echo "Error: claude CLI is required. Install Claude Code from https://claude.ai/code"
   exit 1
 fi
 
 BUN_PATH=$(which bun)
 
+# ── Check the runtime manifest ──────────────────────────────────────────────
+# sentinel/runtime-files.txt lists every deployed file, one per line:
+# source<TAB>deployed name<TAB>octal mode. "#" starts a comment.
+MANIFEST="${PLUGIN_ROOT}/sentinel/runtime-files.txt"
+if [ ! -f "$MANIFEST" ]; then
+  echo "Error: ${MANIFEST} not found. Pass the plugin root: install-daemon.sh <plugin-root>" >&2
+  exit 1
+fi
+
+manifest_entries() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    [[ "$line" =~ ^[[:space:]]*$ ]] || printf '%s\n' "$line"
+  done <"$MANIFEST"
+}
+
+bad_entry() {
+  echo "Error: bad line in ${MANIFEST}: $1" >&2
+  exit 1
+}
+
+# All lines are checked before anything is written.
+while IFS=$'\t' read -r src dst mode extra; do
+  entry="${src} ${dst} ${mode}"
+  if [ -z "$dst" ] || [ -n "$extra" ]; then
+    bad_entry "$entry"
+  fi
+  [[ "$mode" =~ ^[0-7]{3}$ ]] || bad_entry "$entry"
+  case "/${src}/" in
+    //* | */../*) bad_entry "$entry" ;;
+  esac
+  # A deployed name is a plain file name that cannot clobber the owner's data.
+  case "$dst" in
+    */* | . | .. | bots.json | locks | logs | personalities | run) bad_entry "$entry" ;;
+  esac
+  if [ ! -f "${PLUGIN_ROOT}/${src}" ]; then
+    echo "Error: ${src} is listed in runtime-files.txt but missing from ${PLUGIN_ROOT}." >&2
+    exit 1
+  fi
+done < <(manifest_entries)
+
 # ── Create sentinel directory ───────────────────────────────────────────────
-mkdir -p "${SENTINEL_DIR}"/{locks,logs,personalities}
+mkdir -p "${SENTINEL_DIR}"/{locks,logs,personalities,run}
+# bots.json and the spawn wrappers hold bot tokens: keep every directory private.
+chmod 700 "${SENTINEL_DIR}" "${SENTINEL_DIR}"/{locks,logs,personalities,run}
+for log_file in "${SENTINEL_DIR}"/logs/*.log; do
+  if [ -f "$log_file" ]; then
+    chmod 600 "$log_file"
+  fi
+done
 
 # ── Copy sentinel files ─────────────────────────────────────────────────────
-cp "${PLUGIN_ROOT}/sentinel/sentinel.ts" "${SENTINEL_DIR}/sentinel.ts"
-cp "${PLUGIN_ROOT}/sentinel/sentinel-lock.sh" "${SENTINEL_DIR}/sentinel-lock.sh"
-chmod +x "${SENTINEL_DIR}/sentinel-lock.sh"
+while IFS=$'\t' read -r src dst mode; do
+  cp "${PLUGIN_ROOT}/${src}" "${SENTINEL_DIR}/${dst}"
+  chmod "$mode" "${SENTINEL_DIR}/${dst}"
+done < <(manifest_entries)
 
-# Copy package.json for dependencies
-cp "${PLUGIN_ROOT}/package.json" "${SENTINEL_DIR}/package.json"
-
-# Copy approval hook
-cp "${PLUGIN_ROOT}/scripts/discord-approve.sh" "${SENTINEL_DIR}/discord-approve.sh"
-chmod +x "${SENTINEL_DIR}/discord-approve.sh"
-
-# Copy bot management scripts
-cp "${PLUGIN_ROOT}/scripts/add-bot.sh" "${SENTINEL_DIR}/add-bot"
-cp "${PLUGIN_ROOT}/scripts/remove-bot.sh" "${SENTINEL_DIR}/remove-bot"
-cp "${PLUGIN_ROOT}/scripts/uninstall-daemon.sh" "${SENTINEL_DIR}/uninstall"
-cp "${PLUGIN_ROOT}/scripts/session-start-hook.sh" "${SENTINEL_DIR}/session-start-hook.sh"
-chmod +x "${SENTINEL_DIR}/add-bot" "${SENTINEL_DIR}/remove-bot" "${SENTINEL_DIR}/uninstall" "${SENTINEL_DIR}/session-start-hook.sh"
+# Files that earlier versions deployed and nothing uses any more.
+rm -f "${SENTINEL_DIR}/sentinel-lock.sh" "${SENTINEL_DIR}/session-start-hook.sh"
 
 # ── Initialize bots.json if it doesn't exist ────────────────────────────────
 if [ ! -f "${SENTINEL_DIR}/bots.json" ]; then
-  cat > "${SENTINEL_DIR}/bots.json" <<'BOTS'
+  (umask 077 && cat > "${SENTINEL_DIR}/bots.json") <<'BOTS'
 {
   "_config": {
     "owner_id": "",
@@ -71,12 +157,26 @@ if [ ! -f "${SENTINEL_DIR}/bots.json" ]; then
   }
 }
 BOTS
-  echo "Created empty bots.json — configure owner_id after adding your first bot."
+  echo "Created empty bots.json — set owner_id before you DM a bot: without it every DM is ignored."
 fi
+chmod 600 "${SENTINEL_DIR}/bots.json"
 
 # ── Install dependencies ────────────────────────────────────────────────────
-echo "Installing dependencies..."
-cd "${SENTINEL_DIR}" && bun install --silent
+if [ "${SENTINEL_SKIP_DEPS:-}" = "1" ]; then
+  echo "SENTINEL_SKIP_DEPS=1 — not installing dependencies."
+else
+  echo "Installing dependencies..."
+  (cd "${SENTINEL_DIR}" && bun install --silent --frozen-lockfile)
+fi
+
+# SENTINEL_SKIP_SERVICE=1 stops here: files only. Nothing below runs, so the
+# script never calls `claude`, launchctl or systemctl. Used by the tests and for
+# a second, manually started instance (set SENTINEL_DIR as well).
+if [ "${SENTINEL_SKIP_SERVICE:-}" = "1" ]; then
+  echo ""
+  echo "SENTINEL_SKIP_SERVICE=1 — files installed to ${SENTINEL_DIR}; no service registered."
+  exit 0
+fi
 
 # ── Install discord channel plugin ──────────────────────────────────────────
 # The sentinel spawns claude with --channels plugin:discord@claude-plugins-official.
@@ -155,12 +255,6 @@ PLIST
     SERVICE_NAME="claude-discord-sentinel"
     SERVICE_FILE="${SERVICE_DIR}/${SERVICE_NAME}.service"
 
-    # Stop existing service if present
-    if systemctl --user is-active "${SERVICE_NAME}" &>/dev/null; then
-      echo "Stopping existing sentinel service..."
-      systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
-    fi
-
     mkdir -p "${SERVICE_DIR}"
     cat > "${SERVICE_FILE}" <<SERVICE
 [Unit]
@@ -169,6 +263,8 @@ After=network.target
 
 [Service]
 Type=simple
+# Bot sessions run in screen under this unit: a daemon exit must not end them.
+KillMode=process
 ExecStart=${BUN_PATH} ${SENTINEL_DIR}/sentinel.ts
 WorkingDirectory=${SENTINEL_DIR}
 Restart=always
@@ -181,8 +277,17 @@ StandardError=append:${SENTINEL_DIR}/logs/sentinel-stderr.log
 WantedBy=default.target
 SERVICE
 
-    # Reload systemd, enable and start
+    # Load the new unit before stopping a running service: the stop then follows
+    # its KillMode. Under an older unit it would end the bot sessions.
     systemctl --user daemon-reload
+
+    # Stop existing service if present
+    if systemctl --user is-active "${SERVICE_NAME}" &>/dev/null; then
+      echo "Stopping existing sentinel service..."
+      systemctl --user stop "${SERVICE_NAME}" 2>/dev/null || true
+    fi
+
+    # Enable and start
     systemctl --user enable "${SERVICE_NAME}.service"
     systemctl --user start "${SERVICE_NAME}.service"
 

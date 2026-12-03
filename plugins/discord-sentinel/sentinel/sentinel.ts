@@ -33,29 +33,58 @@ import {
   statSync,
   copyFileSync,
   chmodSync,
+  openSync,
+  closeSync,
+  fstatSync,
+  rmSync,
+  renameSync,
 } from 'fs'
-import { execSync } from 'child_process'
+import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { join } from 'path'
+import { join, resolve } from 'path'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
-const SENTINEL_DIR = process.env.SENTINEL_DIR ?? join(homedir(), '.claude', 'discord-sentinel')
+/** SENTINEL_DIR as an absolute path; unset or empty means the default install. */
+export function resolveSentinelDir(value: string | undefined, home = homedir()): string {
+  return value ? resolve(value) : join(home, '.claude', 'discord-sentinel')
+}
+
+const SENTINEL_DIR = resolveSentinelDir(process.env.SENTINEL_DIR)
 const BOTS_FILE = join(SENTINEL_DIR, 'bots.json')
 const LOCKS_DIR = join(SENTINEL_DIR, 'locks')
 const LOGS_DIR = join(SENTINEL_DIR, 'logs')
 const PERSONALITIES_DIR = join(SENTINEL_DIR, 'personalities')
 const CHANNELS_DIR = join(homedir(), '.claude', 'channels')
-const PLUGIN_CACHE_DIR = join(homedir(), '.claude', 'plugins', 'cache', 'discord-sentinel', 'discord-sentinel')
-const SYNCED_VERSION_FILE = join(SENTINEL_DIR, '.synced-version')
+const PLUGINS_DIR = join(homedir(), '.claude', 'plugins')
 
 // Bounded retry on gateway reclaim. The lock monitor ticks every 3s; 10 attempts
 // = 30s of churn before we crash-restart. Long enough to ride out transient
 // races (lock cleanup vs. respawn), short enough to avoid silent zombie loops.
 const MAX_RECLAIM_ATTEMPTS = 10
 
-mkdirSync(LOCKS_DIR, { recursive: true })
-mkdirSync(LOGS_DIR, { recursive: true })
-mkdirSync(PERSONALITIES_DIR, { recursive: true })
+const RUN_DIR = join(SENTINEL_DIR, 'run')
+
+// Importing this module writes nothing: directories are made at start-up, and by
+// the functions that write into them.
+function ensurePrivateDir(path: string) {
+  mkdirSync(path, { recursive: true, mode: 0o700 })
+  chmodSync(path, 0o700)  // `mode` only applies to a directory being created
+}
+
+export function createSentinelDirs() {
+  for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR]) ensurePrivateDir(path)
+}
+
+// Daily logs older than this are deleted at boot and then once a day.
+const LOG_KEEP_DAYS = 30
+const DAY_MS = 24 * 60 * 60 * 1000
+
+// A bot name becomes part of file paths, screen names and shell lines.
+export const BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+
+export function isValidBotName(name: string): boolean {
+  return BOT_NAME_RE.test(name)
+}
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 interface BotConfig {
@@ -63,46 +92,192 @@ interface BotConfig {
   project?: string
   label: string
   approval_channel?: string
-  timeout_hours?: number  // Auto-kill after N hours of inactivity (default: 4)
+  timeout_hours?: number  // Kill the session N hours after it started. Omit or 0 to disable (default)
   auto_recover_rate_limit?: boolean  // Auto-recover when Claude rate-limit prompt blocks the session (default: true)
   model?: string  // Optional: passed to claude --model. Omit to inherit from ~/.claude/settings.json. Examples: "sonnet", "opus", "opusplan", "claude-fable-5"
+  effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
+  permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
+  idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
 }
 
 interface PoolConfig {
   owner_id: string
+  owner_id_malformed?: true  // Set in bots.json, but not as text
   default_project: string
 }
 
-interface BotState {
+export interface BotState {
   config: BotConfig
   client: Client | null
   status: 'idle' | 'active' | 'errored' | 'disconnecting' | 'connecting' | 'spawning'
   retryCount: number
   retryTimer: ReturnType<typeof setTimeout> | null
   lockCheckTimer: ReturnType<typeof setInterval> | null
-  sessionStartedAt?: number  // Timestamp when session was spawned
-  rateLimitTickCount?: number  // Internal counter for throttled rate-limit detection
   reclaimAttempts?: number  // Consecutive failed gateway reclaims; trips a crash-restart at MAX_RECLAIM_ATTEMPTS
-  rateLimitLastNotifyAt?: number  // Last time we notified owner about a rate-limit (cooldown)
+  tickRunning?: boolean  // The monitor tick is async; a new one waits for it
+  failureHandledAt?: number  // mtime of the last failure.json acted on
+  notifiedAt?: Record<string, number>  // Last notification per message key (cooldown)
+  lastWakeAt?: number  // Start of the cooldown after a DM started a session
+  cooldownAnswered?: boolean  // A DM in this cooldown has been answered
+  // About the current session; cleared by resetSessionState.
+  sessionStartedAt?: number  // For a session this daemon launched: just before the launch
+  expectReady?: boolean  // This daemon launched the session with a settings file, so its hooks should report in
+  launchedPinned?: boolean  // That launch used --resume <pinned id>
+  freshRetried?: boolean  // A fresh relaunch was already made for this wake
+  readyAt?: number  // When the session first reported in
+  notReadyNotified?: boolean
+  pendingWake?: WakeMessage  // The waking DM, kept until a turn ends, for at most WAKE_PENDING_MS
+  screenMisses?: number  // Consecutive trustworthy screen listings without this session
+  tickCount?: number  // Throttles the screen checks
+  skippedKills?: number  // Kills in a row put off because screens could not be listed
+  limitPrompt?: { transcriptMtime?: number }  // The last screen check showed the usage-limit prompt
+  noticeSent?: { key: string; failureAt?: number }  // Sent ahead of a kill that had to wait
+  sessionPid?: number  // For status.json
+  sessionId?: string  // From this session's pin, for status.json
+}
+
+export function newBotState(config: BotConfig): BotState {
+  return { config, client: null, status: 'idle', retryCount: 0, retryTimer: null, lockCheckTimer: null }
+}
+
+/** Forget everything about the session that is over, or about to be replaced. */
+function resetSessionState(state: BotState) {
+  state.sessionStartedAt = undefined
+  state.expectReady = false
+  state.launchedPinned = false
+  state.freshRetried = false
+  state.readyAt = undefined
+  state.notReadyNotified = false
+  state.pendingWake = undefined
+  state.screenMisses = 0
+  state.tickCount = 0
+  state.skippedKills = 0
+  state.limitPrompt = undefined
+  state.noticeSent = undefined
+  state.sessionPid = undefined
+  state.sessionId = undefined
+}
+
+/**
+ * Record a session this daemon has just launched. `startedAt` is from before the
+ * launch: the session is ready once its hook touches run/<bot>/ready after that.
+ */
+export function markLaunched(
+  state: BotState,
+  startedAt: number,
+  resume: ResumeMode['kind'],
+  wake?: WakeMessage,
+  freshRetried = false,
+) {
+  resetSessionState(state)
+  state.status = 'active'
+  state.sessionStartedAt = startedAt
+  state.expectReady = true
+  state.launchedPinned = resume === 'pinned'
+  state.freshRetried = freshRetried
+  state.pendingWake = wake
 }
 
 // ── State ──────────────────────────────────────────────────────────────────────
 const bots = new Map<string, BotState>()
-const spawnCooldown = new Map<string, number>()
-let poolConfig: PoolConfig = {
+const DEFAULT_POOL: PoolConfig = {
   owner_id: '',
   default_project: join(homedir(), 'Documents'),
 }
+let poolConfig: PoolConfig = DEFAULT_POOL
 
 // ── Logging ────────────────────────────────────────────────────────────────────
+// Anything shaped like a Discord bot token.
+const TOKEN_SHAPE_RE = /[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/g
+
+/** Replace token-shaped strings, and every known secret, with "[REDACTED]". */
+export function redactSecrets(text: string, knownSecrets: string[] = []): string {
+  // Shape first: a short known secret replaced inside a token would break the
+  // match and leave the rest of that token readable.
+  let out = text.replace(TOKEN_SHAPE_RE, '[REDACTED]')
+  for (const secret of knownSecrets) {
+    if (secret) out = out.split(secret).join('[REDACTED]')
+  }
+  return out
+}
+
 function log(msg: string) {
   const ts = new Date().toISOString()
-  const line = `[${ts}] ${msg}\n`
-  process.stderr.write(line)
+  const tokens = Array.from(bots.values(), s => s.config.token)
+  const line = redactSecrets(`[${ts}] ${msg}\n`, tokens)
+  // Only for someone watching a terminal: the service managers redirect stderr
+  // to a file, which would be a second, unpruned copy of the log.
+  if (process.stderr.isTTY) process.stderr.write(line)
   try {
+    mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 })
     const logFile = join(LOGS_DIR, `sentinel-${ts.slice(0, 10)}.log`)
-    writeFileSync(logFile, line, { flag: 'a' })
+    writeFileSync(logFile, line, { flag: 'a', mode: 0o600 })
   } catch {}
+}
+
+/**
+ * Delete daily logs (sentinel-YYYY-MM-DD.log) dated more than `keepDays` before
+ * `now`. Other files are left alone. Returns the names removed.
+ */
+export function pruneLogs(logsDir: string, now: number, keepDays = LOG_KEEP_DAYS): string[] {
+  let names: string[]
+  try { names = readdirSync(logsDir) } catch { return [] }
+
+  // Compare whole UTC days, so a log dated exactly `keepDays` ago is kept
+  // whatever the time of day.
+  const today = Math.floor(now / DAY_MS)
+  const removed: string[] = []
+  for (const name of names.sort()) {
+    const date = name.match(/^sentinel-(\d{4}-\d{2}-\d{2})\.log$/)?.[1]
+    if (!date) continue
+    if (!(today - Date.parse(`${date}T00:00:00Z`) / DAY_MS > keepDays)) continue
+    try {
+      unlinkSync(join(logsDir, name))
+      removed.push(name)
+    } catch {}
+  }
+  return removed
+}
+
+/** Owner-only access to the logs directory and every log already in it. */
+function restrictLogPermissions() {
+  try { chmodSync(LOGS_DIR, 0o700) } catch {}
+  let names: string[] = []
+  try { names = readdirSync(LOGS_DIR) } catch {}
+  for (const name of names) {
+    if (!name.endsWith('.log')) continue
+    try { chmodSync(join(LOGS_DIR, name), 0o600) } catch {}
+  }
+}
+
+function pruneOldLogs() {
+  const removed = pruneLogs(LOGS_DIR, Date.now())
+  if (removed.length) log(`Pruned ${removed.length} log file(s) older than ${LOG_KEEP_DAYS} days`)
+}
+
+// ── Owner-facing copy ──────────────────────────────────────────────────────────
+export const MESSAGES: Record<string, string> = {
+  wake_ack: "Waking **{label}**… I'll answer your message as soon as I'm up.\n\nSend **/sleep** to end the session.",
+  rate_limit_prompt: "⚠️ **{label}** hit Claude's usage limit and the session was stuck on the limit prompt. I ended it and the bot is idle again. DM it once the limit resets and it resumes the same conversation.",
+  failure_rate_limit: "⚠️ **{label}**: a turn failed because of Claude's usage limit. The session is still up; DM again once the limit resets.",
+  failure_authentication_failed: '⚠️ **{label}**: Claude Code reported an authentication failure. I ended the session; DM the bot again to start one with fresh credentials. If it keeps failing, run `claude` in a terminal and log in.',
+  failure_billing_error: '⚠️ **{label}**: a turn failed with a billing error from Claude. Check your plan or API credits.',
+  failure_model_not_found: '⚠️ **{label}**: the configured model `{model}` was not found. Fix "model" in bots.json; it applies from the next session.',
+  trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
+  not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
+  wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
+  wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
+  failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
+  failure_exited: '⚠️ **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.',
+  failure_account: '⚠️ **{label}**: Claude rejected the account ({type}). I ended the session. Check your Claude account, then DM the bot again.',
+  sync_failed: '⚠️ Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.',
+  reconcile_failed: '⚠️ Discord Sentinel could not reinstall its dependencies. Run /doctor.',
+  sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
+}
+
+/** The copy for `key`, with each {name} replaced by vars[name]. */
+export function renderMessage(key: string, vars: Record<string, string>): string {
+  return (MESSAGES[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name) => vars[name] ?? placeholder)
 }
 
 // ── Health notifications ───────────────────────────────────────────────────────
@@ -114,13 +289,7 @@ function log(msg: string) {
 async function notifyOwner(message: string, viaBot?: BotConfig) {
   if (!poolConfig.owner_id) return
 
-  let token: string | null = null
-  if (viaBot) {
-    token = viaBot.token
-  } else {
-    const { bots: registry } = loadBots()
-    token = Object.values(registry)[0]?.token ?? null
-  }
+  const token = viaBot?.token ?? bots.values().next().value?.config.token
   if (!token) return
 
   try {
@@ -147,22 +316,71 @@ async function notifyOwner(message: string, viaBot?: BotConfig) {
   }
 }
 
-// ── Rate-limit detection + recovery ────────────────────────────────────────────
-// Claude Code's TUI prompts the user with a /rate-limit-options menu when the
-// usage cap is hit. The screen session stays alive but the agent loop is
-// blocked waiting for user input. `screen -X stuff` does not reach the TUI
-// (raw /dev/tty mode), so we can't programmatically dismiss the prompt — but
-// we CAN detect it from the screen's hardcopy output, notify the owner, and
-// kill the stuck session. The lock monitor's existing stale-lock cleanup +
-// gateway reclaim then brings the bot back to idle. The next DM respawns with
-// `--continue`, which preserves the conversation state on disk.
+// ── Screen sessions ────────────────────────────────────────────────────────────
+// `screen -S <name>` matches by prefix. With bots agent-1 and agent-10, a command
+// for "claude-agent-1" lands on agent-10 when agent-1 is not running and is
+// refused as ambiguous when both are. Sessions are therefore looked up by exact
+// name in `screen -ls` and addressed by their full <pid>.<name> id.
+const screenNameFor = (botName: string) => `claude-${botName}`
 
-const RATE_LIMIT_PATTERNS: RegExp[] = [
-  /You've hit your limit/i,
-  /\/rate-limit-options/,
-]
-const RATE_LIMIT_TICK_INTERVAL = 5  // Check every N lock-monitor ticks (~15s at 3s tick)
-const RATE_LIMIT_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Don't notify same bot more than once per 30 min
+export function matchScreenSessions(lsOutput: string, screenName: string): string[] {
+  const ids: string[] = []
+  for (const line of lsOutput.split('\n')) {
+    const m = line.match(/^\s*(\d+)\.(\S+)/)
+    if (m && m[2] === screenName) ids.push(`${m[1]}.${m[2]}`)
+  }
+  return ids
+}
+
+function screenSessions(screenName: string): string[] {
+  let listing = ''
+  try {
+    listing = execFileSync('screen', ['-ls'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch (err: any) {
+    // `screen -ls` exits non-zero on some versions even when it lists sessions.
+    listing = err.stdout?.toString() ?? ''
+  }
+  return matchScreenSessions(listing, screenName)
+}
+
+export function quitScreen(screenName: string) {
+  for (const id of screenSessions(screenName)) {
+    try { execFileSync('screen', ['-S', id, '-X', 'quit'], { timeout: 5000, stdio: 'ignore' }) } catch {}
+  }
+}
+
+/**
+ * Ids (<pid>.<name>) of every screen session, or null when the listing cannot be
+ * trusted: screen timed out, was killed, could not run, or printed no listing.
+ * Only a trusted listing may show that a session is gone.
+ */
+export function listScreenIds(command = 'screen', timeoutMs = 5000): string[] | null {
+  let listing: string
+  try {
+    listing = execFileSync(command, ['-ls'], { encoding: 'utf8', timeout: timeoutMs, stdio: ['ignore', 'pipe', 'ignore'] })
+  } catch (err: any) {
+    // A plain non-zero exit is normal for `screen -ls`; `code` or `signal` is not.
+    if (err.code || err.signal) return null
+    listing = err.stdout?.toString() ?? ''
+  }
+  // The closing line of a complete listing.
+  if (!/No Sockets found|\d+ Sockets? in /.test(listing)) return null
+  return Array.from(listing.matchAll(/^\s*(\d+\.\S+)/gm), m => m[1])
+}
+
+// ── Stuck prompts ──────────────────────────────────────────────────────────────
+// Two Claude Code prompts leave the screen session alive with the agent loop
+// blocked: the workspace-trust question at startup, and the /rate-limit-options
+// menu when the usage cap is hit. `screen -X stuff` does not reliably reach the
+// TUI, and neither is ours to answer, so the daemon detects them in the screen's
+// hardcopy, ends the session and tells the owner. The next DM resumes the
+// conversation from disk.
+
+export type ScreenState = 'rate-limit' | 'trust-prompt' | null
+
+// Every pattern of a prompt must be on screen: a conversation may quote one.
+const TRUST_PROMPT_PATTERNS: RegExp[] = [/Quick safety check/i, /Yes, I trust this folder/i]
+const RATE_LIMIT_PATTERNS: RegExp[] = [/You've hit your limit/i, /\/rate-limit-options/]
 
 /**
  * Strip common ANSI escape sequences from a terminal capture.
@@ -175,105 +393,244 @@ function stripAnsi(s: string): string {
     .replace(/\x1b\][^\x07]*\x07/g, '')
 }
 
+export function classifyScreen(text: string): ScreenState {
+  const cleaned = stripAnsi(text)
+  if (TRUST_PROMPT_PATTERNS.every(rx => rx.test(cleaned))) return 'trust-prompt'
+  if (RATE_LIMIT_PATTERNS.every(rx => rx.test(cleaned))) return 'rate-limit'
+  return null
+}
+
+const CAPTURE_WAIT_MS = 2000  // For screen to write the file; stalls over 600 ms occur under load
+const CAPTURE_POLL_MS = 20
+const CAPTURE_ATTEMPTS = 3
+
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
 /**
- * Capture the current screen of the bot's screen session and check for the
- * Claude rate-limit prompt. Uses `hardcopy` (without `-h`) so we only inspect
- * the visible screen, not the full scrollback. Returns false on any error
- * (screen not available, capture failed, regex no match).
+ * The text of a file `screen -X hardcopy` is writing: the command can return
+ * before screen has. Even a blank screen ends up non-empty, so the file is
+ * complete once it is that and no longer grows. Null when the wait runs out.
  */
-function detectRateLimit(botName: string): boolean {
-  const screenName = `claude-${botName}`
-  const captureFile = join('/tmp', `sentinel-rl-${botName}.txt`)
-  try {
-    execSync(`screen -S '${screenName}' -p 0 -X hardcopy '${captureFile}'`, { timeout: 5000 })
-  } catch {
-    return false
+export async function readWhenComplete(path: string, waitMs = CAPTURE_WAIT_MS): Promise<string | null> {
+  let previous = readFileSync(path, 'utf8')
+  for (let waited = 0; waited < waitMs; waited += CAPTURE_POLL_MS) {
+    await pause(CAPTURE_POLL_MS)
+    const text = readFileSync(path, 'utf8')
+    if (text && text.length === previous.length) return text
+    previous = text
   }
-  let text: string
+  return null
+}
+
+/**
+ * The visible screen of a session (`hardcopy` without `-h`, so no scrollback).
+ * Null when it could not be captured whole, which says nothing about the screen.
+ */
+export async function captureScreen(sessionId: string): Promise<string | null> {
+  const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`)
   try {
-    text = readFileSync(captureFile, 'utf8')
+    ensurePrivateDir(LOCKS_DIR)
+    for (let attempt = 1; ; attempt++) {
+      writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
+      try {
+        execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
+        break
+      } catch (err: any) {
+        // On a loaded machine screen now and then refuses a command. A timeout
+        // is not retried: it has blocked long enough.
+        if (err.code || err.signal || attempt >= CAPTURE_ATTEMPTS) return null
+        await pause(CAPTURE_POLL_MS)
+      }
+    }
+    return await readWhenComplete(captureFile)
   } catch {
-    return false
+    return null
   } finally {
     try { unlinkSync(captureFile) } catch {}
   }
-  const cleaned = stripAnsi(text)
-  return RATE_LIMIT_PATTERNS.every(rx => rx.test(cleaned))
+}
+
+// ── Tick decisions ─────────────────────────────────────────────────────────────
+const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
+const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just after a turn ends
+// Failures a session cannot recover from by trying again.
+const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
+const FATAL_FAILURES = ['authentication_failed', ...ACCOUNT_FAILURES]
+
+/** Everything one monitor tick knows about a bot. Times are epoch milliseconds. */
+export interface TickInput {
+  status: BotState['status']
+  sessionActive: boolean
+  screenMisses: number  // Consecutive trustworthy listings without this bot's screen
+  screen: ScreenState  // 'rate-limit' only once two checks in a row have shown it
+  transcriptStill: boolean  // The transcript time is known and did not change between those checks
+  autoRecoverRateLimit: boolean
+  now: number
+  sessionStartedAt?: number
+  readyAt?: number
+  notReadyNotified: boolean
+  expectReady: boolean  // True only for a session this daemon process launched with a settings file
+  launchedPinned: boolean
+  freshRetried: boolean
+  wakePending: boolean  // The waking DM has had no finished turn yet
+  timeoutHours: number
+  idleTimeoutMinutes: number
+  turnEndedAt?: number
+  stoppedAt?: number
+  transcriptMtime?: number
+  sleepRequested: boolean
+  failure?: { type: string; at: number }
+  failureHandledAt: number
+}
+
+export type KillReason = 'stale-screen' | 'sleep' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
+
+export interface TickDecision {
+  transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
+  kill?: KillReason
+  notify?: string  // A key of MESSAGES
+}
+
+/** The hook gives turn-ended the failure's own time; a later clean turn is newer. */
+function lastTurnFailed(i: Pick<TickInput, 'failure' | 'turnEndedAt'>): boolean {
+  return !!i.failure && (i.turnEndedAt === undefined || i.failure.at >= i.turnEndedAt)
 }
 
 /**
- * Recover from a stuck rate-limit prompt: notify owner via the affected bot's
- * own DM, kill the claude PID, drop the lock, quit the screen session.
- * The lock-monitor's existing reclaim path then brings the bot back to idle
- * gateway mode. Honors a per-bot cooldown to avoid notification storms.
+ * Whether the usage-limit prompt, seen on two checks, is what holds the session.
+ * The words also turn up in conversations, so the turn state has to agree.
  */
-async function recoverFromRateLimit(botName: string, state: BotState) {
-  const now = Date.now()
-  const last = state.rateLimitLastNotifyAt ?? 0
-  if (now - last < RATE_LIMIT_NOTIFY_COOLDOWN_MS) return
-
-  state.rateLimitLastNotifyAt = now
-  log(`[${botName}] Rate-limit prompt detected — notifying owner and recovering`)
-
-  const message =
-    `⚠️ **${state.config.label}** topó con el rate-limit de Claude y la sesión quedó plantada en el menú de opciones.\n\n` +
-    `Liberé el gateway: maté el proceso atascado, el bot vuelve a idle. Cuando el límite se libere y me mandes un DM, ` +
-    `\`--continue\` retoma el contexto previo desde el JSONL.`
-
-  try {
-    await notifyOwner(message, state.config)
-  } catch (err: any) {
-    log(`[${botName}] Rate-limit notify failed: ${err.message}`)
-  }
-
-  // Kill the claude PID
-  try {
-    const content = readFileSync(getLockPath(botName), 'utf8').trim()
-    const pid = parseInt(content, 10)
-    if (!isNaN(pid)) {
-      process.kill(pid, 'SIGTERM')
-      log(`[${botName}] Sent SIGTERM to PID ${pid}`)
-    }
-  } catch {}
-
-  // Drop lock + quit screen — lock monitor's stale-lock path will reclaim gateway on next tick
-  try { unlinkSync(getLockPath(botName)) } catch {}
-  try { execSync(`screen -S 'claude-${botName}' -X quit 2>/dev/null`) } catch {}
+function stuckAtLimit(i: TickInput): boolean {
+  const failed = lastTurnFailed(i)
+  const endedAt = failed ? i.failure!.at : i.turnEndedAt
+  const inProgress = endedAt === undefined ||
+    (i.transcriptMtime !== undefined && i.transcriptMtime > endedAt + IDLE_TRANSCRIPT_SLACK_MS)
+  // A working session is stuck only if it has gone silent. One long silent tool
+  // call with the words on screen can still be taken for that.
+  if (inProgress) return i.transcriptStill
+  // Idle since its last turn: only a turn that hit the limit leaves it stuck.
+  // After a clean turn, or another failure, it is waiting for input.
+  return failed && i.failure!.type === 'rate_limit'
 }
 
-// ── Auto-sync from plugin cache ────────────────────────────────────────────────
-// When the marketplace plugin updates (user pushes to the discord-sentinel repo →
-// Claude Code refreshes the plugin cache), sync the runtime files from the new
-// version into the deployed location and restart the daemon. Without this, the
-// cache stays current but the long-running daemon still runs old code, and the
-// hook scripts/configs drift out of sync — that's how bugs like
-// 'session-start-hook.sh missing first-run setup' or
-// 'plugin.json in wrong location' silently pile up.
-//
-// The check runs every 60s. The daemon stores the last-synced version hash in
-// `.synced-version` (under SENTINEL_DIR). On change, copy files + exit cleanly;
-// launchd/systemd's KeepAlive restarts us with the new code.
+/** The message about a failed turn. */
+function failureKey(type: string): string {
+  const own = `failure_${type}`
+  if (own in MESSAGES) return own
+  return ACCOUNT_FAILURES.includes(type) ? 'failure_account' : 'failure_other'
+}
+
+/** What to do about a bot now. The first matching rule wins. */
+export function decideTick(i: TickInput): TickDecision {
+  if (i.sessionActive && i.status === 'idle') return { transition: 'handoff' }
+
+  if (!i.sessionActive && i.status === 'active') {
+    // Dying soon, before it reported in, is what a failed launch looks like.
+    const justLaunched = i.sessionStartedAt !== undefined && i.now - i.sessionStartedAt < NOT_READY_AFTER_MS
+    const failedLaunch = i.expectReady && !i.readyAt && justLaunched
+    if (failedLaunch && i.launchedPinned && !i.freshRetried) return { transition: 'respawn-fresh' }
+    if (failedLaunch || i.wakePending) return { transition: 'reclaim', notify: 'wake_lost' }
+    return { transition: 'reclaim' }
+  }
+
+  if (!i.sessionActive || i.status !== 'active') return {}
+
+  if (i.screenMisses >= 2) return { kill: 'stale-screen' }
+  if (i.sleepRequested) return { kill: 'sleep' }
+  if (i.screen === 'trust-prompt') return { kill: 'trust-prompt', notify: 'trust_prompt' }
+  if (i.screen === 'rate-limit' && i.autoRecoverRateLimit && stuckAtLimit(i)) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
+
+  if (i.failure && i.failure.at > i.failureHandledAt) {
+    const notify = failureKey(i.failure.type)
+    return FATAL_FAILURES.includes(i.failure.type) ? { notify, kill: 'auth' } : { notify }
+  }
+
+  const { sessionStartedAt: started, stoppedAt } = i
+  if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3_600_000) return { kill: 'timeout' }
+
+  if (
+    i.idleTimeoutMinutes > 0 && stoppedAt && i.transcriptMtime !== undefined &&
+    i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
+    i.now - stoppedAt >= i.idleTimeoutMinutes * 60_000
+  ) return { kill: 'idle' }
+
+  if (i.expectReady && !i.readyAt && started && i.now - started >= NOT_READY_AFTER_MS && !i.notReadyNotified) {
+    return { notify: 'not_ready' }
+  }
+  return {}
+}
+
+// ── Auto-sync from the installed plugin ────────────────────────────────────────
+// Updating the plugin changes Claude Code's copy of it, not the files this daemon
+// and its session hooks run from. At boot and every 60s the daemon compares the
+// two by version:
+//   newer    update: dependencies, a self-check of the new daemon, then the
+//            files, sentinel.ts last; exit
+//   equal    reconcile: restore companion files that are missing or differ
+//   older    skip: a stale snapshot must not downgrade us
+// launchd/systemd's KeepAlive restarts the daemon after an exit.
 
 const PLUGIN_SYNC_INTERVAL_MS = 60_000
+const SYNC_RETRY_AFTER_MS = 60 * 60_000  // After a failure, for the same version
+const INSTALL_TIMEOUT_MS = 120_000
+const SELFCHECK_TIMEOUT_MS = 60_000
+const STAGED_DAEMON = 'sentinel.next.ts'  // The new daemon, until it has passed its check
+const PLUGIN_KEY = 'discord-sentinel@discord-sentinel'
+const DEPENDENCY_FILES = ['package.json', 'bun.lock']  // Deployed names
+const OBSOLETE_FILES = ['sentinel-lock.sh', 'session-start-hook.sh']
+const RESERVED_NAMES = ['.', '..', 'bots.json', 'locks', 'logs', 'personalities', 'run']
 
-// Files the deployed daemon owns, mapped from plugin-cache source path → deployed name.
-const PLUGIN_FILES_TO_SYNC: Array<[string, string, boolean]> = [
-  // [src relative to plugin root, deployed file name, executable]
-  ['sentinel/sentinel.ts',          'sentinel.ts',            false],
-  ['sentinel/sentinel-lock.sh',     'sentinel-lock.sh',       true],
-  ['scripts/discord-approve.sh',    'discord-approve.sh',     true],
-  ['scripts/add-bot.sh',            'add-bot',                true],
-  ['scripts/remove-bot.sh',         'remove-bot',             true],
-  ['scripts/uninstall-daemon.sh',   'uninstall',              true],
-  ['scripts/session-start-hook.sh', 'session-start-hook.sh',  true],
-  ['package.json',                  'package.json',           false],
+export interface RuntimeFile {
+  src: string  // Relative to the plugin root
+  dst: string  // File name in the sentinel directory
+  mode: number
+}
+
+/** For a source without sentinel/runtime-files.txt. */
+export const DEFAULT_RUNTIME_FILES: RuntimeFile[] = [
+  { src: 'sentinel/sentinel.ts',        dst: 'sentinel.ts',        mode: 0o644 },
+  { src: 'sentinel/runtime-files.txt',  dst: 'runtime-files.txt',  mode: 0o644 },
+  { src: 'package.json',                dst: 'package.json',       mode: 0o644 },
+  { src: 'bun.lock',                    dst: 'bun.lock',           mode: 0o644 },
+  { src: 'scripts/bot-hook.sh',         dst: 'bot-hook.sh',        mode: 0o755 },
+  { src: 'scripts/discord-approve.sh',  dst: 'discord-approve.sh', mode: 0o755 },
+  { src: 'scripts/add-bot.sh',          dst: 'add-bot',            mode: 0o755 },
+  { src: 'scripts/remove-bot.sh',       dst: 'remove-bot',         mode: 0o755 },
+  { src: 'scripts/uninstall-daemon.sh', dst: 'uninstall',          mode: 0o755 },
+  { src: 'scripts/doctor.sh',           dst: 'doctor',             mode: 0o755 },
 ]
 
-interface PluginVersion {
-  hash: string
-  path: string
-  mtimeMs: number
-  semver: [number, number, number] | null
+/**
+ * Parse runtime-files.txt: source<TAB>deployed name<TAB>octal mode, "#" starts a
+ * comment. Throws on any line install-daemon.sh would refuse.
+ */
+export function parseRuntimeManifest(text: string): RuntimeFile[] {
+  const files: RuntimeFile[] = []
+  for (const raw of text.split('\n')) {
+    const line = raw.split('#')[0]
+    if (!line.trim()) continue
+    const fields = line.replace(/^\t+|\t+$/g, '').split(/\t+/)
+    const [src, dst, mode] = fields
+    if (
+      fields.length !== 3 || !/^[0-7]{3}$/.test(mode) ||
+      src.startsWith('/') || src.split('/').includes('..') ||
+      dst.includes('/') || RESERVED_NAMES.includes(dst)
+    ) throw new Error(`bad line in runtime-files.txt: ${JSON.stringify(raw)}`)
+    files.push({ src, dst, mode: parseInt(mode, 8) })
+  }
+  return files
+}
+
+/** Where Claude Code says the plugin is installed, from installed_plugins.json. */
+export function pickInstallPath(installedPluginsJson: string, key = PLUGIN_KEY): string | null {
+  try {
+    const entries: any[] = JSON.parse(installedPluginsJson).plugins[key]
+    const updated = (e: any) => Date.parse(e.lastUpdated) || 0
+    const usable = entries.filter(e => typeof e?.installPath === 'string' && e.installPath)
+    return usable.sort((a, b) => updated(b) - updated(a))[0]?.installPath ?? null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -294,181 +651,449 @@ function semverCompare(a: [number, number, number], b: [number, number, number])
   return 0
 }
 
-/**
- * Pick the cache version we should treat as canonical.
- *
- * Selection priority:
- *   1. Higher SemVer (read from .claude-plugin/plugin.json inside each cache
- *      directory) wins.
- *   2. If two directories report the same SemVer, the most recently modified
- *      one wins.
- *   3. Directories without a parseable SemVer rank below any with one. When
- *      none have a SemVer, fall back to mtime so first-run hash-named dirs
- *      still resolve.
- *
- * Why not "latest by mtime"? Claude Code's plugin cache can hold multiple
- * directories for the same plugin name simultaneously — a SemVer-named dir
- * (e.g. `1.0.0/`) and a content-hash-named dir (e.g. `c6851c8783cf/`). The
- * mtime of those can flip on benign cache refreshes, and a stale older
- * snapshot reappearing with a fresh mtime would otherwise downgrade us.
- */
-function findLatestPluginVersion(): PluginVersion | null {
+export function decideSync(sourceVersion: string | null, deployedVersion: string | null): 'update' | 'reconcile' | 'skip' {
+  const source = parseSemver(sourceVersion)
+  if (!source) return 'skip'
+  const deployed = parseSemver(deployedVersion)
+  if (!deployed) return 'update'  // Nothing readable is deployed: repair it
+  const order = semverCompare(source, deployed)
+  return order > 0 ? 'update' : order === 0 ? 'reconcile' : 'skip'
+}
+
+/** The "version" of a package.json or plugin.json; null when it cannot be read. */
+function readVersion(path: string): string | null {
   try {
-    const entries = readdirSync(PLUGIN_CACHE_DIR)
-    let best: PluginVersion | null = null
-    for (const name of entries) {
-      const p = join(PLUGIN_CACHE_DIR, name)
+    const version = JSON.parse(readFileSync(path, 'utf8')).version
+    return typeof version === 'string' ? version : null
+  } catch {
+    return null
+  }
+}
+
+const pluginManifest = (root: string) => join(root, '.claude-plugin', 'plugin.json')
+
+/**
+ * The directory in the plugin cache with the highest version, the newest among
+ * equals. The cache can keep older snapshots beside the current one, and their
+ * mtimes move on benign refreshes, so mtime alone would downgrade us.
+ */
+function findCachedPlugin(cacheDir: string): string | null {
+  let best: { path: string; semver: [number, number, number]; mtimeMs: number } | null = null
+  let names: string[]
+  try { names = readdirSync(cacheDir) } catch { return null }
+  for (const name of names) {
+    const path = join(cacheDir, name)
+    const semver = parseSemver(readVersion(pluginManifest(path)))
+    const mtimeMs = mtimeOf(path)
+    if (!semver || mtimeMs === undefined) continue
+    const order = best ? semverCompare(semver, best.semver) : 1
+    if (order > 0 || (order === 0 && mtimeMs > best!.mtimeMs)) best = { path, semver, mtimeMs }
+  }
+  return best?.path ?? null
+}
+
+/** The plugin to sync from: the installed one, else the best one in the cache. */
+function findSyncSource(pluginsDir: string): string | null {
+  let installed: string | null = null
+  try { installed = pickInstallPath(readFileSync(join(pluginsDir, 'installed_plugins.json'), 'utf8')) } catch {}
+  if (installed && existsSync(pluginManifest(installed))) return installed
+  return findCachedPlugin(join(pluginsDir, 'cache', 'discord-sentinel', 'discord-sentinel'))
+}
+
+/** What a source deploys. Its own manifest must be complete. */
+function runtimeFilesOf(sourceRoot: string): RuntimeFile[] {
+  const manifest = join(sourceRoot, 'sentinel', 'runtime-files.txt')
+  if (existsSync(manifest)) return parseRuntimeManifest(readFileSync(manifest, 'utf8'))
+  return DEFAULT_RUNTIME_FILES.filter(f => existsSync(join(sourceRoot, f.src)))
+}
+
+function differs(from: string, to: string): boolean {
+  const wanted = readFileSync(from)
+  try { return !wanted.equals(readFileSync(to)) } catch { return true }
+}
+
+/**
+ * Copy the files that are missing from destDir or differ, and fix their modes.
+ * Writes nothing if any source file is missing. Each file is replaced in one
+ * step, since sessions may be running the hooks meanwhile.
+ */
+export function reconcileRuntimeFiles(
+  sourceRoot: string,
+  destDir: string,
+  files: RuntimeFile[],
+  opts: { skip?: string[] } = {},
+): { copied: string[]; depsChanged: boolean } {
+  for (const f of files) {
+    if (!existsSync(join(sourceRoot, f.src))) throw new Error(`${f.src} is missing from ${sourceRoot}`)
+  }
+  const copied: string[] = []
+  for (const f of files) {
+    if (opts.skip?.includes(f.dst)) continue
+    const from = join(sourceRoot, f.src)
+    const to = join(destDir, f.dst)
+    if (differs(from, to)) {
+      const temp = `${to}.tmp-${process.pid}`
+      copyFileSync(from, temp)
+      chmodSync(temp, f.mode)
+      renameSync(temp, to)
+      copied.push(f.dst)
+    } else if ((statSync(to).mode & 0o777) !== f.mode) {
+      chmodSync(to, f.mode)
+    }
+  }
+  return { copied, depsChanged: copied.some(name => DEPENDENCY_FILES.includes(name)) }
+}
+
+export function removeObsoleteFiles(destDir: string) {
+  for (const name of OBSOLETE_FILES) {
+    try { rmSync(join(destDir, name), { force: true }) } catch {}
+  }
+}
+
+/** What the sync remembers between checks. */
+export interface SyncState {
+  busy: boolean
+  restarting: boolean  // A restart is due
+  restarted: boolean  // ...and has been asked for
+  postponed: boolean  // The wait for it has been logged
+  notice?: string  // To send when the restart happens
+  failedAt: Map<string, number>  // Source version → time of its last failure
+  loggedSkips: Set<string>
+}
+
+export function createSyncState(): SyncState {
+  return { busy: false, restarting: false, restarted: false, postponed: false, failedAt: new Map(), loggedSkips: new Set() }
+}
+
+export interface SyncOptions {
+  destDir: string
+  pluginsDir: string  // ~/.claude/plugins
+  state: SyncState
+  now: () => number
+  install: (cwd: string) => Promise<void>
+  notify: (message: string) => Promise<void>
+  selfCheck: (cwd: string, file: string) => Promise<void>  // Rejects if the daemon in `file` cannot start
+  wakingBot: () => string | undefined  // A bot a restart would cost a DM, if any
+  holdRestart?: boolean  // Leave a due restart for a later check
+  restart: () => void
+}
+
+/**
+ * Copy the source's package.json and bun.lock and install them. Returns the way
+ * to give the new version up, which puts both files back, or null if the install
+ * failed and it already has been. `failure` is the message that then goes out.
+ *
+ * .update-pending marks the work as unfinished. Once package.json names the new
+ * version, only the marker shows that an interrupted sync still has files to
+ * copy, so the caller removes it after the last one.
+ */
+async function installSourceDependencies(
+  o: SyncOptions,
+  source: string,
+  files: RuntimeFile[],
+  version: string,
+  failure: 'sync_failed' | 'reconcile_failed',
+): Promise<((reason: string, reinstall?: boolean) => Promise<void>) | null> {
+  const marker = join(o.destDir, '.update-pending')
+  const resuming = existsSync(marker)
+  const deps = files.filter(f => DEPENDENCY_FILES.includes(f.dst))
+  const previous = deps.map(f => {
+    const path = join(o.destDir, f.dst)
+    try { return { path, content: readFileSync(path) } } catch { return { path, content: null } }
+  })
+
+  const giveUp = async (reason: string, reinstall = false) => {
+    log(`Auto-sync: v${version} not installed: ${reason}`)
+    o.state.failedAt.set(version, o.now())
+    for (const { path, content } of previous) {
+      if (content) writeFileSync(path, content)
+      else rmSync(path, { force: true })
+    }
+    // When resuming, the files restored above are already the new ones.
+    if (!resuming) rmSync(marker, { force: true })
+    // node_modules has to match the daemon that keeps running.
+    if (reinstall) {
       try {
-        const stat = statSync(p)
-        if (!stat.isDirectory()) continue
-        const semver = parseSemver(readPluginVersionFromManifest(p))
-        const candidate: PluginVersion = { hash: name, path: p, mtimeMs: stat.mtimeMs, semver }
-        if (!best) {
-          best = candidate
-          continue
-        }
-        // SemVer ranks above mtime. Either or both can be null.
-        if (candidate.semver && best.semver) {
-          const cmp = semverCompare(candidate.semver, best.semver)
-          if (cmp > 0 || (cmp === 0 && candidate.mtimeMs > best.mtimeMs)) best = candidate
-        } else if (candidate.semver && !best.semver) {
-          best = candidate
-        } else if (!candidate.semver && !best.semver) {
-          if (candidate.mtimeMs > best.mtimeMs) best = candidate
-        }
-        // (candidate.semver null, best.semver non-null) → keep best.
-      } catch {}
+        await o.install(o.destDir)
+      } catch (err: any) {
+        log(`Auto-sync: reinstalling the previous dependencies failed: ${err.message}`)
+      }
     }
-    return best
-  } catch {
-    return null
+    await o.notify(renderMessage(failure, { version }))
   }
-}
 
-function readSyncedVersion(): string | null {
+  writeFileSync(marker, `${version}\n`, { mode: 0o600 })
   try {
-    return readFileSync(SYNCED_VERSION_FILE, 'utf8').trim() || null
-  } catch {
+    reconcileRuntimeFiles(source, o.destDir, deps)
+    await o.install(o.destDir)
+    return giveUp
+  } catch (err: any) {
+    await giveUp(`installing dependencies failed: ${err.message}`)
     return null
   }
 }
 
 /**
- * Read the plugin's SemVer from .claude-plugin/plugin.json inside a cache
- * version directory. Returns null on any error so callers can fall back to
- * the hash-based label.
+ * Announce and ask for the restart that is due, unless a bot is in the middle of
+ * waking: then a later check does it.
  */
-function readPluginVersionFromManifest(pluginPath: string): string | null {
-  try {
-    const raw = readFileSync(join(pluginPath, '.claude-plugin', 'plugin.json'), 'utf8')
-    const manifest = JSON.parse(raw) as { version?: string }
-    return manifest.version ?? null
-  } catch {
-    return null
+async function restartWhenQuiet(o: SyncOptions) {
+  if (o.state.restarted || o.holdRestart) return
+  const postpone = (bot: string) => {
+    if (!o.state.postponed) log(`Auto-sync: restart waiting for ${bot} to finish waking`)
+    o.state.postponed = true
   }
-}
+  const waking = o.wakingBot()
+  if (waking) return postpone(waking)
 
-/**
- * Read the SemVer from a package.json — used to discover the deployed runtime's
- * version, which we sync from the plugin's package.json (it's in
- * PLUGIN_FILES_TO_SYNC) but don't bring `.claude-plugin/plugin.json` for.
- */
-function readPackageJsonVersion(dir: string): string | null {
-  try {
-    const raw = readFileSync(join(dir, 'package.json'), 'utf8')
-    const pkg = JSON.parse(raw) as { version?: string }
-    return pkg.version ?? null
-  } catch {
-    return null
+  o.state.restarted = true
+  const { notice } = o.state
+  if (notice) {
+    o.state.notice = undefined
+    await o.notify(notice).catch(err => log(`Auto-sync: notification failed: ${err.message}`))
+    const arrived = o.wakingBot()  // A DM may have come in meanwhile
+    if (arrived) {
+      o.state.restarted = false
+      return postpone(arrived)
+    }
   }
+  o.restart()
 }
 
-function writeSyncedVersion(hash: string) {
-  try { writeFileSync(SYNCED_VERSION_FILE, hash + '\n') } catch {}
-}
+async function syncOnce(o: SyncOptions, source: string, version: string) {
+  const marker = join(o.destDir, '.update-pending')
+  let action = decideSync(version, readVersion(join(o.destDir, 'package.json')))
+  if (action === 'reconcile' && existsSync(marker)) action = 'update'
 
-/**
- * Compare deployed sync version to the latest in the plugin cache. If newer,
- * copy the runtime files into SENTINEL_DIR, notify the owner, and exit so
- * launchd/systemd auto-restarts us with the new code.
- *
- * On the very first run after this feature is added, we record the current
- * cache version as the baseline and DON'T trigger an update — otherwise every
- * existing install would do a no-op self-restart on first boot.
- */
-async function checkPluginUpdate(): Promise<void> {
-  const latest = findLatestPluginVersion()
-  if (!latest) return
+  const skip = (why: string) => {
+    if (!o.state.loggedSkips.has(version)) log(`Auto-sync skipped: ${why}`)
+    o.state.loggedSkips.add(version)
+  }
+  if (action === 'skip') return skip(`plugin v${version} is older than the deployed version`)
 
-  const synced = readSyncedVersion()
+  const files = runtimeFilesOf(source)
+  const packaged = files.find(f => f.dst === 'package.json')
+  if (packaged && readVersion(join(source, packaged.src)) !== version) {
+    return skip(`plugin v${version} has a package.json with another version`)
+  }
+  const restart = async () => {
+    rmSync(marker, { force: true })
+    o.state.restarting = true
+    await restartWhenQuiet(o)
+  }
 
-  const latestVersion = readPluginVersionFromManifest(latest.path) ?? latest.hash.slice(0, 12)
-
-  if (!synced) {
-    // First run after auto-sync was enabled — record baseline, no restart.
-    writeSyncedVersion(latest.hash)
-    log(`Auto-sync baseline recorded: v${latestVersion} (cache=${latest.hash.slice(0, 12)})`)
+  if (action === 'reconcile') {
+    const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
+    if (copied.length) log(`Auto-sync: restored ${copied.join(', ')} from plugin v${version}`)
+    const stale = files.some(f => DEPENDENCY_FILES.includes(f.dst) && differs(join(source, f.src), join(o.destDir, f.dst)))
+    if (stale && await installSourceDependencies(o, source, files, version, 'reconcile_failed')) {
+      log(`Auto-sync: dependencies updated for v${version}. Restart due`)
+      await restart()
+    }
     return
   }
 
-  if (synced === latest.hash) return
-
-  // Downgrade guard: refuse to sync a strictly lower SemVer than what's already
-  // deployed. The cache can hold multiple snapshots of the same plugin (e.g. a
-  // SemVer-named `1.0.0/` next to a hash-named `c685…/`); if the candidate's
-  // SemVer reads lower than the deployed `package.json`'s version we treat it
-  // as a stale snapshot, not an update.
-  const deployedSemver = parseSemver(
-    readPluginVersionFromManifest(SENTINEL_DIR) ?? readPackageJsonVersion(SENTINEL_DIR)
-  )
-  if (latest.semver && deployedSemver && semverCompare(latest.semver, deployedSemver) < 0) {
-    log(
-      `Auto-sync skipped: cache v${latestVersion} is lower than deployed v` +
-      `${deployedSemver.join('.')} — treating as stale snapshot.`
-    )
-    return
+  if (!packaged || !files.some(f => f.dst === 'sentinel.ts')) {
+    throw new Error('the source does not deploy sentinel.ts and package.json')
   }
+  // Everything is checked before the first write.
+  const missing = files.find(f => !existsSync(join(source, f.src)))
+  if (missing) throw new Error(`${missing.src} is missing from ${source}`)
 
-  log(`Plugin update detected: v${latestVersion} (cache=${latest.hash.slice(0, 12)}). Syncing files...`)
+  log(`Plugin update detected: v${version}. Syncing from ${source}`)
+  const giveUp = await installSourceDependencies(o, source, files, version, 'sync_failed')
+  if (!giveUp) return
 
-  let copied = 0
-  for (const [srcRel, dstName, exec] of PLUGIN_FILES_TO_SYNC) {
-    const srcPath = join(latest.path, srcRel)
-    const dstPath = join(SENTINEL_DIR, dstName)
-    if (!existsSync(srcPath)) continue
+  // The new daemon has to load with the new dependencies before it replaces the
+  // one that works: a service manager would restart a broken one for ever.
+  const daemon = files.find(f => f.dst === 'sentinel.ts')!
+  const staged = join(o.destDir, STAGED_DAEMON)
+  try {
+    copyFileSync(join(source, daemon.src), staged)
+    chmodSync(staged, daemon.mode)
+    await o.selfCheck(o.destDir, staged)
+  } catch (err: any) {
+    rmSync(staged, { force: true })
+    return giveUp(`the new daemon failed its self-check: ${err.message}`, true)
+  }
+  reconcileRuntimeFiles(source, o.destDir, files, { skip: ['sentinel.ts', ...DEPENDENCY_FILES] })
+  renameSync(staged, join(o.destDir, 'sentinel.ts'))
+  writePrivateFile(join(o.destDir, '.synced-version'), `${version}\n`)
+  log(`Auto-sync: v${version} deployed. Restart due`)
+  o.state.notice = renderMessage('sync_done', { version })
+  await restart()
+}
+
+/** One sync check. Once a restart is due, all that is left is to ask for it. */
+export async function runPluginSync(o: SyncOptions): Promise<void> {
+  if (o.state.busy) return
+  if (o.state.restarting) return restartWhenQuiet(o)
+  o.state.busy = true
+  let version: string | null = null
+  try {
+    const source = findSyncSource(o.pluginsDir)
+    version = source && readVersion(pluginManifest(source))
+    if (!source || !version) return
+    if (o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS) return
+    await syncOnce(o, source, version)
+  } catch (err: any) {
+    if (version) o.state.failedAt.set(version, o.now())
+    log(`Auto-sync failed: ${err.message}`)
+  } finally {
+    o.state.busy = false
+  }
+}
+
+function installDependencies(cwd: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, ['install', '--frozen-lockfile'], { cwd, timeout: INSTALL_TIMEOUT_MS },
+      err => err ? reject(err) : resolve())
+  })
+}
+
+export function selfCheckDaemon(cwd: string, file: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, [file, '--selfcheck'], { cwd, timeout: SELFCHECK_TIMEOUT_MS },
+      err => err ? reject(err) : resolve())
+  })
+}
+
+// ── status.json ────────────────────────────────────────────────────────────────
+// What the daemon knows, for `doctor --status` and the commands built on it.
+const STATUS_REFRESH_MS = 30_000  // Readers distrust a file older than 120 s
+const STATUS_CHECK_MS = 5000
+
+export interface StatusFile {
+  version: string
+  pid: number
+  started_at: string
+  updated_at: string
+  bots: Record<string, {
+    label: string
+    status: BotState['status']
+    project: string
+    model: string | null
+    effort: string | null
+    permission_mode: ReturnType<typeof normalizePermissionMode>
+    session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
+  }>
+}
+
+export function buildStatus(i: {
+  version: string
+  pid: number
+  startedAt: number
+  now: number
+  bots: Map<string, BotState>
+  defaultProject: string
+}): StatusFile {
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const entries: StatusFile['bots'] = {}
+  for (const [name, state] of i.bots) {
+    // Field by field: the config holds the token.
+    const { config, sessionPid, sessionStartedAt } = state
+    entries[name] = {
+      label: config.label,
+      status: state.status,
+      project: config.project || i.defaultProject,
+      model: config.model || null,
+      effort: config.effort || null,
+      permission_mode: normalizePermissionMode(config.permission_mode),
+      session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
+        ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
+        : null,
+    }
+  }
+  return { version: i.version, pid: i.pid, started_at: iso(i.startedAt), updated_at: iso(i.now), bots: entries }
+}
+
+/**
+ * Returns a function to call whenever state may have changed: it rewrites the
+ * file if anything did, or if the last write is old.
+ */
+export function createStatusPublisher(
+  path: string,
+  build: (now: number) => StatusFile,
+  clock: () => number = Date.now,
+): () => void {
+  let lastBody = ''
+  let lastAt = -Infinity
+  return () => {
+    const now = clock()
     try {
-      copyFileSync(srcPath, dstPath)
-      if (exec) chmodSync(dstPath, 0o755)
-      copied++
+      const status = build(now)
+      const body = JSON.stringify({ ...status, updated_at: undefined })
+      if (body === lastBody && now - lastAt < STATUS_REFRESH_MS) return
+      writePrivateFile(path, JSON.stringify(status, null, 2) + '\n')
+      lastBody = body
+      lastAt = now
     } catch (err: any) {
-      log(`  failed to sync ${srcRel} → ${dstName}: ${err.message}`)
+      log(`Could not write status.json: ${err.message}`)
     }
   }
-
-  writeSyncedVersion(latest.hash)
-  log(`Auto-sync: ${copied}/${PLUGIN_FILES_TO_SYNC.length} files synced. Restarting...`)
-
-  try {
-    await notifyOwner(`🔄 **Discord Sentinel auto-synced** to v${latestVersion}. Restarting daemon to pick up new code.`)
-  } catch {}
-
-  // Give the notification a moment to flush, then exit. KeepAlive restarts us.
-  setTimeout(() => process.exit(0), 2000)
 }
+
+/** Set by the running daemon; they do nothing in an imported module. */
+let publishStatus = () => {}
+let removeStatus = () => {}
 
 // ── Channel auto-provisioning ──────────────────────────────────────────────────
-function provisionChannel(botName: string, config: BotConfig) {
+/**
+ * The allowFrom list of a bot's access.json with the owner in it, and the
+ * previous owner out if the owner changed or was cleared. Null when it can stay
+ * as it is.
+ */
+export function updateAllowlist(allowFrom: unknown, owner: string, previousOwner: string): unknown[] | null {
+  if (!owner && !previousOwner) return null
+  const current: unknown[] = Array.isArray(allowFrom) ? allowFrom : []
+  const next = current.filter(id => id === owner || !previousOwner || id !== previousOwner)
+  if (owner && !next.includes(owner)) next.push(owner)
+  return next.length === current.length && next.every((id, i) => id === current[i]) ? null : next
+}
+
+/** Keep the owner on the allowlist of a channel that already has one. */
+function allowOwner(botName: string, accessFile: string, owner: string, previousOwner: string) {
+  try {
+    const access = JSON.parse(readFileSync(accessFile, 'utf8'))
+    const allowFrom = updateAllowlist(access.allowFrom, owner, previousOwner)
+    if (!allowFrom) return
+    writePrivateFile(accessFile, JSON.stringify({ ...access, allowFrom }, null, 2))
+    log(`[${botName}] Updated the owner in access.json`)
+  } catch (err: any) {
+    log(`[${botName}] Left access.json as it is: ${err.message}`)
+  }
+}
+
+/**
+ * Write every bot's channel config. The owner applied here is remembered in
+ * .owner, so that a change made while the daemon was down is still a change. A
+ * null owner is one that cannot be read: allowlists and the record stay as they are.
+ */
+export function provisionChannels(registry: Record<string, BotConfig>, owner: string | null) {
+  const entries = Object.entries(registry)
+  // With no bot to apply it to, the previous owner must not be forgotten.
+  if (!entries.length) return
+  const record = join(SENTINEL_DIR, '.owner')
+  let previousOwner = ''
+  try { previousOwner = readFileSync(record, 'utf8').trim() } catch {}
+  for (const [name, config] of entries) provisionChannel(name, config, owner, previousOwner)
+  if (owner !== null) writePrivateFile(record, `${owner}\n`)
+}
+
+function provisionChannel(botName: string, config: BotConfig, owner: string | null, previousOwner: string) {
   const channelDir = join(CHANNELS_DIR, `discord-${botName}`)
   mkdirSync(channelDir, { recursive: true, mode: 0o700 })
 
   const envFile = join(channelDir, '.env')
-  writeFileSync(envFile, `DISCORD_BOT_TOKEN=${config.token}\n`, { mode: 0o600 })
+  writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}\n`)
 
   const accessFile = join(channelDir, 'access.json')
-  if (!existsSync(accessFile) && poolConfig.owner_id) {
-    writeFileSync(accessFile, JSON.stringify({
+  if (existsSync(accessFile)) {
+    if (owner !== null) allowOwner(botName, accessFile, owner, previousOwner)
+  } else if (owner) {
+    writePrivateFile(accessFile, JSON.stringify({
       dmPolicy: 'allowlist',
-      allowFrom: [poolConfig.owner_id],
+      allowFrom: [owner],
       groups: {},
       pending: {},
     }, null, 2))
@@ -485,15 +1110,23 @@ function getLockPath(botName: string): string {
   return join(LOCKS_DIR, `${botName}.lock`)
 }
 
+function readPid(lockPath: string): number | null {
+  try {
+    const pid = parseInt(readFileSync(lockPath, 'utf8').trim(), 10)
+    return isNaN(pid) ? null : pid
+  } catch {
+    return null
+  }
+}
+
 function isSessionActive(botName: string): boolean {
   const lockPath = getLockPath(botName)
 
   try {
     if (!existsSync(lockPath)) return false
 
-    const content = readFileSync(lockPath, 'utf8').trim()
-    const pid = parseInt(content, 10)
-    if (isNaN(pid)) {
+    const pid = readPid(lockPath)
+    if (pid === null) {
       unlinkSync(lockPath)
       return false
     }
@@ -505,7 +1138,7 @@ function isSessionActive(botName: string): boolean {
       if (err.code === 'ESRCH') {
         log(`[${botName}] Stale lock (PID ${pid} dead) — cleaning up`)
         unlinkSync(lockPath)
-        try { execSync(`screen -S claude-${botName} -X quit 2>/dev/null`) } catch {}
+        quitScreen(screenNameFor(botName))
         return false
       }
       if (err.code === 'EPERM') return true
@@ -516,9 +1149,44 @@ function isSessionActive(botName: string): boolean {
   }
 }
 
-function createLock(botName: string, pid: number) {
-  writeFileSync(getLockPath(botName), `${pid}\n`)
-  log(`[${botName}] Lock created (PID ${pid})`)
+/**
+ * End a bot's session: SIGTERM the locked PID, drop the lock, quit its screen.
+ * The lock monitor reclaims the gateway on its next tick.
+ */
+function killSession(botName: string) {
+  const pid = readPid(getLockPath(botName))
+  if (pid !== null) {
+    try {
+      process.kill(pid, 'SIGTERM')
+      log(`[${botName}] Sent SIGTERM to PID ${pid}`)
+    } catch {}
+  }
+  try { unlinkSync(getLockPath(botName)) } catch {}
+  quitScreen(screenNameFor(botName))
+}
+
+/**
+ * A lock whose PID is alive but has no screen session is left over: the PID may
+ * since have gone to another process (after a reboot, say), so it is not
+ * signalled. The lock monitor reclaims the gateway on its next tick.
+ */
+function dropStaleLock(botName: string) {
+  const lockPath = getLockPath(botName)
+  log(`[${botName}] Stale lock: PID ${readPid(lockPath)} is alive but there is no screen session — dropping the lock`)
+  try { unlinkSync(lockPath) } catch {}
+  quitScreen(screenNameFor(botName))
+}
+
+const listsScreen = (ids: string[], botName: string) =>
+  ids.some(id => id.slice(id.indexOf('.') + 1) === screenNameFor(botName))
+
+/**
+ * What to make of a live lock found while connecting. It is stale only when a
+ * trusted listing shows no screen for it; in doubt the session is adopted, and
+ * the monitor's own checks settle it.
+ */
+export function adoptionVerdict(screenIds: string[] | null, botName: string): 'adopt' | 'stale' {
+  return screenIds && !listsScreen(screenIds, botName) ? 'stale' : 'adopt'
 }
 
 function removeLock(botName: string) {
@@ -561,126 +1229,400 @@ export function hasResumableSession(projectDir: string, claudeDir?: string): boo
   }
 }
 
+/** Which conversation a new session picks up. */
+export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh' }
+
+export interface LaunchOptions {
+  claudeBin: string
+  resume: ResumeMode
+  model?: string
+  effort?: string
+  permissionMode?: string | null  // As written in bots.json; normalised here
+  settingsPath?: string
+  wake?: boolean  // A DM woke the bot: start with WAKE_PROMPT
+}
+
+export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
+
 /**
- * The `exec` line of the spawn wrapper. `--model` is only passed when the bot
- * config pins one; otherwise claude inherits ~/.claude/settings.json.
+ * Only an unset value (absent or null), "bypass" or "bypassPermissions" skips
+ * permission prompts. Anything unrecognised, such as a typo, falls back to "manual".
  */
-export function claudeLaunchLine(claudeBin: string, resume: boolean, model?: string): string {
+export function normalizePermissionMode(mode: string | null | undefined): 'bypass' | typeof PERMISSION_MODES[number] {
+  if (mode === undefined || mode === null || mode === 'bypass' || mode === 'bypassPermissions') return 'bypass'
+  return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
+}
+
+/**
+ * The `exec` line of the spawn wrapper. `--model` and `--effort` are only passed
+ * when the bot config sets them; otherwise claude inherits ~/.claude/settings.json.
+ * The prompt goes last, after `--`, because `--channels` takes a list.
+ */
+export function claudeLaunchLine(o: LaunchOptions): string {
   const flags: string[] = []
-  if (model) flags.push(`--model '${sq(model)}'`)
-  flags.push('--channels plugin:discord@claude-plugins-official', '--dangerously-skip-permissions')
-  if (resume) flags.push('--continue')
-  return `exec '${sq(claudeBin)}' ${flags.join(' ')}`
+  if (o.model) flags.push(`--model '${sq(o.model)}'`)
+  if (o.effort) flags.push(`--effort '${sq(o.effort)}'`)
+  flags.push('--channels plugin:discord@claude-plugins-official')
+  const mode = normalizePermissionMode(o.permissionMode)
+  flags.push(mode === 'bypass' ? '--dangerously-skip-permissions' : `--permission-mode '${mode}'`)
+  if (o.settingsPath) flags.push(`--settings '${sq(o.settingsPath)}'`)
+  if (o.resume.kind === 'pinned') flags.push(`--resume '${sq(o.resume.sessionId)}'`)
+  if (o.resume.kind === 'continue') flags.push('--continue')
+  if (o.wake) flags.push(`-- '${sq(WAKE_PROMPT)}'`)
+  return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
+}
+
+// ── Run directory ──────────────────────────────────────────────────────────────
+// Per-bot runtime state in run/<bot>/, shared by the daemon and the session's
+// hooks (scripts/bot-hook.sh).
+
+export function runDirFor(botName: string, sentinelDir = SENTINEL_DIR): string {
+  return join(sentinelDir, 'run', botName)
+}
+
+/** The turn failures a session reports through its StopFailure hook. */
+export const FAILURE_TYPES = [
+  'rate_limit', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',
+  'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown',
+] as const
+
+/** The settings file a bot session is started with (`claude --settings`). */
+export function buildBotSettings(i: { sentinelDir: string; botName: string; approval: boolean }): {
+  permissions: { allow: string[] }
+  hooks: Record<string, unknown[]>
+} {
+  const script = (name: string) => `'${sq(join(i.sentinelDir, name))}'`
+  const run = (command: string) => [{ type: 'command', command }]
+  const botHook = (event: string, type?: string) =>
+    run(`${script('bot-hook.sh')} ${event} '${sq(i.botName)}'${type ? ` ${type}` : ''}`)
+
+  const hooks: Record<string, unknown[]> = {
+    SessionStart: [{ matcher: '', hooks: botHook('session-start') }],
+    Stop: [{ hooks: botHook('stop') }],
+    StopFailure: FAILURE_TYPES.map(type => ({ matcher: type, hooks: botHook('stop-failure', type) })),
+  }
+  if (i.approval) {
+    // A hook that Claude Code cancels does not block the tool, so the timeout is
+    // explicit: the script answers well within it.
+    hooks.PreToolUse = [{
+      matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit',
+      hooks: [{ type: 'command', command: script('discord-approve.sh'), timeout: 300 }],
+    }]
+  }
+
+  // Byte for byte the command bot-hook.sh tells the model to run for /sleep, so
+  // a bot that asks for permissions does not ask for this one.
+  const sleepFile = join(runDirFor(i.botName, i.sentinelDir), 'sleep')
+  return { permissions: { allow: [`Bash(touch '${sq(sleepFile)}')`] }, hooks }
+}
+
+/** The conversation a bot's last session reported through its SessionStart hook. */
+export interface SessionPin {
+  sessionId: string
+  transcriptPath: string
+  source: string
+  at: number  // mtime of session.json in epoch ms; the JSON's own "at" only has second resolution
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Null when there is no usable pin: no file, bad JSON, no UUID session_id or no transcript_path. */
+export function readSessionPin(runDir: string): SessionPin | null {
+  try {
+    // Read and stat one open file, so a replacement in between cannot pair the
+    // content of one session with the time of another.
+    const fd = openSync(join(runDir, 'session.json'), 'r')
+    try {
+      const raw = JSON.parse(readFileSync(fd, 'utf8'))
+      const { session_id: sessionId, transcript_path: transcriptPath, source } = raw ?? {}
+      // The id ends up on a command line.
+      if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) return null
+      if (typeof transcriptPath !== 'string' || !transcriptPath) return null
+      return {
+        sessionId,
+        transcriptPath,
+        source: typeof source === 'string' ? source : '',
+        at: fstatSync(fd).mtimeMs,
+      }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Which conversation the next session picks up. Once a bot has a pin file,
+ * --continue is never used again: it takes whatever conversation is newest in the
+ * project folder. It remains for a bot that has not been pinned yet.
+ */
+export function chooseResume(i: {
+  pinFileExists: boolean
+  pin: SessionPin | null
+  transcriptExists: boolean
+  projectHasSessions: boolean
+}): ResumeMode {
+  if (i.pinFileExists) {
+    return i.pin && i.transcriptExists ? { kind: 'pinned', sessionId: i.pin.sessionId } : { kind: 'fresh' }
+  }
+  return { kind: i.projectHasSessions ? 'continue' : 'fresh' }
+}
+
+/** The DM that woke a bot. */
+export interface WakeMessage {
+  chatId: string
+  messageId: string
+  author: string
+  content: string
+  attachmentCount: number
+}
+
+/**
+ * The fixed initial prompt of a session started by a DM. The message itself
+ * reaches the session through its SessionStart hook: anything on a command line
+ * can be read by other local users with `ps`.
+ */
+export const WAKE_PROMPT = '[discord-sentinel] A Discord DM woke you. It arrived before this session connected, so it will not come through the channel again. Its details are in your context between the "=== WAKE MESSAGE ===" markers. Handle it now and answer with the Discord reply tool, then call fetch_messages once for that chat_id to catch anything sent while you were starting.'
+
+/** The content of run/<bot>/wake.txt, which the hook prints once and deletes. */
+export function buildWakeFile(m: WakeMessage): string {
+  const attachments = m.attachmentCount > 0
+    ? `${m.attachmentCount} (use download_attachment with the ids above)`
+    : '0'
+  return [
+    `chat_id: ${m.chatId}`,
+    `message_id: ${m.messageId}`,
+    `from: ${m.author}`,
+    `attachments: ${attachments}`,
+    'message:',
+    m.content,
+  ].join('\n')
 }
 
 // ── Session spawning ───────────────────────────────────────────────────────────
-async function spawnSession(botName: string, config: BotConfig): Promise<number | null> {
-  const project = config.project || poolConfig.default_project
-  const channelDir = join(CHANNELS_DIR, `discord-${botName}`)
-  const screenName = `claude-${botName}`
+export interface SpawnWrapperOptions {
+  botName: string
+  config: BotConfig
+  project: string
+  channelDir: string
+  claudeBin: string
+  ownerId: string
+  lockPath: string
+  resume: ResumeMode
+  settingsPath?: string
+  wake?: boolean
+}
 
-  // Kill any orphaned screen with the same name
-  try { execSync(`screen -S ${screenName} -X quit 2>/dev/null`) } catch {}
-
-  // Resolve claude binary — check common locations
-  const claudePaths = [
-    join(homedir(), '.local', 'bin', 'claude'),
-    '/usr/local/bin/claude',
-    '/opt/homebrew/bin/claude',
-  ]
-  let claudeBin = 'claude'
-  for (const p of claudePaths) {
-    if (existsSync(p)) { claudeBin = p; break }
-  }
-
-  // Generate spawn wrapper with env vars for personality + approval
-  const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
-  const wrapperLines = [
+/**
+ * The script screen runs for a session: env vars for personality and approval,
+ * the project dir, the lock, then claude.
+ */
+export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
+  const lines = [
     '#!/bin/bash',
     'export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"',
-    `export DISCORD_BOT_TOKEN='${sq(config.token)}'`,
-    `export DISCORD_BOT_NAME='${sq(botName)}'`,
-    `export DISCORD_STATE_DIR='${sq(channelDir)}'`,
-    `export CLAUDE_PROJECT_DIR='${sq(project)}'`,
+    // A daemon started from a Claude Code shell would otherwise pass on a child-session marker that turns transcript saving off, breaking resume.
+    'unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID',
+    `export DISCORD_BOT_TOKEN='${sq(o.config.token)}'`,
+    `export DISCORD_BOT_NAME='${sq(o.botName)}'`,
+    `export DISCORD_STATE_DIR='${sq(o.channelDir)}'`,
+    `export CLAUDE_PROJECT_DIR='${sq(o.project)}'`,
   ]
 
   // Set approval hook env vars if approval_channel is configured
-  if (config.approval_channel) {
-    wrapperLines.push(
-      `export DISCORD_APPROVE_BOT_TOKEN='${sq(config.token)}'`,
-      `export DISCORD_APPROVE_CHANNEL_ID='${sq(config.approval_channel)}'`,
-      `export DISCORD_APPROVE_USER_ID='${sq(poolConfig.owner_id)}'`,
+  if (o.config.approval_channel) {
+    lines.push(
+      `export DISCORD_APPROVE_BOT_TOKEN='${sq(o.config.token)}'`,
+      `export DISCORD_APPROVE_CHANNEL_ID='${sq(o.config.approval_channel)}'`,
+      `export DISCORD_APPROVE_USER_ID='${sq(o.ownerId)}'`,
     )
   }
-
-  // See "Session resume detection" above for why --continue is conditional.
-  const resume = hasResumableSession(project)
-  log(`[${botName}] ${resume ? 'Resuming saved conversation (--continue)' : 'No saved conversation for this project — starting fresh'}${config.model ? ` · model ${config.model}` : ''}`)
 
   // Guarantee the project dir exists and that we actually entered it before exec.
   // bots.json can be hand-edited (the docs show a direct jq path that skips
   // add-bot.sh's mkdir) and dirs can be removed after registration. An unguarded
   // `cd` to a missing dir fails silently, leaving claude to launch in the sentinel
   // dir where it blocks on a workspace-trust prompt inside a headless screen.
-  wrapperLines.push(
-    `mkdir -p '${sq(project)}'`,
-    `cd '${sq(project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
-    claudeLaunchLine(claudeBin, resume, config.model),
+  //
+  // The lock is the wrapper's own PID, which `exec` hands to claude. It is written
+  // to a temp name and renamed so the lock monitor never reads a half-written file.
+  const lock = sq(o.lockPath)
+  lines.push(
+    `mkdir -p '${sq(o.project)}'`,
+    `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
+    // The umask stays in the subshell, so claude's own files do not get it.
+    `( umask 077; echo $$ > '${lock}.tmp' ) && mv '${lock}.tmp' '${lock}'`,
+    claudeLaunchLine({
+      claudeBin: o.claudeBin,
+      resume: o.resume,
+      model: o.config.model,
+      effort: o.config.effort,
+      permissionMode: o.config.permission_mode,
+      settingsPath: o.settingsPath,
+      wake: o.wake,
+    }),
   )
-  writeFileSync(wrapperScript, wrapperLines.join('\n'), { mode: 0o700 })
+  return lines.join('\n') + '\n'
+}
+
+/**
+ * Start the wrapper in a detached screen and wait for the lock it writes.
+ * Returns the PID of the running session, or null when none came up.
+ */
+export async function launchInScreen(
+  screenName: string,
+  wrapperScript: string,
+  lockPath: string,
+  attempts = 15,
+): Promise<number | null> {
+  quitScreen(screenName)  // An orphan with the same name would shadow the new session
+  try { unlinkSync(lockPath) } catch {}
+
+  execFileSync('screen', ['-dmS', screenName, wrapperScript], { timeout: 10000, stdio: 'ignore' })
+
+  for (let i = 0; i < attempts; i++) {
+    await new Promise(r => setTimeout(r, 500))
+    const pid = readPid(lockPath)
+    if (pid === null) continue
+    try {
+      process.kill(pid, 0)
+      return pid
+    } catch (err: any) {
+      if (err.code === 'EPERM') return pid
+    }
+  }
+
+  quitScreen(screenName)
+  try { unlinkSync(lockPath) } catch {}
+  return null
+}
+
+/** SENTINEL_CLAUDE_BIN if set, else the first common install location, else PATH. */
+export function resolveClaudeBin(): string {
+  if (process.env.SENTINEL_CLAUDE_BIN) return process.env.SENTINEL_CLAUDE_BIN
+  const claudePaths = [
+    join(homedir(), '.local', 'bin', 'claude'),
+    '/usr/local/bin/claude',
+    '/opt/homebrew/bin/claude',
+  ]
+  return claudePaths.find(p => existsSync(p)) ?? 'claude'
+}
+
+/**
+ * (Re)write a file only the owner can read, in one step. A `mode` option alone
+ * only applies to new files.
+ */
+function writePrivateFile(path: string, content: string, mode = 0o600) {
+  const temp = `${path}.tmp-${process.pid}`
+  rmSync(temp, { force: true })
+  writeFileSync(temp, content, { mode })
+  chmodSync(temp, mode)
+  renameSync(temp, path)
+}
+
+/**
+ * Set up run/<bot>/ for a new session: drop what the last one left and write the
+ * settings file. session.json, the pin, stays.
+ */
+function prepareRunDir(botName: string, config: BotConfig) {
+  const runDir = runDirFor(botName)
+  ensurePrivateDir(RUN_DIR)
+  ensurePrivateDir(runDir)
+
+  // wake.txt goes too, so an old message is never replayed.
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
+    rmSync(join(runDir, name), { recursive: true, force: true })
+  }
+
+  const settingsPath = join(runDir, 'settings.json')
+  const settings = buildBotSettings({ sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel })
+  writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
+  return { runDir, settingsPath }
+}
+
+/**
+ * Start a session for a bot, handing it the DM that woke it. Resumes the bot's
+ * pinned conversation when it can, and starts fresh if that launch does not come
+ * up. Returns the session's PID and how it was launched, or null when none is
+ * running.
+ */
+export async function spawnSession(
+  botName: string,
+  config: BotConfig,
+  wake?: WakeMessage,
+): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
+  const project = config.project || poolConfig.default_project
+  const permissionMode = normalizePermissionMode(config.permission_mode)
+  if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
+    log(`[${botName}] Unrecognised permission_mode ${JSON.stringify(config.permission_mode)} — using "manual"`)
+  }
 
   try {
-    execSync(`screen -dmS '${screenName}' '${wrapperScript}'`, { timeout: 10000 })
-    log(`[${botName}] Screen session '${screenName}' spawned`)
+    const { runDir, settingsPath } = prepareRunDir(botName, config)
 
-    // Find the claude PID
-    let pid: number | null = null
-    for (let i = 0; i < 15; i++) {
-      await new Promise(r => setTimeout(r, 500))
-      try {
-        const screenPid = execSync(
-          `screen -ls | grep "\\.${screenName}\\b" | awk -F. '{print $1}' | tr -d '\\t ' | head -1`,
-          { encoding: 'utf8' }
-        ).trim()
-        if (!screenPid) continue
+    const launch = async (resume: ResumeMode): Promise<number | null> => {
+      const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
+        : resume.kind === 'continue' ? '--continue (no pin yet)' : 'fresh'
+      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
 
-        const result = execSync(
-          `pgrep -P $(pgrep -P ${screenPid} | head -1) -f claude 2>/dev/null || pgrep -P ${screenPid} -f claude 2>/dev/null || true`,
-          { encoding: 'utf8' }
-        ).trim()
-        if (result) {
-          pid = parseInt(result.split('\n')[0], 10)
-          if (!isNaN(pid)) break
-        }
-      } catch {}
+      const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
+      // Written for every launch: the hook of a failed one may have consumed it.
+      if (wake) writePrivateFile(join(runDir, 'wake.txt'), buildWakeFile(wake))
+      ensurePrivateDir(LOCKS_DIR)
+      writePrivateFile(wrapperScript, buildSpawnWrapper({
+        botName,
+        config,
+        project,
+        channelDir: join(CHANNELS_DIR, `discord-${botName}`),
+        claudeBin: resolveClaudeBin(),
+        ownerId: poolConfig.owner_id,
+        lockPath: getLockPath(botName),
+        resume,
+        settingsPath,
+        wake: !!wake,
+      }), 0o700)
+      return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
 
-    if (pid) {
-      log(`[${botName}] Claude process detected (PID ${pid})`)
-      return pid
-    } else {
-      log(`[${botName}] Could not detect Claude PID — checking screen session`)
-      try {
-        const screenPid = execSync(
-          `screen -ls | grep "\\.${screenName}\\b" | awk -F. '{print $1}' | tr -d '\\t ' | head -1`,
-          { encoding: 'utf8' }
-        ).trim()
-        if (screenPid) {
-          const childPid = execSync(`pgrep -P ${screenPid} | head -1`, { encoding: 'utf8' }).trim()
-          if (childPid) {
-            pid = parseInt(childPid, 10)
-            log(`[${botName}] Using screen child PID ${pid} as lock`)
-            return pid
-          }
-        }
-      } catch {}
-      log(`[${botName}] Screen session not found — spawn may have failed`)
-      return null
+    // See "Session resume detection" above for why --continue is conditional.
+    const pin = readSessionPin(runDir)
+    const resume = chooseResume({
+      pinFileExists: existsSync(join(runDir, 'session.json')),
+      pin,
+      transcriptExists: !!pin && existsSync(pin.transcriptPath),
+      projectHasSessions: hasResumableSession(project),
+    })
+
+    let launched = resume
+    let pid = await launch(launched)
+    if (!pid && resume.kind === 'pinned') {
+      // Never --continue here: it would pick up some other conversation.
+      log(`[${botName}] Pinned conversation did not come up — starting a fresh one`)
+      launched = { kind: 'fresh' }
+      pid = await launch(launched)
     }
+
+    log(pid
+      ? `[${botName}] Session running in screen '${screenNameFor(botName)}' (PID ${pid})`
+      : `[${botName}] No live session after spawn — it exited or never started`)
+    return pid ? { pid, resume: launched.kind } : null
   } catch (err: any) {
     log(`[${botName}] Spawn failed: ${err.message}`)
     return null
   }
+}
+
+/**
+ * True for a DM from the configured owner. With no owner configured nobody
+ * qualifies: anyone who shares a server with the bot can DM it, and a DM starts
+ * a session that runs without permission prompts.
+ */
+export function isOwnerDm(data: any, ownerId: string): boolean {
+  if (!ownerId) return false
+  if (data.author?.bot) return false
+  if (data.channel_type !== undefined && data.channel_type !== 1) return false // 1 = DM
+  return data.author?.id === ownerId
 }
 
 // ── Bot management ─────────────────────────────────────────────────────────────
@@ -710,7 +1652,7 @@ function createClient(botName: string, config: BotConfig): Client {
     })
   }
 
-  client.once('ready', c => {
+  client.once('clientReady', c => {
     log(`[${botName}] Connected as ${c.user.tag} — idle mode`)
     applyIdlePresence()
   })
@@ -726,55 +1668,22 @@ function createClient(botName: string, config: BotConfig): Client {
   // channel resolution bug. Use the raw websocket handler instead, then fetch
   // the full Message object from the API.
   client.ws.on(GatewayDispatchEvents.MessageCreate, async (data: any) => {
-    if (data.author?.bot) return
-    if (data.channel_type !== undefined && data.channel_type !== 1) return // 1 = DM
-    if (poolConfig.owner_id && data.author?.id !== poolConfig.owner_id) return
+    if (!isOwnerDm(data, poolConfig.owner_id)) return
 
     const state = bots.get(botName)
-    if (!state || state.status !== 'idle') return
+    if (!state) return
 
-    const now = Date.now()
-    const last = spawnCooldown.get(botName) ?? 0
-    if (now - last < 15000) return
-    spawnCooldown.set(botName, now)
-
-    state.status = 'spawning'
-
-    try {
-      // Fetch full channel and message so we can reply
-      const channel = await client.channels.fetch(data.channel_id)
-      if (!channel || !('messages' in channel)) { state.status = 'idle'; return }
-      const msg = await (channel as any).messages.fetch(data.id)
-
-      await msg.reply(
-        `Starting session for **${config.label}**... send your request in a moment.\n\nSend **/sleep** to end the session.`
-      )
-      log(`[${botName}] DM from ${data.author.username} — spawning session`)
-
-      // MUST disconnect BEFORE spawning. With async sleep (non-blocking),
-      // discord.js processes "kicked off" events and auto-reconnects, creating
-      // a reconnection war with Claude's discord plugin. Disconnecting first
-      // (client.destroy()) prevents auto-reconnect entirely.
-      // The working hand-built version avoided this because Bun.sleepSync
-      // blocked the event loop, preventing discord.js from reconnecting.
-      await disconnectBot(botName, state)
-      state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
-
-      const pid = await spawnSession(botName, config)
-
-      if (pid) {
-        createLock(botName, pid)
-        state.status = 'active'
-        state.sessionStartedAt = Date.now()
-      } else {
-        // Spawn failed — reclaim the gateway
-        log(`[${botName}] Spawn failed — reclaiming gateway`)
-        await connectBot(botName, state)
-      }
-    } catch (err: any) {
-      log(`[${botName}] Spawn error: ${err.message}`)
-      state.status = 'idle'
-    }
+    await handleWake(botName, state, data, {
+      ...monitorIO,
+      reply: async (data, text) => {
+        const channel = await client.channels.fetch(data.channel_id)
+        if (!channel || !('messages' in channel)) throw new Error('the channel has no messages')
+        const msg = await (channel as any).messages.fetch(data.id)
+        await msg.reply(text)
+      },
+      disconnect: disconnectBot,
+      spawn: spawnSession,
+    })
   })
 
   client.on('error', err => {
@@ -784,21 +1693,165 @@ function createClient(botName: string, config: BotConfig): Client {
   return client
 }
 
-async function connectBot(botName: string, state: BotState): Promise<void> {
+// ── Waking ─────────────────────────────────────────────────────────────────────
+const SPAWN_COOLDOWN_MS = 15_000
+
+/** The waking DM, from the gateway payload: it needs no request that could fail. */
+export function wakeFromPayload(data: any): WakeMessage {
+  return {
+    chatId: data.channel_id,
+    messageId: data.id,
+    author: data.author.username,
+    content: data.content ?? '',
+    attachmentCount: data.attachments?.length ?? 0,
+  }
+}
+
+/** What handling a DM does beyond files and processes. Tests replace it. */
+export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegistered'> {
+  reply: (data: any, text: string) => Promise<void>
+  disconnect: (botName: string, state: BotState) => Promise<void>
+  spawn: typeof spawnSession
+}
+
+/** A bot a restart would cost a DM: its session is starting, or has not answered. */
+export function wakingBot(states: Map<string, BotState>): string | undefined {
+  for (const [name, s] of states) {
+    if (s.status === 'spawning' || s.pendingWake) return name
+  }
+  return undefined
+}
+
+/** The owner DMed an idle bot: start its session and hand it the message. */
+export async function handleWake(botName: string, state: BotState, data: any, io: WakeIO, now = Date.now()) {
+  if (state.status !== 'idle') return
+
+  // Best-effort: a reply that fails changes nothing else.
+  const answer = async (key: string) => {
+    try {
+      // state.config, not the config the client was created with: bots.json
+      // may have been reloaded since.
+      await io.reply(data, renderMessage(key, { label: state.config.label }))
+    } catch (err: any) {
+      log(`[${botName}] Could not answer a DM: ${err.message}`)
+    }
+  }
+
+  if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
+    if (state.cooldownAnswered) return
+    state.cooldownAnswered = true
+    await answer('wake_cooldown')
+    return
+  }
+  state.lastWakeAt = now
+  state.cooldownAnswered = false
+
+  state.status = 'spawning'
+  publishStatus()
+
+  try {
+    const wake = wakeFromPayload(data)
+    await answer('wake_ack')
+    log(`[${botName}] DM from ${wake.author} — spawning session`)
+
+    // MUST disconnect BEFORE spawning. With async sleep (non-blocking),
+    // discord.js processes "kicked off" events and auto-reconnects, creating
+    // a reconnection war with Claude's discord plugin. Disconnecting first
+    // (client.destroy()) prevents auto-reconnect entirely.
+    // The working hand-built version avoided this because Bun.sleepSync
+    // blocked the event loop, preventing discord.js from reconnecting.
+    await io.disconnect(botName, state)
+    state.status = 'spawning' // Re-set after disconnectBot resets to 'idle'
+
+    if (io.isRegistered(botName, state)) {
+      // Taken before the launch: the session counts as ready once its hook
+      // reports in after this moment, which can be before spawnSession returns.
+      const startedAt = Date.now()
+      const launched = await io.spawn(botName, state.config, wake)
+      if (launched) {
+        if (!io.isRegistered(botName, state)) return endUnwantedSession(botName, state)
+        markLaunched(state, startedAt, launched.resume, wake)
+        state.sessionPid = launched.pid
+        publishStatus()
+        return
+      }
+    }
+  } catch (err: any) {
+    log(`[${botName}] Spawn error: ${err.message}`)
+  }
+
+  // No session came up. Leave 'spawning' first, or connectBot's guard returns
+  // at once and the bot stays offline until the daemon restarts.
+  state.status = 'idle'
+  discardWakeFile(botName)
+  // The bot may have been removed from bots.json during the spawn: a client for
+  // it would belong to nobody.
+  if (!io.isRegistered(botName, state)) return
+  notifyBot(botName, state, 'wake_lost', io)
+  if (!state.client) {
+    log(`[${botName}] Spawn failed — reclaiming gateway`)
+    await io.connect(botName, state)
+  }
+}
+
+/** A session came up for a bot that has since been removed: nothing would watch it. */
+function endUnwantedSession(botName: string, state: BotState) {
+  log(`[${botName}] Removed from bots.json during the launch — ending the new session`)
+  killSession(botName)
+  discardWakeFile(botName)
+  resetSessionState(state)
+  state.status = 'idle'
+}
+
+/** Take over a session found running at start-up. It is never expected to report ready. */
+export function adoptSession(botName: string, state: BotState) {
+  // The lock monitor needs a start time; the lock gives it.
+  const startedAt = state.sessionStartedAt ?? mtimeOf(getLockPath(botName)) ?? Date.now()
+  resetSessionState(state)
+  state.status = 'active'
+  state.sessionStartedAt = startedAt
+  state.failureHandledAt = Date.now()  // Reported by the daemon that saw them, or old news
+}
+
+/** What connecting needs from outside. Tests replace it. */
+export interface ConnectDeps {
+  createClient: (botName: string, config: BotConfig) => Client
+  isRegistered: (botName: string, state: BotState) => boolean
+}
+
+const connectDeps: ConnectDeps = {
+  createClient,
+  isRegistered: (botName, state) => bots.get(botName) === state,
+}
+
+export async function connectBot(botName: string, state: BotState, deps: ConnectDeps = connectDeps): Promise<void> {
   if (state.status === 'connecting' || state.status === 'disconnecting' || state.status === 'spawning' || state.status === 'active' || state.status === 'errored') return
 
-  if (isSessionActive(botName)) {
+  let active = isSessionActive(botName)
+  // After a reboot the lock's PID may be an unrelated process.
+  if (active && adoptionVerdict(listScreenIds(), botName) === 'stale') {
+    dropStaleLock(botName)
+    active = false
+  }
+  if (active) {
     log(`[${botName}] Active session detected — staying disconnected`)
-    state.status = 'active'
+    adoptSession(botName, state)
     return
   }
 
   state.status = 'connecting'
-  const client = createClient(botName, state.config)
+  const client = deps.createClient(botName, state.config)
   state.client = client
 
   try {
     await client.login(state.config.token)
+    if (!deps.isRegistered(botName, state)) {
+      // Removed from bots.json meanwhile: nothing else would close this client.
+      client.destroy()
+      state.client = null
+      state.status = 'idle'
+      return
+    }
     state.status = 'idle'
     state.retryCount = 0
     state.reclaimAttempts = 0
@@ -806,6 +1859,7 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
   } catch (err: any) {
     state.status = 'errored'
     state.client = null
+    if (!deps.isRegistered(botName, state)) return  // No retry for a removed bot
     state.retryCount++
 
     const delays = [5000, 10000, 30000, 60000, 300000]
@@ -814,19 +1868,32 @@ async function connectBot(botName: string, state: BotState): Promise<void> {
 
     state.retryTimer = setTimeout(() => {
       state.status = 'idle' // Reset so connectBot's guard doesn't block
-      connectBot(botName, state)
+      connectBot(botName, state, deps)
     }, delay)
   }
 }
 
-async function disconnectBot(botName: string, state: BotState): Promise<void> {
-  if (!state.client) return
+/** Connect a bot and watch it, unless it was removed while connecting. */
+export async function connectAndMonitor(botName: string, state: BotState, io: {
+  connect: (botName: string, state: BotState) => Promise<void>
+  isRegistered: ConnectDeps['isRegistered']
+  monitor: (botName: string, state: BotState) => void
+} = { connect: connectBot, isRegistered: connectDeps.isRegistered, monitor: startLockMonitor }) {
+  await io.connect(botName, state)
+  if (io.isRegistered(botName, state)) io.monitor(botName, state)
+}
 
-  state.status = 'disconnecting'
+async function disconnectBot(botName: string, state: BotState): Promise<void> {
+  // A pending login retry belongs to the old client: cancel it, and leave
+  // 'errored' so the caller can connect again (connectBot refuses that status).
   if (state.retryTimer) {
     clearTimeout(state.retryTimer)
     state.retryTimer = null
+    if (state.status === 'errored') state.status = 'idle'
   }
+  if (!state.client) return
+
+  state.status = 'disconnecting'
 
   try {
     state.client.destroy()
@@ -840,65 +1907,383 @@ async function disconnectBot(botName: string, state: BotState): Promise<void> {
 }
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
-function startLockMonitor(botName: string, state: BotState) {
-  state.lockCheckTimer = setInterval(async () => {
-    const active = isSessionActive(botName)
+const MONITOR_INTERVAL_MS = 3000
+const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
+const SKIPPED_KILL_LOG_EVERY = 100  // ~5 minutes of ticks
+const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
+const FAILURE_BURST_MS = 60_000  // A failure notice comes once per failed turn: only bursts are held back
+const WAKE_PENDING_MS = 30 * 60 * 1000  // Past this, a DM no longer counts as unanswered
 
-    if (active && state.status === 'idle') {
+/** What a monitor tick does beyond files and processes. Tests replace it. */
+export interface MonitorIO {
+  listScreenIds: () => string[] | null
+  captureScreen: (sessionId: string) => string | null | Promise<string | null>
+  notify: (message: string, viaBot: BotConfig) => Promise<void>
+  connect: (botName: string, state: BotState) => Promise<void>
+  isRegistered: (botName: string, state: BotState) => boolean  // False once removed from bots.json
+}
+
+const monitorIO: MonitorIO = {
+  listScreenIds: () => listScreenIds(),
+  captureScreen,
+  notify: notifyOwner,
+  connect: connectBot,
+  isRegistered: (botName, state) => bots.get(botName) === state,
+}
+
+/**
+ * Tell the owner. A lost wake, and an `urgent` message (one that ends a session
+ * or answers a wake), is always sent; turn failures unless they come in a burst;
+ * the rest at most once per cooldown. Not awaited: a slow request must not stall
+ * the monitor.
+ */
+function notifyBot(
+  botName: string,
+  state: BotState,
+  key: string,
+  io: Pick<MonitorIO, 'notify'>,
+  { urgent = false, type = '' } = {},
+) {
+  const now = Date.now()
+  // The keys shared between failure types are throttled per type.
+  const throttle = key === 'failure_other' || key === 'failure_exited' ? `${key}:${type}` : key
+  const quiet = key.startsWith('failure_') ? FAILURE_BURST_MS : NOTIFY_COOLDOWN_MS
+  state.notifiedAt ??= {}
+  if (!urgent && key !== 'wake_lost' && now - (state.notifiedAt[throttle] ?? 0) < quiet) return
+  state.notifiedAt[throttle] = now
+  const message = renderMessage(key, {
+    label: state.config.label,
+    bot: botName,
+    project: state.config.project || poolConfig.default_project,
+    model: state.config.model || "Claude Code's default",
+    type,
+  })
+  io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
+}
+
+function mtimeOf(path: string): number | undefined {
+  try { return statSync(path).mtimeMs } catch { return undefined }
+}
+
+/** The failure the session's StopFailure hook recorded, if it is one we know. */
+function readFailure(path: string, at: number): TickInput['failure'] {
+  try {
+    const type = JSON.parse(readFileSync(path, 'utf8'))?.error_type
+    return (FAILURE_TYPES as readonly string[]).includes(type) ? { type, at } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** What a screen check saw of this bot's screen. */
+interface ScreenSighting {
+  screen: ScreenState  // Null also when the screen is not there
+}
+
+/**
+ * Every few ticks: list the screens, count this bot's as missing or not, and
+ * look at it. Undefined when this tick learned nothing about what is on screen:
+ * no check was due, or the listing or the capture could not be trusted.
+ */
+async function checkScreen(botName: string, state: BotState, io: MonitorIO): Promise<ScreenSighting | undefined> {
+  if (!isSessionActive(botName) || state.status !== 'active') return
+  state.tickCount = (state.tickCount ?? 0) + 1
+  if (state.tickCount % SCREEN_CHECK_TICKS !== 0) return
+  const ids = io.listScreenIds()
+  if (!ids) return
+  state.skippedKills = 0
+  const id = ids.find(id => listsScreen([id], botName))
+  state.screenMisses = id ? 0 : (state.screenMisses ?? 0) + 1
+  if (!id) return { screen: null }
+  const text = await io.captureScreen(id)
+  return text === null ? undefined : { screen: classifyScreen(text) }
+}
+
+/**
+ * Collect what is known about a bot. Also latches readiness and what was seen on
+ * screen, which build up over several ticks.
+ */
+function gatherTick(botName: string, state: BotState, sighting: ScreenSighting | undefined): TickInput {
+  const sessionActive = isSessionActive(botName)
+  const runDir = runDirFor(botName)
+  // A pin from before this session says nothing about it: its transcript never changes.
+  const found = readSessionPin(runDir)
+  const pin = found && found.at >= (state.sessionStartedAt ?? 0) ? found : null
+
+  if (sessionActive && state.status === 'active') {
+    state.sessionPid = readPid(getLockPath(botName)) ?? undefined
+    if (pin) state.sessionId = pin.sessionId
+  }
+
+  // A signal left over from an earlier session is no signal.
+  const during = (name: string) => {
+    const at = mtimeOf(join(runDir, name))
+    return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
+  }
+
+  const readyAt = during('ready')
+  if (
+    state.status === 'active' && state.readyAt === undefined &&
+    state.sessionStartedAt !== undefined && readyAt !== undefined
+  ) {
+    state.readyAt = readyAt
+    rmSync(join(runDir, REJECTED_PIN), { force: true })  // The fresh conversation took over
+    log(`[${botName}] Session ready`)
+  }
+
+  const stoppedAt = during('stopped-at')
+  const failedAt = during('failure.json')
+  const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
+  const turnEndedAt = during('turn-ended')
+  // The first finished turn answers the waking DM. A session found dead after a
+  // failed turn has answered nothing. A DM also stops counting as unanswered
+  // after a while, or it would hold back restarts for good.
+  const answered = turnEndedAt !== undefined && (sessionActive || !lastTurnFailed({ failure, turnEndedAt }))
+  const expired = Date.now() - (state.sessionStartedAt ?? 0) >= WAKE_PENDING_MS
+  if (answered || expired) state.pendingWake = undefined
+  const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
+
+  let screen: ScreenState = null
+  let transcriptStill = false
+  if (sighting && sessionActive && state.status === 'active') {
+    screen = sighting.screen
+    // A prompt that is gone may come back: its notice is due again.
+    const sent = state.noticeSent?.key
+    if ((sent === 'trust_prompt' && screen !== 'trust-prompt') || (sent === 'rate_limit_prompt' && screen !== 'rate-limit')) {
+      state.noticeSent = undefined
+    }
+    // The usage-limit prompt counts from its second check in a row.
+    if (screen === 'rate-limit') {
+      const before = state.limitPrompt
+      if (!before) screen = null
+      transcriptStill = transcriptMtime !== undefined && before?.transcriptMtime === transcriptMtime
+      state.limitPrompt = { transcriptMtime }
+    } else {
+      state.limitPrompt = undefined
+    }
+    // Hooks do not run while the trust prompt is up, so a ready session is
+    // past it and the words are part of its conversation.
+    if (screen === 'trust-prompt' && state.readyAt !== undefined) screen = null
+  }
+
+  return {
+    status: state.status,
+    sessionActive,
+    screenMisses: state.screenMisses ?? 0,
+    screen,
+    transcriptStill,
+    autoRecoverRateLimit: state.config.auto_recover_rate_limit !== false,
+    now: Date.now(),
+    sessionStartedAt: state.sessionStartedAt,
+    readyAt: state.readyAt,
+    notReadyNotified: !!state.notReadyNotified,
+    expectReady: !!state.expectReady,
+    launchedPinned: !!state.launchedPinned,
+    freshRetried: !!state.freshRetried,
+    wakePending: !!state.pendingWake,
+    // bots.json is edited by hand: a number may arrive as text.
+    timeoutHours: Number(state.config.timeout_hours) || 0,
+    idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
+    turnEndedAt,
+    stoppedAt,
+    transcriptMtime,
+    sleepRequested: during('sleep') !== undefined,
+    failure,
+    failureHandledAt: state.failureHandledAt ?? 0,
+  }
+}
+
+/** An undelivered DM must not reach a later session. */
+function discardWakeFile(botName: string) {
+  try {
+    rmSync(join(runDirFor(botName), 'wake.txt'), { force: true })
+  } catch (err: any) {
+    log(`[${botName}] Could not delete wake.txt: ${err.message}`)
+  }
+}
+
+// A pin that failed to resume is set aside, not lost: the cause may be passing.
+const REJECTED_PIN = 'session.json.rejected'
+
+function restorePin(botName: string) {
+  const runDir = runDirFor(botName)
+  if (!existsSync(join(runDir, REJECTED_PIN))) return
+  try {
+    renameSync(join(runDir, REJECTED_PIN), join(runDir, 'session.json'))
+    log(`[${botName}] The fresh session never became ready — keeping the earlier conversation pinned`)
+  } catch (err: any) {
+    log(`[${botName}] Could not restore the pin: ${err.message}`)
+  }
+}
+
+/** The session is over: take the gateway back. */
+async function reclaimBot(
+  botName: string,
+  state: BotState,
+  io: MonitorIO,
+  notify?: string,
+  failure?: { type: string; wakePending: boolean },  // Recorded, and not yet reported
+) {
+  log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
+  discardWakeFile(botName)
+  if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
+  resetSessionState(state)
+  state.status = 'idle'
+  if (!io.isRegistered(botName, state)) return
+  if (failure) {
+    const urgent = failure.wakePending || FATAL_FAILURES.includes(failure.type)
+    // Not failureKey: those messages speak of a session that is still there.
+    notifyBot(botName, state, 'failure_exited', io, { urgent, type: failure.type })
+  }
+  if (notify) notifyBot(botName, state, notify, io)
+  await io.connect(botName, state)
+
+  // Bounded retry: if reclaim keeps firing without ever transitioning to a
+  // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
+  // we're stuck in a tight loop. Exit so launchd/systemd restarts us clean.
+  // connectBot resets reclaimAttempts on successful login. The lock-monitor's
+  // hand-off branch also resets it. So this only counts true failures.
+  state.reclaimAttempts = (state.reclaimAttempts ?? 0) + 1
+  if (state.reclaimAttempts >= MAX_RECLAIM_ATTEMPTS) {
+    log(`[${botName}] Reclaim loop exhausted after ${state.reclaimAttempts} attempts — crash-restarting daemon`)
+    try {
+      await notifyOwner(`⚠️ Discord Sentinel: ${state.config.label} stuck in gateway-reclaim loop after ${state.reclaimAttempts} attempts. Crash-restarting daemon (KeepAlive will respawn).`)
+    } catch {}
+    setTimeout(() => process.exit(1), 1000)
+  }
+}
+
+/**
+ * The pinned conversation could not be resumed: drop the pin and launch again
+ * with the same waking DM. The gateway stays released.
+ */
+async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
+  if (!io.isRegistered(botName, state)) return reclaimBot(botName, state, io)
+  log(`[${botName}] Pinned session ended before it was ready — launching a fresh one`)
+  const wake = state.pendingWake
+  state.status = 'spawning'
+  let launched: Awaited<ReturnType<typeof spawnSession>> = null
+  let startedAt = 0
+  try {
+    const runDir = runDirFor(botName)
+    ensurePrivateDir(RUN_DIR)
+    ensurePrivateDir(runDir)
+    const pinPath = join(runDir, 'session.json')
+    if (existsSync(pinPath)) renameSync(pinPath, join(runDir, REJECTED_PIN))
+    // The file has to be there: without it the next launch would use --continue.
+    writePrivateFile(pinPath, '{}\n')
+    startedAt = Date.now()
+    launched = await spawnSession(botName, state.config, wake)
+  } catch (err: any) {
+    log(`[${botName}] Fresh launch failed: ${err.message}`)
+  }
+
+  if (launched) {
+    if (!io.isRegistered(botName, state)) {
+      restorePin(botName)
+      return endUnwantedSession(botName, state)
+    }
+    markLaunched(state, startedAt, launched.resume, wake, true)
+    state.sessionPid = launched.pid
+    return
+  }
+  state.freshRetried = true  // So that reclaiming restores the pin
+  await reclaimBot(botName, state, io, 'wake_lost')
+}
+
+/** One look at a bot, and whatever it calls for. Skipped while one is still running. */
+export async function monitorTick(botName: string, state: BotState, io: MonitorIO = monitorIO): Promise<void> {
+  if (state.tickRunning) return
+  state.tickRunning = true
+  try {
+    const hadWake = !!state.pendingWake
+    // The one step that waits comes first, so that what follows is read after it.
+    const sighting = await checkScreen(botName, state, io)
+    const input = gatherTick(botName, state, sighting)
+    const { transition, kill, notify } = decideTick(input)
+
+    if (transition === 'handoff') {
       log(`[${botName}] Session started — handing off gateway`)
       await disconnectBot(botName, state)
+      resetSessionState(state)
       state.status = 'active'
       state.sessionStartedAt = Date.now()
       state.reclaimAttempts = 0
-    } else if (!active && state.status === 'active') {
-      log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
-      state.sessionStartedAt = undefined
-      state.status = 'idle'
-      await connectBot(botName, state)
-
-      // Bounded retry: if reclaim keeps firing without ever transitioning to a
-      // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
-      // we're stuck in a tight loop. Exit so launchd/systemd restarts us clean.
-      // connectBot resets reclaimAttempts on successful login. The lock-monitor's
-      // hand-off branch also resets it. So this only counts true failures.
-      state.reclaimAttempts = (state.reclaimAttempts ?? 0) + 1
-      if (state.reclaimAttempts >= MAX_RECLAIM_ATTEMPTS) {
-        log(`[${botName}] Reclaim loop exhausted after ${state.reclaimAttempts} attempts — crash-restarting daemon`)
-        try {
-          await notifyOwner(`⚠️ Discord Sentinel: ${state.config.label} stuck in gateway-reclaim loop after ${state.reclaimAttempts} attempts. Crash-restarting daemon (KeepAlive will respawn).`)
-        } catch {}
-        setTimeout(() => process.exit(1), 1000)
-      }
-    } else if (active && state.status === 'active' && state.sessionStartedAt) {
-      // Check session timeout (opt-in: set timeout_hours in bots.json, 0 = disabled)
-      const timeoutHours = state.config.timeout_hours ?? 0
-      if (timeoutHours > 0) {
-        const elapsed = (Date.now() - state.sessionStartedAt) / (1000 * 60 * 60)
-        if (elapsed >= timeoutHours) {
-          log(`[${botName}] Session timed out after ${timeoutHours}h — killing`)
-          try {
-            const content = readFileSync(getLockPath(botName), 'utf8').trim()
-            const pid = parseInt(content, 10)
-            if (!isNaN(pid)) process.kill(pid, 'SIGTERM')
-          } catch {}
-          try { unlinkSync(getLockPath(botName)) } catch {}
-          try { execSync(`screen -S claude-${botName} -X quit 2>/dev/null`) } catch {}
-        }
-      }
-
-      // Rate-limit detection (default enabled; opt-out per bot via auto_recover_rate_limit=false)
-      const autoRecover = state.config.auto_recover_rate_limit !== false
-      if (autoRecover) {
-        state.rateLimitTickCount = (state.rateLimitTickCount ?? 0) + 1
-        if (state.rateLimitTickCount >= RATE_LIMIT_TICK_INTERVAL) {
-          state.rateLimitTickCount = 0
-          if (detectRateLimit(botName)) {
-            await recoverFromRateLimit(botName, state)
+    } else if (transition === 'reclaim') {
+      // The session may have died before a tick could report its last failure.
+      const { failure } = input
+      const unreported = failure && failure.at > input.failureHandledAt && state.noticeSent?.failureAt !== failure.at
+      if (unreported) state.failureHandledAt = failure.at
+      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined)
+    } else if (transition === 'respawn-fresh') {
+      await respawnFresh(botName, state, io)
+    } else {
+      const failed = notify?.startsWith('failure_') ? input.failure : undefined
+      const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at
+      // The last look before ending a session: is the lock's PID still it?
+      let screenIsGone = false
+      if (kill) {
+        const ids = io.listScreenIds()
+        if (!ids) {
+          // A listing that keeps failing must not go unnoticed.
+          state.skippedKills = (state.skippedKills ?? 0) + 1
+          if (state.skippedKills === 1 || state.skippedKills % SKIPPED_KILL_LOG_EVERY === 0) {
+            log(`[${botName}] Cannot list screen sessions — not ending ${botName} (${kill}) yet`)
           }
+          // The notice does not wait: this may never pass. The owner is told, so
+          // the death of this session is no news and its DM is answered.
+          if (notify && !alreadySent) {
+            state.noticeSent = { key: notify, failureAt: failed?.at }
+            state.expectReady = false
+            state.pendingWake = undefined
+            notifyBot(botName, state, notify, io, { urgent: true, type: failed?.type })
+          }
+          // Cannot tell, so end nothing yet. A kill the screen called for needs
+          // the screen read again, which the next tick then does.
+          if (input.screen) state.tickCount = (state.tickCount ?? 1) - 1
+          return
         }
+        state.skippedKills = 0
+        screenIsGone = !listsScreen(ids, botName)
+        if (kill === 'stale-screen' && !screenIsGone) {
+          state.screenMisses = 0
+          return
+        }
+      }
+      if (failed) state.failureHandledAt = failed.at
+      if (notify === 'not_ready') state.notReadyNotified = true
+      if (kill) {
+        log(`[${botName}] Ending session: ${kill}`)
+        // We ended it, so its death says nothing about the launch.
+        state.expectReady = false
+        // The owner asked for it, or is about to be told. Otherwise the DM stays
+        // pending, and reclaiming reports it lost.
+        if (kill === 'sleep' || notify) state.pendingWake = undefined
+        state.screenMisses = 0
+        state.limitPrompt = undefined
+        // Without its screen the PID may be anyone's by now: never signal it.
+        if (screenIsGone) dropStaleLock(botName)
+        else killSession(botName)
+        if (kill === 'sleep') rmSync(join(runDirFor(botName), 'sleep'), { recursive: true, force: true })
+      }
+      if (notify && !alreadySent) {
+        const answersWake = !!failed && hadWake
+        notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed?.type })
+        if (answersWake) state.pendingWake = undefined
       }
     }
-  }, 3000)
+  } finally {
+    state.tickRunning = false
+  }
+}
+
+export function startLockMonitor(botName: string, state: BotState) {
+  stopLockMonitor(state)  // One per bot: overlapping reloads can each ask for one
+  state.lockCheckTimer = setInterval(() => {
+    monitorTick(botName, state)
+      .catch(err => log(`[${botName}] Monitor error: ${err.message}`))
+      .finally(() => publishStatus())
+  }, MONITOR_INTERVAL_MS)
 }
 
 function stopLockMonitor(state: BotState) {
@@ -909,24 +2294,81 @@ function stopLockMonitor(state: BotState) {
 }
 
 // ── Registry management ────────────────────────────────────────────────────────
-function loadBots(): { config: PoolConfig; bots: Record<string, BotConfig> } {
-  try {
-    const raw = JSON.parse(readFileSync(BOTS_FILE, 'utf8'))
-    const { _config, ...botEntries } = raw
-    const config: PoolConfig = {
-      owner_id: _config?.owner_id ?? poolConfig.owner_id,
-      default_project: _config?.default_project ?? poolConfig.default_project,
-    }
-    return { config, bots: botEntries }
-  } catch {
-    log('No bots.json found or invalid — empty registry')
-    return { config: poolConfig, bots: {} }
+interface Registry {
+  config: PoolConfig
+  bots: Record<string, BotConfig>
+}
+
+/**
+ * Parse bots.json. Returns null when the text is not a JSON object. A setting
+ * missing from _config takes its default: an owner removed from the file must
+ * stop being authorised.
+ */
+export function parseRegistry(text: string, defaults: PoolConfig): Registry | null {
+  let raw: any
+  try { raw = JSON.parse(text) } catch { return null }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const { _config, ...botEntries } = raw
+  const owner = _config?.owner_id
+  const config: PoolConfig = {
+    // Text only: JSON.parse rounds an unquoted Discord id to another number.
+    owner_id: typeof owner === 'string' ? owner : '',
+    default_project: (typeof _config?.default_project === 'string' && _config.default_project) || defaults.default_project,
   }
+  // Not the same as cleared, which is absent, null or "".
+  if (owner !== undefined && owner !== null && typeof owner !== 'string') config.owner_id_malformed = true
+  return { config, bots: botEntries }
+}
+
+function loadBots(): Registry | null {
+  let text: string
+  try {
+    text = readFileSync(BOTS_FILE, 'utf8')
+  } catch {
+    log('No bots.json found — empty registry')
+    return { config: DEFAULT_POOL, bots: {} }
+  }
+  return parseRegistry(text, DEFAULT_POOL)
+}
+
+/** The registry entries that can be loaded, and a line about each that cannot. */
+export function usableBots(entries: Record<string, unknown>): { bots: Record<string, BotConfig>; problems: string[] } {
+  const bots: Record<string, BotConfig> = {}
+  const problems: string[] = []
+  for (const [name, entry] of Object.entries(entries)) {
+    // The value is never quoted back: it may hold a token.
+    if (!isValidBotName(name)) {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`)
+    } else if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof (entry as any).token !== 'string') {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: it needs to be an object with a "token" string`)
+    } else {
+      bots[name] = entry as BotConfig
+    }
+  }
+  return { bots, problems }
 }
 
 async function syncBots() {
-  const { config, bots: registry } = loadBots()
+  const loaded = loadBots()
+  if (!loaded) {
+    // A typo in a hand edit must not take every bot offline.
+    log('bots.json is not valid JSON — keeping the current bots until it is fixed')
+    return
+  }
+  const { config } = loaded
+  // Checked before anything uses a name: provisioning writes the token to a path
+  // built from it.
+  const { bots: registry, problems } = usableBots(loaded.bots)
+  for (const problem of problems) log(problem)
   poolConfig = config
+  if (poolConfig.owner_id_malformed) log('owner_id must be a quoted string in bots.json — DMs are ignored until it is')
+  else if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
+
+  // bots.json holds the bot tokens. Only tighten a mode that needs it: a chmod
+  // is itself a change the registry watcher reacts to.
+  try {
+    if (statSync(BOTS_FILE).mode & 0o077) chmodSync(BOTS_FILE, 0o600)
+  } catch {}
   const registryNames = new Set(Object.keys(registry))
 
   for (const [name, state] of bots) {
@@ -938,9 +2380,9 @@ async function syncBots() {
     }
   }
 
-  for (const [name, config] of Object.entries(registry)) {
-    provisionChannel(name, config)
+  provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id)
 
+  for (const [name, config] of Object.entries(registry)) {
     const existing = bots.get(name)
 
     if (existing) {
@@ -949,26 +2391,17 @@ async function syncBots() {
         stopLockMonitor(existing)
         await disconnectBot(name, existing)
         existing.config = config
-        provisionChannel(name, config)
-        await connectBot(name, existing)
-        startLockMonitor(name, existing)
+        await connectAndMonitor(name, existing)
       } else {
         existing.config = config
       }
     } else {
-      const state: BotState = {
-        config,
-        client: null,
-        status: 'idle',
-        retryCount: 0,
-        retryTimer: null,
-        lockCheckTimer: null,
-      }
+      const state = newBotState(config)
       bots.set(name, state)
-      await connectBot(name, state)
-      startLockMonitor(name, state)
+      await connectAndMonitor(name, state)
     }
   }
+  publishStatus()
 }
 
 // ── Watch bots.json for changes ────────────────────────────────────────────────
@@ -993,6 +2426,9 @@ function watchRegistry() {
 // ── Graceful shutdown ──────────────────────────────────────────────────────────
 async function shutdown() {
   log('Shutting down...')
+  // A stopped daemon must not be read as running while its file is still fresh.
+  publishStatus = () => {}
+  removeStatus()
   for (const [name, state] of bots) {
     stopLockMonitor(state)
     await disconnectBot(name, state)
@@ -1006,19 +2442,56 @@ process.on('SIGTERM', shutdown)
 // ── Main ───────────────────────────────────────────────────────────────────────
 // Guarded so sentinel.test.ts can import the helpers above without booting the
 // daemon. `bun sentinel.ts` (the launchd/systemd entrypoint) still runs all of this.
+if (import.meta.main && process.argv.includes('--selfcheck')) {
+  // Run by an update before this file replaces the daemon: getting here means it
+  // and its dependencies load. Starts nothing and writes nothing.
+  console.log(readVersion(join(import.meta.dir, 'package.json')) ?? readVersion(join(import.meta.dir, '..', 'package.json')) ?? 'unknown')
+  process.exit(0)
+}
+
 if (import.meta.main) {
+  createSentinelDirs()
+  restrictLogPermissions()
   log('Discord Sentinel starting...')
+  try { chmodSync(SENTINEL_DIR, 0o700) } catch {}  // tokens live here: bots.json and the spawn wrappers
+  pruneOldLogs()
+  setInterval(pruneOldLogs, DAY_MS)
+  if (process.env.CLAUDECODE) {
+    log('Started from inside a Claude Code session; its session markers are removed from the sessions this daemon starts')
+  }
+  // Read once: an update rewrites package.json before this process has exited.
+  const version = readVersion(join(SENTINEL_DIR, 'package.json')) ?? 'unknown'
+  const startedAt = Date.now()
+  const statusFile = join(SENTINEL_DIR, 'status.json')
+  publishStatus = createStatusPublisher(statusFile, now => buildStatus({
+    version, pid: process.pid, startedAt, now, bots, defaultProject: poolConfig.default_project,
+  }))
+  removeStatus = () => rmSync(statusFile, { force: true })
+  // Before any bot can start a session: completes an upgrade made by an older
+  // daemon, which copied only some of the files the sessions' hooks need.
+  removeObsoleteFiles(SENTINEL_DIR)
+  const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== '1'
+  const syncState = createSyncState()
+  const sync = (notify: SyncOptions['notify'], holdRestart = false) => runPluginSync({
+    destDir: SENTINEL_DIR, pluginsDir: PLUGINS_DIR, state: syncState, now: Date.now,
+    install: installDependencies, selfCheck: selfCheckDaemon, notify, holdRestart,
+    wakingBot: () => wakingBot(bots),
+    restart: () => process.exit(0),  // KeepAlive starts the new code
+  })
+  // The owner and the tokens are not loaded yet: hold messages, and any restart,
+  // until they are.
+  const bootMessages: string[] = []
+  if (autoSync) await sync(async message => { bootMessages.push(message) }, true)
+
   await syncBots()
+  for (const message of bootMessages) await notifyOwner(message)
+  if (syncState.restarting) await sync(notifyOwner)
   watchRegistry()
-  log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'any'}`)
+  setInterval(() => publishStatus(), STATUS_CHECK_MS)
+  log(`Sentinel running — managing ${bots.size} bot(s), owner: ${poolConfig.owner_id || 'not set — DMs ignored'}`)
 
   // Notify owner on startup (useful for crash recovery detection via launchd KeepAlive)
   notifyOwner(`Sentinel started — managing ${bots.size} bot(s)`).catch(() => {})
 
-  // Auto-sync from plugin cache: record baseline now, then poll every 60s.
-  // On a newer version detected, copies runtime files + exits so KeepAlive restarts us.
-  checkPluginUpdate().catch(err => log(`Initial plugin-sync check failed: ${err.message}`))
-  setInterval(() => {
-    checkPluginUpdate().catch(err => log(`Plugin-sync check failed: ${err.message}`))
-  }, PLUGIN_SYNC_INTERVAL_MS)
+  if (autoSync) setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS)
 }

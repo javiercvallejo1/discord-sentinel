@@ -1,35 +1,45 @@
 ---
 name: bots
 description: List all registered bots and their current status
-allowed_tools: ["Bash", "Read"]
+allowed-tools: Bash(~/.claude/discord-sentinel/doctor:*)
 ---
 
 # List Bots
 
-Show all registered bots with their status, project, and personality.
+Show every registered bot with its status, session and settings.
 
-## Gather info
+`bots.json` holds the bot tokens. Never open it with Read or `cat`.
 
-Read the bot registry:
+## Get the status
+
+Run exactly this, with no wrapper, pipe or extra command:
 ```bash
-cat ~/.claude/discord-sentinel/bots.json
+~/.claude/discord-sentinel/doctor --status
 ```
 
-For each bot (excluding `_config`), determine status:
-1. Check if lock file exists: `~/.claude/discord-sentinel/locks/<name>.lock`
-2. If lock exists, check if PID is alive: `kill -0 <pid> 2>/dev/null`
-3. Check if personality file exists: `~/.claude/discord-sentinel/personalities/<name>.md`
+If the shell reports that the file does not exist, the install is older than 2.0 or absent: point to `/update` (or `/install` if the daemon was never installed) and stop.
+
+It prints one JSON object:
+- `source`: where `status` and `session` come from: `daemon` (the running daemon) or `fallback` (the daemon's status is missing or more than two minutes old, so they come from lock files);
+- `service`: `running`, `stopped` or `unknown`;
+- `daemon`: `version`, `pid`, `started_at`, `updated_at` (UTC), or `null` in a fallback;
+- `config`: `owner_id`, `default_project`;
+- `bots`: per bot, `personality`, `status`, `session`, and its settings exactly as written in `bots.json`, `null` when unset: `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`.
+
+If `config` is null, there are no settings to show: if the command reported that `bots.json` is not valid JSON, point to `/doctor`, otherwise suggest `/install`; stop. If `bots` is empty, say no bots are registered and suggest `/add-bot`.
 
 ## Display
 
-Show a table or list with:
-- **Name** — bot identifier
-- **Label** — display name
-- **Status** — idle / active (PID) / offline
-- **Project** — working directory (or "default")
-- **Personality** — yes/no (with file path if yes)
+One table, one row per bot:
 
-Check if sentinel service is running:
-```bash
-launchctl list com.claude.discord-sentinel 2>/dev/null && echo "Sentinel: running" || echo "Sentinel: stopped"
-```
+| Name | Label | Status | Session | Project | Model | Effort | Permission mode | Personality |
+
+- **Session**: `—` if `session` is null. Otherwise `ready since <started_at>` if `ready` is true, `starting since <started_at>` if false, and `active (PID <pid>), readiness unknown` if `ready` is null.
+- **Project**: when null, `default (<config.default_project>)`, or `default (~/Documents)` if that is empty or null.
+- **Model** / **Effort**: `default` when null.
+- **Permission mode**: `bypass (default)` when null.
+- **Personality**: yes / no.
+
+Under the table, add one line for each bot that has `approval_channel` set or `idle_timeout_minutes` above 0, saying which: approval hook on (channel ID), idle timeout (minutes).
+
+Then state the daemon's version, PID and last update. If `source` is `fallback`, say instead that status and session came from lock files, and give the `service` state.

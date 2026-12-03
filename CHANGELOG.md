@@ -1,0 +1,91 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [2.0.0] - 2026-12-01
+
+Upgrading from 1.x? Read [Upgrading from 1.x](README.md#upgrading-from-1x).
+
+### Added
+
+- The DM that wakes a bot is handed to the new session and answered; nothing needs retyping.
+- Each bot resumes its own conversation instead of the newest one in the project folder.
+- Per-bot `permission_mode`. Modes other than `bypass` send permission prompts to the owner's DM.
+- Per-bot `idle_timeout_minutes`.
+- A wake is never lost silently: the owner is told when a session exits before answering, and when a DM arrives within 15 seconds of the previous wake and has to be sent again.
+- DMs to the owner for every kind of failed turn (authentication and account failures end the session), a session stuck on the trust prompt, a session that never reports ready, and an update that fails.
+- `/doctor`, including `doctor --status`, which the commands use to read bot state.
+- `add-bot --token-file` and `add-bot -` (token on stdin). `/add-bot` and `/configure` hand tokens over in a file that is deleted afterwards.
+- `status.json`, the daemon's published state, removed on a clean shutdown.
+- MIT `LICENSE`, and `shellcheck` in CI.
+
+### Changed
+
+- The daemon updates itself from the installed plugin by version, and deploys the files listed in `sentinel/runtime-files.txt`.
+- On start, the daemon restores missing or changed companion files, which completes an upgrade done by an older daemon.
+- An update installs dependencies first and checks that the new daemon loads before it replaces the running one; if either fails, the previous version keeps running. The restart waits while a bot is waking.
+- A saved conversation that cannot be resumed is retried fresh once, with the same message; if that fails too, the saved conversation is kept.
+- The usage-limit recovery needs the prompt on two consecutive checks. A session waiting for input is ended only if its last turn failed on the usage limit, and one in the middle of a turn only if its transcript did not change between the checks.
+- A turn failure recorded just before a session exits is still reported, and a notice is not held back when the daemon cannot list `screen` sessions. A failed or unfinished screen capture is ignored for that check. A bot removed from `bots.json` while logging in is not reconnected.
+- The daemon keeps each bot's allowlist in step with `owner_id`, including when it is cleared. `owner_id` must be a quoted string.
+- `/update` refreshes the plugin first, waits for the daemon to sync, reinstalls if it did not (unless the new version was rejected), and rewrites an old service unit.
+- On Linux, restarting the daemon no longer ends running bot sessions (`KillMode=process`; an existing unit is rewritten by the installer, which `/update` runs when the doctor asks).
+- A second install directory (`SENTINEL_DIR`) is installed without a service, and its uninstall and doctor leave the service alone.
+- `/sleep` is now a request file the daemon acts on, instead of the session killing its own process.
+- A session is treated as dead when its `screen` disappears, even if its process ID is in use. The daemon never signals a process whose `screen` session is gone.
+- Notifications are in English.
+- `/bots` and `/sentinel status` report sessions, settings and the daemon's state.
+
+### Removed
+
+- Global plugin hooks: nothing from this plugin runs in your other Claude Code sessions.
+- `sentinel-lock.sh` and the SessionStart hook script. Starting a bot session by hand, outside the daemon, is no longer supported.
+
+### Fixed
+
+- Command frontmatter used `allowed_tools`, which Claude Code ignores.
+- `/sentinel logs` shows the newest daily log, even on a day without one, and reads the log files on Linux.
+
+### Security
+
+- The text of DMs and bot tokens are no longer passed on command lines, where other users of the machine could read them (`add-bot` still accepts a token argument typed by hand).
+- Runtime files that hold tokens or messages are readable only by their owner, and the installer creates every state directory (`locks`, `logs`, `personalities`, `run`) private.
+- Removing `owner_id` from `bots.json` revokes that owner without a restart.
+- The approval hook blocks the tool call when Discord cannot be reached, and also covers file edits. Its request names the matched keyword and says when a long command is cut.
+- Commands pre-approve only narrow, read-only tools, and no longer read `bots.json`.
+- Tokens are redacted from daemon logs, log files are private, and daily daemon logs older than 30 days are deleted.
+- Bot names are validated.
+
+## [1.2.4] - 2026-12-01
+
+### Added
+
+- Per-bot `effort`.
+- The install, uninstall, add-bot and remove-bot scripts honour `SENTINEL_DIR`.
+
+## [1.2.3] - 2026-11-26
+
+- Only the configured owner's DMs start a session; exact `screen` name matching; the spawn script writes the lock.
+- Registry, restart and permission fixes; `/configure` added; tests run in CI.
+
+## [1.2.2] - 2026-11-09
+
+- Per-bot `model`; first-run install fixes; a bot with no saved conversation starts fresh instead of failing.
+- First tests; the daemon logs how each session was launched.
+
+## [1.2.1] - 2026-05-22
+
+- Idle presence is restored after gateway reconnects.
+
+## [1.2.0] - 2026-05-13
+
+- Auto-sync picks the plugin version by SemVer and refuses to downgrade.
+
+## [1.1.0] - 2026-05-12
+
+- Auto-recovery from the usage-limit prompt; auto-sync from the plugin cache.
+- Bounded gateway reclaim retries and more diagnostic logging.
+
+## [1.0.0] - 2026-04-13
+
+- Initial release. Linux (systemd) support, `/sleep`, personalities and the opt-in session timeout followed under the same version.

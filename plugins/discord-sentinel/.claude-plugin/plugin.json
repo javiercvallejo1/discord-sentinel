@@ -1,12 +1,13 @@
 {
   "name": "discord-sentinel",
-  "description": "Discord bot pool manager for Claude Code — per-bot personality, memory, auto-spawn sessions on DM",
-  "version": "1.2.2",
+  "description": "Run Claude Code sessions from Discord DMs: a daemon keeps your bots online and starts a session when you message one, with per-bot project, personality and permission mode",
+  "version": "2.0.0",
   "author": {
     "name": "Javier Vallejo"
   },
   "homepage": "https://github.com/javiercvallejo1/discord-sentinel",
   "repository": "https://github.com/javiercvallejo1/discord-sentinel",
+  "license": "MIT",
   "keywords": [
     "discord",
     "bot",

@@ -1,7 +1,6 @@
 ---
 name: install
-description: Set up the Discord Sentinel daemon, launchd service, and optionally install the remember plugin for bot memory
-allowed_tools: ["Bash", "Read", "Write"]
+description: Set up the Discord Sentinel daemon and its service, and optionally install the remember plugin for bot memory
 ---
 
 # Discord Sentinel — Setup Wizard
@@ -54,7 +53,7 @@ Run the install script:
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/install-daemon.sh" "${CLAUDE_PLUGIN_ROOT}"
 ```
 
-This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, generates a launchd plist, and starts the service.
+This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, registers the service (launchd on macOS, a systemd user unit on Linux), and starts it.
 
 ## Step 4: Configure owner
 
@@ -65,14 +64,17 @@ Also ask for their default project directory (suggest the current working direct
 
 Then update bots.json with both values:
 ```bash
-jq --arg id "<USER_ID>" --arg project "<PROJECT_DIR>" '._config.owner_id = $id | ._config.default_project = $project' ~/.claude/discord-sentinel/bots.json > /tmp/bots.tmp && mv /tmp/bots.tmp ~/.claude/discord-sentinel/bots.json
+cd ~/.claude/discord-sentinel
+( umask 077; jq --arg id "<USER_ID>" --arg project "<PROJECT_DIR>" '._config.owner_id = $id | ._config.default_project = $project' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
 ```
+
+The owner ID is required: bots ignore every DM until it is set.
 
 ## Step 5: Add first bot
 
 Ask: "Do you want to add your first bot now?"
 
-If yes, guide them to run `/add-bot` with their bot name and token.
+If yes, guide them to run `/add-bot` with their bot name; it asks for the token.
 
 ## Done
 

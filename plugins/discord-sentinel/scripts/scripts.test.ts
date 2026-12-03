@@ -1,0 +1,2097 @@
+import { describe, expect, test, beforeEach, afterEach } from 'bun:test'
+import {
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const BOT = 'test-agent'
+const SESSION_ID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
+const PERSONALITY = 'You are Testy, a bot with "quotes", `backticks` and $HOME left alone.'
+
+// `outer` holds only `dir`, so a test can prove nothing escaped $SENTINEL_DIR.
+let outer: string
+let dir: string
+
+/** Copy bot-hook.sh into `target`, which then plays the role of $SENTINEL_DIR. */
+function deployHook(target: string) {
+  mkdirSync(target, { recursive: true })
+  copyFileSync(join(import.meta.dir, 'bot-hook.sh'), join(target, 'bot-hook.sh'))
+  chmodSync(join(target, 'bot-hook.sh'), 0o755)
+}
+
+beforeEach(() => {
+  outer = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-hook-')))
+  dir = join(outer, 's')
+  deployHook(dir)
+})
+
+afterEach(() => {
+  rmSync(outer, { recursive: true, force: true })
+})
+
+function runHook(args: string[], stdin: unknown, opts: { sentinelDir?: string; path?: string } = {}) {
+  const sentinelDir = opts.sentinelDir ?? dir
+  const input = typeof stdin === 'string' ? stdin : JSON.stringify(stdin)
+  const r = Bun.spawnSync([join(sentinelDir, 'bot-hook.sh'), ...args], {
+    stdin: Buffer.from(input),
+    // HOME points inside the temp tree: the hook must never need the real one.
+    env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: sentinelDir },
+    cwd: sentinelDir,
+  })
+  return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
+}
+
+function writePersonality(sentinelDir = dir) {
+  mkdirSync(join(sentinelDir, 'personalities'), { recursive: true })
+  writeFileSync(join(sentinelDir, 'personalities', `${BOT}.md`), PERSONALITY + '\n')
+}
+
+/** A PATH holding the basic tools the hook uses, but no jq. */
+function pathWithoutJq(): string {
+  const bin = join(outer, 'bin')
+  mkdirSync(bin)
+  for (const tool of ['cat', 'date', 'mkdir', 'mv', 'touch', 'rm', 'dirname', 'mktemp', 'sed']) {
+    const real = Bun.which(tool)
+    if (!real) throw new Error(`missing tool ${tool}`)
+    symlinkSync(real, join(bin, tool))
+  }
+  return bin
+}
+
+const mode = (p: string) => statSync(p).mode & 0o777
+const runDir = () => join(dir, 'run', BOT)
+const hookLog = () => readFileSync(join(dir, 'logs', 'hook.log'), 'utf8')
+
+function sessionInstructions(sentinelDir = dir): string {
+  return [
+    '=== SESSION INSTRUCTIONS ===',
+    `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
+    `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
+    'The sentinel ends the session a few seconds later. Do not run anything else after that.',
+    '=== END SESSION INSTRUCTIONS ===',
+  ].join('\n')
+}
+
+const startInput = (source: string) => ({
+  session_id: SESSION_ID, transcript_path: '/t.jsonl', cwd: '/p', hook_event_name: 'SessionStart', source,
+})
+
+describe('bot-hook.sh session-start', () => {
+  test('writes session.json privately', () => {
+    const r = runHook(['session-start', BOT], startInput('resume'))
+    expect(r.code).toBe(0)
+    const file = join(runDir(), 'session.json')
+    const pin = JSON.parse(readFileSync(file, 'utf8'))
+    expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    expect(pin.session_id).toBe(SESSION_ID)
+    expect(pin.transcript_path).toBe('/t.jsonl')
+    expect(pin.source).toBe('resume')
+    expect(pin.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+    expect(mode(file)).toBe(0o600)
+    expect(mode(runDir())).toBe(0o700)
+    // no temp file left behind
+    expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+  })
+
+  test('marks the session ready with an empty private file', () => {
+    expect(runHook(['session-start', BOT], startInput('startup')).code).toBe(0)
+    const ready = join(runDir(), 'ready')
+    expect(readFileSync(ready, 'utf8')).toBe('')
+    expect(mode(ready)).toBe(0o600)
+  })
+
+  for (const [name, input] of [
+    ['malformed', 'not json {'], ['empty', ''], ['lacking a transcript path', '{"session_id":"x"}'],
+  ]) {
+    test(`marks the session ready, without a pin, when stdin is ${name}`, () => {
+      expect(runHook(['session-start', BOT], input).code).toBe(0)
+      expect(readdirSync(runDir())).toEqual(['ready'])
+    })
+  }
+
+  test('marks the session ready without jq', () => {
+    expect(runHook(['session-start', BOT], startInput('startup'), { path: pathWithoutJq() }).code).toBe(0)
+    expect(readdirSync(runDir())).toEqual(['ready'])
+  })
+
+  test('marks the session ready before jq reads the input', () => {
+    // A jq that fails, and records whether the marker already existed.
+    const bin = join(outer, 'jq-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'jq'),
+      `#!/bin/bash\n[ -e '${join(runDir(), 'ready')}' ] && echo yes >>'${join(outer, 'seen')}' || echo no >>'${join(outer, 'seen')}'\nexit 1\n`,
+      { mode: 0o755 })
+    runHook(['session-start', BOT], startInput('startup'), { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toMatch(/^(yes\n)+$/)
+  })
+
+  test('rewrites session.json on a later start', () => {
+    runHook(['session-start', BOT], startInput('startup'))
+    const file = join(runDir(), 'session.json')
+    const old = new Date('2020-01-01T00:00:00Z')
+    utimesSync(file, old, old)
+    runHook(['session-start', BOT], startInput('compact'))
+    expect(JSON.parse(readFileSync(file, 'utf8')).source).toBe('compact')
+    expect(statSync(file).mtimeMs).toBeGreaterThan(old.getTime())
+  })
+
+  for (const source of ['startup', 'resume', 'compact', 'clear']) {
+    test(`injects identity and session instructions (source ${source})`, () => {
+      writePersonality()
+      const r = runHook(['session-start', BOT], startInput(source))
+      expect(r.code).toBe(0)
+      expect(r.stdout).toContain(`=== BOT IDENTITY ===\n\n${PERSONALITY}\n`)
+      // The instructions come before the identity, which can be long.
+      expect(r.stdout).toBe(
+        `${sessionInstructions()}\n\n=== BOT IDENTITY ===\n\n${PERSONALITY}\n\n=== END BOT IDENTITY ===\n`)
+      expect(r.stdout).toContain(`touch '${dir}/run/${BOT}/sleep'`)
+      expect(r.stdout).not.toContain('ready message')
+      expect(r.stdout).not.toContain('kill $PPID')
+      expect(r.stdout).not.toContain('FIRST-RUN')
+    })
+  }
+
+  for (const source of ['startup', 'resume']) {
+    test(`without a personality, ${source} runs the interview`, () => {
+      const r = runHook(['session-start', BOT], startInput(source))
+      expect(r.code).toBe(0)
+      expect(r.stdout.startsWith(`${sessionInstructions()}\n\n=== FIRST-RUN SETUP ===\n`)).toBe(true)
+      expect(r.stdout.endsWith('=== END FIRST-RUN SETUP ===\n')).toBe(true)
+      expect(r.stdout).toContain(`${dir}/personalities/${BOT}.md`)
+      expect(r.stdout).toContain(sessionInstructions())
+      expect(r.stdout).not.toContain('FIRST session')
+      expect(r.stdout).not.toContain('ready message')
+      expect(r.stdout).not.toContain('kill $PPID')
+      expect(hookLog()).toContain(`source=${source} action=first-run`)
+    })
+  }
+
+  for (const source of ['compact', 'clear', 'something-else']) {
+    test(`without a personality, ${source} prints only the session instructions`, () => {
+      const r = runHook(['session-start', BOT], startInput(source))
+      expect(r.stdout).toBe(sessionInstructions() + '\n')
+      expect(hookLog()).toContain('action=instructions')
+    })
+  }
+
+  test('adds one line to hook.log', () => {
+    writePersonality()
+    runHook(['session-start', BOT], startInput('resume'))
+    const lines = hookLog().split('\n').filter(Boolean)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z hook=session-start bot=test-agent source=resume action=inject$/)
+    expect(mode(join(dir, 'logs', 'hook.log'))).toBe(0o600)
+    expect(mode(join(dir, 'logs'))).toBe(0o700)
+  })
+
+  test('a hostile source value cannot forge log lines', () => {
+    runHook(['session-start', BOT], startInput('resume\n2026-01-01T00:00:00Z hook=forged'))
+    expect(hookLog().split('\n').filter(Boolean)).toHaveLength(1)
+    expect(hookLog()).toContain('source=unknown')
+  })
+
+  test('quotes the sleep path when the directory contains an apostrophe', () => {
+    const odd = join(outer, "o'brien dir")
+    deployHook(odd)
+    const r = runHook(['session-start', BOT], startInput('resume'), { sentinelDir: odd })
+    const command = r.stdout.match(/run exactly: (.*)$/m)![1]
+    expect(Bun.spawnSync(['bash', '-c', command]).exitCode).toBe(0)
+    expect(existsSync(join(odd, 'run', BOT, 'sleep'))).toBe(true)
+  })
+
+  for (const [name, input] of [['malformed', 'not json {'], ['empty', ''], ['without a session id', '{"source":"resume"}']]) {
+    test(`${name} stdin exits 0, still injects, and keeps the previous pin`, () => {
+      writePersonality()
+      runHook(['session-start', BOT], startInput('startup'))
+      const before = readFileSync(join(runDir(), 'session.json'), 'utf8')
+      const r = runHook(['session-start', BOT], input)
+      expect(r.code).toBe(0)
+      expect(r.stdout).toContain(PERSONALITY)
+      expect(r.stdout).toContain(sessionInstructions())
+      expect(readFileSync(join(runDir(), 'session.json'), 'utf8')).toBe(before)
+      expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+    })
+  }
+
+  for (const [name, transcript] of [['missing', undefined], ['empty', ''], ['a number', 5], ['null', null]] as const) {
+    test(`a ${name} transcript_path leaves the previous pin alone`, () => {
+      runHook(['session-start', BOT], startInput('startup'))
+      const before = readFileSync(join(runDir(), 'session.json'), 'utf8')
+      const r = runHook(['session-start', BOT], { session_id: 'other', source: 'resume', transcript_path: transcript })
+      expect(r.code).toBe(0)
+      expect(readFileSync(join(runDir(), 'session.json'), 'utf8')).toBe(before)
+      expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+    })
+  }
+
+  test('without jq it still prints identity and instructions', () => {
+    writePersonality()
+    const r = runHook(['session-start', BOT], startInput('resume'), { path: pathWithoutJq() })
+    expect(r.code).toBe(0)
+    expect(r.stdout).toContain(PERSONALITY)
+    expect(r.stdout).toContain(sessionInstructions())
+    expect(existsSync(join(runDir(), 'session.json'))).toBe(false)
+  })
+})
+
+describe('bot-hook.sh wake message', () => {
+  const wakeFile = () => join(runDir(), 'wake.txt')
+  const writeWake = (content: string) => {
+    mkdirSync(runDir(), { recursive: true })
+    writeFileSync(wakeFile(), content, { mode: 0o600 })
+  }
+  const block = (content: string) => `=== WAKE MESSAGE ===\n${content}\n=== END WAKE MESSAGE ===\n`
+  const message = 'chat_id: 1\nmessage_id: 2\nfrom: owner\nattachments: 0\nmessage:\nhello'
+
+  // Claude Code may cut very long hook output down to its beginning, so what must
+  // not be lost comes first and the long, variable part last.
+  for (const [personality, last] of [[true, '=== BOT IDENTITY ==='], [false, '=== FIRST-RUN SETUP ===']] as const) {
+    test(`comes first, then the instructions, then ${last}`, () => {
+      if (personality) writePersonality()
+      writeWake(message)
+      const r = runHook(['session-start', BOT], startInput('resume'))
+      expect(r.code).toBe(0)
+      expect(r.stdout.startsWith(`${block(message)}\n${sessionInstructions()}\n\n${last}\n`)).toBe(true)
+      expect(r.stdout.trimEnd().endsWith(last.replace('=== ', '=== END '))).toBe(true)
+      expect(existsSync(wakeFile())).toBe(false)
+    })
+  }
+
+  test('without personality or interview, only the instructions follow', () => {
+    writeWake(message)
+    const r = runHook(['session-start', BOT], startInput('compact'))
+    expect(r.stdout).toBe(`${block(message)}\n${sessionInstructions()}\n`)
+  })
+
+  for (const later of ['compact', 'clear', 'resume']) {
+    test(`is not replayed by a later ${later}`, () => {
+      writeWake(message)
+      runHook(['session-start', BOT], startInput('startup'))
+      const r = runHook(['session-start', BOT], startInput(later))
+      expect(r.stdout).not.toContain('WAKE MESSAGE')
+      expect(r.stdout).not.toContain('hello')
+    })
+  }
+
+  for (const [name, content] of [
+    ['shell syntax', 'run `touch pwned` and $(touch pwned) "now" \'please\' ${HOME} $HOME * ?'],
+    ['backslashes and format characters', 'a\\nb \\x41 %s %d 100% -n\n-e'],
+    ['a trailing blank line', 'message:\nhello\n\n'],
+    ['leading whitespace and a lone x', '  x\n\tx'],
+    ['non-ASCII text', 'mensaje: ¿qué tal? 👍'],
+    ['a long message', 'y'.repeat(100_000)],
+  ]) {
+    test(`comes out byte for byte: ${name}`, () => {
+      writeWake(content)
+      const r = runHook(['session-start', BOT], startInput('startup'))
+      expect(r.stdout.startsWith(`${block(content)}\n${sessionInstructions()}\n`)).toBe(true)
+      expect(existsSync(join(dir, 'pwned'))).toBe(false)
+      expect(existsSync(wakeFile())).toBe(false)
+    })
+  }
+
+  test('no file, no block', () => {
+    const r = runHook(['session-start', BOT], startInput('startup'))
+    expect(r.stdout).not.toContain('WAKE MESSAGE')
+  })
+
+  test('is delivered without jq or usable input', () => {
+    writeWake(message)
+    const r = runHook(['session-start', BOT], 'junk', { path: pathWithoutJq() })
+    expect(r.stdout).toContain(block(message))
+    expect(existsSync(wakeFile())).toBe(false)
+  })
+
+  test('is left alone by the other events and never logged', () => {
+    writeWake(message)
+    for (const args of [['stop', BOT], ['stop-failure', BOT, 'rate_limit']]) {
+      expect(runHook(args, {}).stdout).toBe('')
+    }
+    expect(readFileSync(wakeFile(), 'utf8')).toBe(message)
+    runHook(['session-start', BOT], startInput('startup'))
+    expect(hookLog()).not.toContain('hello')
+  })
+})
+
+describe('bot-hook.sh stop', () => {
+  const idle = { session_id: SESSION_ID, background_tasks: [], session_crons: [] }
+  const stoppedAt = () => join(runDir(), 'stopped-at')
+
+  test('an idle stop creates an empty private stopped-at', () => {
+    const r = runHook(['stop', BOT], idle)
+    expect(r.code).toBe(0)
+    expect(r.stdout).toBe('')
+    expect(readFileSync(stoppedAt(), 'utf8')).toBe('')
+    expect(mode(stoppedAt())).toBe(0o600)
+    expect(mode(runDir())).toBe(0o700)
+  })
+
+  test('a later stop moves the mtime forward', () => {
+    runHook(['stop', BOT], idle)
+    const old = new Date('2020-01-01T00:00:00Z')
+    utimesSync(stoppedAt(), old, old)
+    runHook(['stop', BOT], idle)
+    expect(statSync(stoppedAt()).mtimeMs).toBeGreaterThan(old.getTime())
+  })
+
+  for (const [name, input] of [
+    ['a background task', { ...idle, background_tasks: [{ id: 'b1' }] }],
+    ['a session cron', { ...idle, session_crons: [{ id: 'c1' }] }],
+    ['malformed stdin', 'not json {'],
+    ['empty stdin', ''],
+  ] as const) {
+    test(`${name} removes an existing stopped-at`, () => {
+      runHook(['stop', BOT], idle)
+      const r = runHook(['stop', BOT], input)
+      expect(r.code).toBe(0)
+      expect(existsSync(stoppedAt())).toBe(false)
+    })
+  }
+
+  test('without jq no stopped-at is left', () => {
+    runHook(['stop', BOT], idle)
+    const r = runHook(['stop', BOT], idle, { path: pathWithoutJq() })
+    expect(r.code).toBe(0)
+    expect(existsSync(stoppedAt())).toBe(false)
+  })
+})
+
+describe('the ready marker', () => {
+  test('is only written by session-start', () => {
+    runHook(['stop', BOT], { background_tasks: [], session_crons: [] })
+    runHook(['stop-failure', BOT, 'rate_limit'], {})
+    expect(existsSync(join(runDir(), 'ready'))).toBe(false)
+  })
+})
+
+describe('the turn-ended marker', () => {
+  const marker = () => join(runDir(), 'turn-ended')
+  const idle = { background_tasks: [], session_crons: [] }
+  const events = [['stop', BOT], ['stop-failure', BOT, 'rate_limit']]
+
+  for (const args of events) {
+    test(`${args[0]} leaves an empty private file and moves its mtime on`, () => {
+      expect(runHook(args, idle).code).toBe(0)
+      expect(readFileSync(marker(), 'utf8')).toBe('')
+      expect(mode(marker())).toBe(0o600)
+      const old = new Date('2020-01-01T00:00:00Z')
+      utimesSync(marker(), old, old)
+      runHook(args, idle)
+      expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    })
+
+    for (const [name, input] of [['malformed', 'not json {'], ['empty', '']]) {
+      test(`${args[0]} writes it when stdin is ${name}`, () => {
+        runHook(args, input)
+        expect(existsSync(marker())).toBe(true)
+      })
+    }
+
+    test(`${args[0]} writes it without jq`, () => {
+      expect(runHook(args, idle, { path: pathWithoutJq() }).code).toBe(0)
+      expect(existsSync(marker())).toBe(true)
+    })
+  }
+
+  for (const [name, input] of [
+    ['background tasks', { ...idle, background_tasks: [{ id: 'b' }] }],
+    ['session crons', { ...idle, session_crons: [{ id: 'c' }] }],
+  ] as const) {
+    test(`stop with ${name} writes it and no stopped-at`, () => {
+      runHook(['stop', BOT], input)
+      expect(readdirSync(runDir())).toEqual(['turn-ended'])
+    })
+  }
+
+  test('stop-failure writes it even for a type it does not record', () => {
+    runHook(['stop-failure', BOT, 'Not A Type'], {})
+    expect(readdirSync(runDir())).toEqual(['turn-ended'])
+  })
+
+  test('stop-failure writes it only after the failure is recorded', () => {
+    // A touch that notes whether failure.json was there when turn-ended was made.
+    const bin = join(outer, 'touch-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'touch'), `#!/bin/bash
+case "$*" in
+  *turn-ended*) if [ -s '${join(runDir(), 'failure.json')}' ]; then echo recorded; else echo missing; fi >>'${join(outer, 'seen')}' ;;
+esac
+exec '${Bun.which('touch')}' "$@"
+`, { mode: 0o755 })
+    runHook(['stop-failure', BOT, 'rate_limit'], {}, { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toBe('recorded\n')
+  })
+
+  // The daemon tells a failed turn from a clean one by comparing the two mtimes:
+  // failure.json at least as new as turn-ended means the last turn failed.
+  const failureFile = () => join(runDir(), 'failure.json')
+  const mtimeNs = (p: string) => statSync(p, { bigint: true }).mtimeNs
+  const fail = (path?: string) => runHook(['stop-failure', BOT, 'rate_limit'], {}, { path })
+  const old = new Date('2020-01-01T00:00:00Z')
+
+  test('a failed turn leaves both files with exactly the same mtime', () => {
+    fail()
+    expect(mtimeNs(marker())).toBe(mtimeNs(failureFile()))
+    expect(mode(marker())).toBe(0o600)
+  })
+
+  test('a later clean stop is strictly newer than the failure', async () => {
+    fail()
+    const failed = mtimeNs(failureFile())
+    await Bun.sleep(20)
+    runHook(['stop', BOT], idle)
+    expect(mtimeNs(failureFile())).toBe(failed)
+    expect(mtimeNs(marker())).toBeGreaterThan(failed)
+  })
+
+  test('a second failed turn moves both together', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    fail()
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(mtimeNs(marker())).toBe(mtimeNs(failureFile()))
+  })
+
+  test('an unrecorded failure type gets the current time, not an earlier failure\'s', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    runHook(['stop-failure', BOT, 'Not A Type'], {})
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(statSync(failureFile()).mtimeMs).toBe(old.getTime())
+  })
+
+  test('a failure that cannot be written gets the current time too', () => {
+    fail()
+    for (const f of [failureFile(), marker()]) utimesSync(f, old, old)
+    const bin = join(outer, 'no-mktemp')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'mktemp'), '#!/bin/bash\nexit 1\n', { mode: 0o755 })
+    expect(fail(`${bin}:${process.env.PATH}`).code).toBe(0)
+    expect(statSync(marker()).mtimeMs).toBeGreaterThan(old.getTime())
+    expect(statSync(failureFile()).mtimeMs).toBe(old.getTime())
+  })
+
+  test('stop writes it before jq reads the input', () => {
+    const bin = join(outer, 'jq-spy')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'jq'),
+      `#!/bin/bash\n[ -e '${marker()}' ] && echo yes >>'${join(outer, 'seen')}' || echo no >>'${join(outer, 'seen')}'\nexit 1\n`,
+      { mode: 0o755 })
+    runHook(['stop', BOT], idle, { path: `${bin}:${process.env.PATH}` })
+    expect(readFileSync(join(outer, 'seen'), 'utf8')).toBe('yes\n')
+  })
+
+  test('session-start never writes it', () => {
+    runHook(['session-start', BOT], startInput('startup'))
+    expect(existsSync(marker())).toBe(false)
+  })
+})
+
+describe('bot-hook.sh stop-failure', () => {
+  test('writes failure.json and touches stopped-at', () => {
+    const r = runHook(['stop-failure', BOT, 'rate_limit'], { session_id: SESSION_ID })
+    expect(r.code).toBe(0)
+    expect(r.stdout).toBe('')
+    const file = join(runDir(), 'failure.json')
+    const failure = JSON.parse(readFileSync(file, 'utf8'))
+    expect(Object.keys(failure).sort()).toEqual(['at', 'error_type'])
+    expect(failure.error_type).toBe('rate_limit')
+    expect(failure.at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+    expect(mode(file)).toBe(0o600)
+    expect(mode(join(runDir(), 'stopped-at'))).toBe(0o600)
+    expect(readdirSync(runDir()).sort()).toEqual(['failure.json', 'stopped-at', 'turn-ended'])
+    expect(hookLog()).toContain('hook=stop-failure bot=test-agent type=rate_limit action=record')
+  })
+
+  test('needs neither jq nor valid stdin', () => {
+    const r = runHook(['stop-failure', BOT, 'billing_error'], 'junk', { path: pathWithoutJq() })
+    expect(r.code).toBe(0)
+    expect(JSON.parse(readFileSync(join(runDir(), 'failure.json'), 'utf8')).error_type).toBe('billing_error')
+  })
+
+  for (const type of ['', 'a"b', 'x y']) {
+    test(`ignores an invalid failure type ${JSON.stringify(type)}`, () => {
+      const r = runHook(['stop-failure', BOT, type], {})
+      expect(r.code).toBe(0)
+      expect(existsSync(join(runDir(), 'failure.json'))).toBe(false)
+    })
+  }
+})
+
+describe('bot-hook.sh refuses bad input', () => {
+  for (const bad of ['../x', '', 'a b', '-lead', 'a/b', '..', 'x'.repeat(65), 'tést-agent', 'test-agent\n../x']) {
+    test(`bot name ${JSON.stringify(bad)} writes nothing`, () => {
+      for (const args of [['session-start', bad], ['stop', bad], ['stop-failure', bad, 'rate_limit']]) {
+        const r = runHook(args, startInput('startup'))
+        expect(r.code).toBe(0)
+        expect(r.stdout).toBe('')
+      }
+      expect(readdirSync(dir)).toEqual(['bot-hook.sh'])
+      expect(readdirSync(outer)).toEqual(['s'])
+    })
+  }
+
+  test('an unknown event or no arguments writes nothing', () => {
+    for (const args of [['bogus', BOT], [] as string[]]) {
+      const r = runHook(args, startInput('startup'))
+      expect(r.code).toBe(0)
+      expect(r.stdout).toBe('')
+    }
+    expect(readdirSync(dir)).toEqual(['bot-hook.sh'])
+  })
+})
+
+// ── discord-approve.sh ──────────────────────────────────────────────────────
+
+const USER = '4242'
+const APPROVED = JSON.stringify([{ id: USER }])
+
+// Records every call and answers from the environment, by kind of request.
+const FAKE_CURL = `#!/bin/bash
+printf 'CALL %s\\n' "$*" >>"$FAKE_CURL_LOG"
+case "$*" in *"--config -"*) cat >>"$FAKE_CURL_LOG.stdin" ;; esac
+case "$*" in
+  *"-X POST"*) printf '%s' "$FAKE_SEND"; exit "\${FAKE_SEND_EXIT:-0}" ;;
+  *"-X PUT"* | *"-X PATCH"*) exit "\${FAKE_EDIT_EXIT:-0}" ;;
+  *%F0%9F%91%8D*) [ -z "$FAKE_POLL_SLEEP" ] || sleep "$FAKE_POLL_SLEEP"; printf '%s' "$FAKE_UP"; exit "\${FAKE_POLL_EXIT:-0}" ;;
+  *%F0%9F%91%8E*) [ -z "$FAKE_POLL_SLEEP" ] || sleep "$FAKE_POLL_SLEEP"; printf '%s' "$FAKE_DOWN"; exit "\${FAKE_POLL_EXIT:-0}" ;;
+esac
+exit 99
+`
+
+describe('discord-approve.sh', () => {
+  function runApprove(stdin: unknown, env: Record<string, string> = {},
+    opts: { path?: string; sentinelDir?: string } = {}) {
+    const sentinelDir = opts.sentinelDir ?? dir
+    const script = join(sentinelDir, 'discord-approve.sh')
+    copyFileSync(join(import.meta.dir, 'discord-approve.sh'), script)
+    chmodSync(script, 0o755)
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'curl'), FAKE_CURL, { mode: 0o755 })
+    const log = join(outer, 'curl.log')
+    rmSync(log, { force: true })
+    rmSync(`${log}.stdin`, { force: true })
+    const r = Bun.spawnSync([script], {
+      stdin: Buffer.from(typeof stdin === 'string' ? stdin : JSON.stringify(stdin)),
+      env: {
+        PATH: `${fakeBin}:${opts.path ?? process.env.PATH ?? ''}`,
+        HOME: dir,
+        FAKE_CURL_LOG: log,
+        FAKE_SEND: '{"id":"111"}',
+        FAKE_UP: APPROVED,
+        FAKE_DOWN: '[]',
+        DISCORD_APPROVE_BOT_TOKEN: 'test-token',
+        DISCORD_APPROVE_CHANNEL_ID: '999',
+        DISCORD_APPROVE_USER_ID: USER,
+        DISCORD_APPROVE_TIMEOUT: '1',
+        DISCORD_APPROVE_POLL_INTERVAL: '1',
+        ...env,
+      },
+      cwd: dir,
+      timeout: 15_000, // a hang guard, well above the ~3 s the slowest case needs
+    })
+    const calls = existsSync(log) ? readFileSync(log, 'utf8').split(/^CALL /m).filter(Boolean) : []
+    const curlStdin = existsSync(`${log}.stdin`) ? readFileSync(`${log}.stdin`, 'utf8') : ''
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString(), calls, curlStdin }
+  }
+
+  const bash = (command: string) => ({ tool_name: 'Bash', tool_input: { command } })
+  const sent = (calls: string[]) => calls.filter(c => c.includes('-X POST'))
+  const PUSH = bash('git push origin main')
+
+  for (const [name, env] of [['approved', {}], ['timed out', { FAKE_UP: '[]' }]] as const) {
+    test(`every request carries the token on stdin, never as an argument (${name})`, () => {
+      const r = runApprove(PUSH, env)
+      // send, two reactions, at least one poll, final edit
+      expect(r.calls.length).toBeGreaterThanOrEqual(5)
+      for (const call of r.calls) {
+        expect(call).not.toContain('test-token')
+        expect(call).toContain('--config -')
+        expect(call).toContain('--max-time 10')
+      }
+      expect(r.curlStdin).toBe('header = "Authorization: Bot test-token"\n'.repeat(r.calls.length))
+    })
+  }
+
+  for (const token of ['a b', 'a"b', 'a\\b', 'a\nurl = "http://x"']) {
+    test(`blocks without a request on the malformed token ${JSON.stringify(token)}`, () => {
+      const r = runApprove(PUSH, { DISCORD_APPROVE_BOT_TOKEN: token })
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('token')
+      expect(r.calls).toEqual([])
+    })
+  }
+
+  test('the request names the keyword that matched', () => {
+    const body = sent(runApprove(bash('psql -c "Drop Table users"')).calls)[0]
+    expect(body).toContain('**Matched:** `Drop Table`')
+    expect(body).not.toContain('characters')
+  })
+
+  test('the request for a file names the keyword that matched', () => {
+    const body = sent(runApprove({ tool_name: 'Edit', tool_input: { file_path: '/p/.env' } }).calls)[0]
+    expect(body).toContain('**Matched:** `.env`')
+  })
+
+  test('a cut command says its full length and why it was flagged', () => {
+    const command = `echo ${'a'.repeat(600)}; git push`
+    const body = sent(runApprove(bash(command)).calls)[0]
+    expect(body).toContain('**Matched:** `git push`')
+    expect(body).toContain(`showing the first 500 of ${command.length} characters`)
+    expect(body).not.toContain('a'.repeat(501))
+  })
+
+  test('a command of exactly 500 characters is not reported as cut', () => {
+    const command = `git push ${'a'.repeat(491)}`
+    expect(sent(runApprove(bash(command)).calls)[0]).not.toContain('showing the first')
+  })
+
+  test('blocks when the send returns no message id', () => {
+    const r = runApprove(PUSH, { FAKE_SEND: '{}' })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('approval request could not be sent')
+    expect(r.calls).toHaveLength(1)
+  })
+
+  for (const [name, env] of [
+    ['curl fails', { FAKE_SEND: '', FAKE_SEND_EXIT: '7' }],
+    ['curl fails after printing an id', { FAKE_SEND_EXIT: '28' }],
+    ['the answer is not JSON', { FAKE_SEND: '<html>502</html>' }],
+    ['the answer is empty', { FAKE_SEND: '' }],
+    ['the answer is an error object', { FAKE_SEND: '{"message":"Missing Access","code":50001}' }],
+    ['the id is not a Discord id', { FAKE_SEND: '{"id":"../../x"}' }],
+  ] as const) {
+    test(`blocks the send when ${name}`, () => {
+      const r = runApprove(PUSH, env)
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('approval request could not be sent')
+    })
+  }
+
+  for (const tool of ['Write', 'Edit', 'MultiEdit', 'NotebookEdit']) {
+    test(`${tool} on a sensitive path requests approval`, () => {
+      const key = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path'
+      const r = runApprove({ tool_name: tool, tool_input: { [key]: '/p/.env' } })
+      expect(r.code).toBe(0)
+      expect(sent(r.calls)).toHaveLength(1)
+      expect(sent(r.calls)[0]).toContain('/channels/999/messages')
+      expect(sent(r.calls)[0]).toContain(tool)
+      expect(sent(r.calls)[0]).toContain('/p/.env')
+    })
+  }
+
+  for (const input of [
+    { tool_name: 'Edit', tool_input: { file_path: '/p/src/app.ts' } },
+    { tool_name: 'Read', tool_input: { file_path: '/p/.env' } },
+    bash('ls -la'),
+  ]) {
+    test(`${input.tool_name} ${JSON.stringify(input.tool_input)} passes without a request`, () => {
+      const r = runApprove(input)
+      expect(r.code).toBe(0)
+      expect(r.calls).toEqual([])
+    })
+  }
+
+  for (const command of ['git push origin main', 'psql -c "DROP TABLE users"', 'echo ok\nrm -rf build',
+    'git push\n' + 'echo filler\n'.repeat(20000)]) {
+    test(`Bash ${JSON.stringify(command.slice(0, 30))} (${command.length} chars) requests approval`, () => {
+      const r = runApprove(bash(command))
+      expect(r.code).toBe(0)
+      expect(sent(r.calls)).toHaveLength(1)
+    })
+  }
+
+  test('a rejection blocks, with the reason on stderr', () => {
+    const r = runApprove(PUSH, { FAKE_UP: '[]', FAKE_DOWN: APPROVED })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('rejected')
+    expect(r.stdout).toBe('')
+  })
+
+  test('a failing message edit changes neither outcome', () => {
+    expect(runApprove(PUSH, { FAKE_EDIT_EXIT: '7' }).code).toBe(0)
+    expect(runApprove(PUSH, { FAKE_EDIT_EXIT: '7', FAKE_UP: '[]', FAKE_DOWN: APPROVED }).code).toBe(2)
+  })
+
+  for (const [name, env] of [
+    ['nobody reacts', { FAKE_UP: '[]' }],
+    ['someone else reacts', { FAKE_UP: '[{"id":"1"}]' }],
+    ['the poll returns nothing', { FAKE_UP: '', FAKE_DOWN: '' }],
+    ['the poll returns an error object', { FAKE_UP: `{"id":"${USER}"}` }],
+    ['the poll fails', { FAKE_UP: '', FAKE_DOWN: '', FAKE_POLL_EXIT: '7' }],
+    ['the timeout is not a number', { DISCORD_APPROVE_TIMEOUT: 'soon', DISCORD_APPROVE_USER_ID: '1' }],
+  ] as const) {
+    test(`blocks when ${name}`, () => {
+      const r = runApprove(PUSH, env)
+      expect(r.code).toBe(2)
+      expect(r.stderr).not.toBe('')
+    })
+  }
+
+  test('slow answers from Discord count against the timeout', () => {
+    const r = runApprove(PUSH, { FAKE_UP: '[]', FAKE_POLL_SLEEP: '1', DISCORD_APPROVE_TIMEOUT: '2' })
+    expect(r.code).toBe(2)
+    expect(r.calls.filter(c => c.includes('/reactions/') && !c.includes('-X PUT'))).toHaveLength(2)
+  }, 20_000)
+
+  const autoRejects = (calls: string[]) => sent(calls)[0].match(/Auto-rejects in (\d+)s/)?.[1]
+
+  for (const [given, used] of [
+    ['9999', '240'], ['241', '240'], ['1000', '240'], ['99999999999999999999', '240'],
+    ['240', '240'], ['30', '30'],
+  ]) {
+    test(`a timeout of ${given} waits at most ${used}s`, () => {
+      const r = runApprove(PUSH, { DISCORD_APPROVE_TIMEOUT: given })
+      expect(r.code).toBe(0)
+      expect(autoRejects(r.calls)).toBe(used)
+    })
+  }
+
+  test('a long poll interval is capped, so one wait cannot outlast the hook', () => {
+    const slept = join(outer, 'sleep.log')
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>'${slept}'\n`, { mode: 0o755 })
+    const r = runApprove(PUSH, { DISCORD_APPROVE_POLL_INTERVAL: '1000' })
+    expect(r.code).toBe(0)
+    expect(readFileSync(slept, 'utf8')).toBe('10\n')
+  })
+
+  test('a zero poll interval still ends', () => {
+    const r = runApprove(PUSH, { FAKE_UP: '[]', DISCORD_APPROVE_POLL_INTERVAL: '0' })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('timed out')
+  }, 20_000)
+
+  for (const [name, input] of [
+    ['malformed input', 'not json {'],
+    ['empty input', ''],
+    ['no tool name', '{}'],
+    ['a Bash call without a command', '{"tool_name":"Bash","tool_input":{}}'],
+    ['an Edit call without a path', '{"tool_name":"Edit","tool_input":{}}'],
+  ]) {
+    test(`blocks on ${name}`, () => {
+      const r = runApprove(input)
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('blocked')
+      expect(r.calls).toEqual([])
+    })
+  }
+
+  test('blocks when jq is missing', () => {
+    const r = runApprove(bash('ls -la'), {}, { path: pathWithoutJq() })
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('jq')
+    expect(r.calls).toEqual([])
+  })
+
+  describe("the bot's own sleep command", () => {
+    const SLEEPER = 'test-salesforce'
+    const asBot = { DISCORD_BOT_NAME: SLEEPER }
+    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/sleep'`
+
+    for (const [name, wrap] of [
+      ['exactly', (c: string) => c],
+      ['with surrounding whitespace', (c: string) => `  \t${c} \n\n`],
+    ] as const) {
+      test(`passes without a request when given ${name}`, () => {
+        const r = runApprove(bash(wrap(sleepCommand())), asBot)
+        expect(r.code).toBe(0)
+        expect(r.calls).toEqual([])
+      })
+    }
+
+    for (const [name, wrap] of [
+      ['a second command follows', (c: string) => `${c}; rm -rf /tmp/x`],
+      ['a second line follows', (c: string) => `${c}\ngit push`],
+      ['a command precedes', (c: string) => `rm -rf /tmp/x; ${c}`],
+      ['another file is added', (c: string) => `${c} /tmp/force`],
+      ['it targets another bot', (c: string) => c.replace(SLEEPER, 'test-force-other')],
+      ['padding hides a second command', (c: string) => `${c}${' '.repeat(5000)}; reboot`],
+    ] as const) {
+      test(`still requests approval when ${name}`, () => {
+        const r = runApprove(bash(wrap(sleepCommand())), asBot)
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
+
+    for (const [name, botName] of [['unset', ''], ['invalid', '../run/test-salesforce']]) {
+      test(`there is no exemption when DISCORD_BOT_NAME is ${name}`, () => {
+        const command = botName ? `touch '${dir}/run/${botName}/sleep'` : sleepCommand()
+        const r = runApprove(bash(command), { DISCORD_BOT_NAME: botName })
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
+
+    test('matches what bot-hook.sh prints, even with an apostrophe in the directory', () => {
+      const odd = join(outer, "o'brien force")
+      deployHook(odd)
+      const hook = runHook(['session-start', SLEEPER], startInput('resume'), { sentinelDir: odd })
+      const command = hook.stdout.match(/run exactly: (.*)$/m)![1]
+      const r = runApprove(bash(command), asBot, { sentinelDir: odd })
+      expect(r.code).toBe(0)
+      expect(r.calls).toEqual([])
+    })
+  })
+
+  for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {
+    test(`stays inert without ${unset}`, () => {
+      const r = runApprove(PUSH, { [unset]: '' })
+      expect(r.code).toBe(0)
+      expect(r.calls).toEqual([])
+    })
+  }
+})
+
+// ── install-daemon.sh and uninstall-daemon.sh ───────────────────────────────
+
+describe('install and uninstall', () => {
+  const REPO_PLUGIN = join(import.meta.dir, '..')
+  let plugin: string // temporary copy of the plugin tree
+  let home: string // temporary HOME, which must stay empty
+  let target: string // temporary SENTINEL_DIR
+  let tripwires: string
+
+  type Entry = { src: string; dst: string; mode: number }
+  const manifest = (): Entry[] =>
+    readFileSync(join(plugin, 'sentinel', 'runtime-files.txt'), 'utf8')
+      .split('\n')
+      .map(line => line.replace(/#.*/, ''))
+      .filter(line => line.trim())
+      .map(line => {
+        const [src, dst, mode] = line.split('\t')
+        return { src, dst, mode: parseInt(mode, 8) }
+      })
+
+  beforeEach(() => {
+    plugin = join(outer, 'plugin')
+    home = join(outer, 'home')
+    target = join(outer, 'install')
+    tripwires = join(outer, 'tripwires')
+    for (const d of [join(plugin, 'sentinel'), join(plugin, 'scripts'), home, tripwires]) {
+      mkdirSync(d, { recursive: true })
+    }
+    copyFileSync(join(REPO_PLUGIN, 'sentinel', 'runtime-files.txt'), join(plugin, 'sentinel', 'runtime-files.txt'))
+    for (const { src } of manifest()) {
+      copyFileSync(join(REPO_PLUGIN, src), join(plugin, src))
+      // Wrong on purpose: the installer has to apply the manifest's mode.
+      chmodSync(join(plugin, src), 0o700)
+    }
+    for (const script of ['install-daemon.sh', 'uninstall-daemon.sh']) {
+      copyFileSync(join(import.meta.dir, script), join(plugin, 'scripts', script))
+      chmodSync(join(plugin, 'scripts', script), 0o755)
+    }
+    // Anything that would reach the service, Claude Code or the network records
+    // the attempt instead.
+    for (const tool of ['launchctl', 'systemctl', 'loginctl', 'claude', 'bun', 'curl']) {
+      writeFileSync(join(tripwires, tool),
+        `#!/bin/bash\necho "${tool} $*" >>'${join(outer, 'tripped.log')}'\n`, { mode: 0o755 })
+    }
+  })
+
+  /** The only way these tests run the two scripts: all four switches set. */
+  function run(script: string, args: string[] = []) {
+    const r = Bun.spawnSync([script, ...args], {
+      env: {
+        PATH: `${tripwires}:${process.env.PATH ?? ''}`,
+        HOME: home,
+        SENTINEL_DIR: target,
+        SENTINEL_SKIP_SERVICE: '1',
+        SENTINEL_SKIP_DEPS: '1',
+      },
+      cwd: outer,
+      timeout: 15_000,
+    })
+    expect(readdirSync(home)).toEqual([])
+    expect(existsSync(join(outer, 'tripped.log'))).toBe(false)
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
+  }
+  const install = () => run(join(plugin, 'scripts', 'install-daemon.sh'), [plugin])
+  const uninstall = () => run(join(plugin, 'scripts', 'uninstall-daemon.sh'))
+
+  const put = (path: string, text: string, fileMode = 0o644) => {
+    mkdirSync(join(target, path, '..'), { recursive: true })
+    writeFileSync(join(target, path), text)
+    chmodSync(join(target, path), fileMode)
+  }
+  const read = (path: string) => readFileSync(join(target, path), 'utf8')
+
+  test('installs every manifest entry with its mode', () => {
+    const r = install()
+    expect(r.code).toBe(0)
+    expect(manifest().length).toBeGreaterThanOrEqual(10)
+    for (const { src, dst, mode: wanted } of manifest()) {
+      expect([dst, read(dst)]).toEqual([dst, readFileSync(join(plugin, src), 'utf8')])
+      expect([dst, mode(join(target, dst))]).toEqual([dst, wanted])
+    }
+  })
+
+  const STATE_DIRS = ['locks', 'logs', 'personalities', 'run']
+
+  test('creates private directories and bots.json', () => {
+    install()
+    for (const d of ['.', ...STATE_DIRS]) expect([d, mode(join(target, d))]).toEqual([d, 0o700])
+    expect(mode(join(target, 'bots.json'))).toBe(0o600)
+    expect(JSON.parse(read('bots.json'))).toEqual({ _config: { owner_id: '', default_project: '' } })
+  })
+
+  test('upgrades an existing install without touching user data', () => {
+    chmodSync(outer, 0o755)
+    put('bots.json', '{"_config":{"owner_id":"1"}}\n')
+    put('personalities/x.md', 'me\n')
+    put('sentinel-lock.sh', 'old\n', 0o755)
+    put('session-start-hook.sh', 'old\n', 0o755)
+    put('logs/a.log', 'a\n')
+    put('logs/b.log', 'b\n')
+    put('sentinel.ts', 'old\n', 0o600)
+    for (const d of STATE_DIRS) {
+      mkdirSync(join(target, d), { recursive: true })
+      chmodSync(join(target, d), 0o755)
+    }
+    chmodSync(target, 0o755)
+
+    expect(install().code).toBe(0)
+    expect(install().code).toBe(0)
+
+    expect(existsSync(join(target, 'sentinel-lock.sh'))).toBe(false)
+    expect(existsSync(join(target, 'session-start-hook.sh'))).toBe(false)
+    expect(read('bots.json')).toBe('{"_config":{"owner_id":"1"}}\n')
+    expect(mode(join(target, 'bots.json'))).toBe(0o600)
+    expect(read('personalities/x.md')).toBe('me\n')
+    expect(read('sentinel.ts')).not.toBe('old\n')
+    expect(mode(join(target, 'sentinel.ts'))).toBe(0o644)
+    for (const f of ['logs/a.log', 'logs/b.log']) expect(mode(join(target, f))).toBe(0o600)
+    for (const d of ['.', ...STATE_DIRS]) expect([d, mode(join(target, d))]).toEqual([d, 0o700])
+  })
+
+  test('copies what the manifest says, skipping comments and blank lines', () => {
+    writeFileSync(join(plugin, 'extra file.txt'), 'extra\n')
+    writeFileSync(join(plugin, 'sentinel', 'runtime-files.txt'),
+      '# a comment\n\nsentinel/runtime-files.txt\truntime-files.txt\t644\n' +
+      '   # indented comment\nextra file.txt\textra\t600') // no final newline
+    const r = install()
+    expect(r.code).toBe(0)
+    expect(read('extra')).toBe('extra\n')
+    expect(mode(join(target, 'extra'))).toBe(0o600)
+    expect(existsSync(join(target, 'sentinel.ts'))).toBe(false)
+  })
+
+  for (const missing of ['scripts/doctor.sh', 'bun.lock']) {
+    test(`a missing source (${missing}) is an error and nothing is written`, () => {
+      rmSync(join(plugin, missing))
+      const r = install()
+      expect(r.code).not.toBe(0)
+      expect(r.stderr).toContain(missing)
+      expect(existsSync(target)).toBe(false)
+    })
+  }
+
+  test('fails clearly without a manifest', () => {
+    rmSync(join(plugin, 'sentinel', 'runtime-files.txt'))
+    const r = install()
+    expect(r.code).not.toBe(0)
+    expect(r.stderr).toContain('runtime-files.txt')
+  })
+
+  for (const line of [
+    'package.json\t../escape\t644',
+    '../package.json\tpackage.json\t644',
+    'package.json\tbots.json\t644',
+    'package.json\tpackage.json',
+    'package.json\tpackage.json\tu+x',
+  ]) {
+    test(`refuses the manifest line ${JSON.stringify(line)}`, () => {
+      writeFileSync(join(plugin, 'sentinel', 'runtime-files.txt'), line + '\n')
+      const r = install()
+      expect(r.code).not.toBe(0)
+      expect(r.stderr).toContain('runtime-files.txt')
+      expect(existsSync(join(outer, 'escape'))).toBe(false)
+    })
+  }
+
+  for (const [name, runUninstall] of [
+    ['from the plugin', () => uninstall()],
+    ['as the deployed copy', () => run(join(target, 'uninstall'))],
+  ] as const) {
+    test(`uninstall ${name} removes deployed files and keeps bot data`, () => {
+      install()
+      put('personalities/x.md', 'me\n')
+      put('run/test-agent/session.json', '{}\n')
+      put('logs/a.log', 'a\n')
+      put('notes.txt', 'mine\n')
+      const bots = read('bots.json')
+      const deployed = manifest().map(e => e.dst)
+
+      expect(runUninstall().code).toBe(0)
+
+      expect(deployed.filter(f => existsSync(join(target, f)))).toEqual([])
+      expect(read('bots.json')).toBe(bots)
+      expect(read('personalities/x.md')).toBe('me\n')
+      expect(read('run/test-agent/session.json')).toBe('{}\n')
+      expect(read('logs/a.log')).toBe('a\n')
+      expect(read('notes.txt')).toBe('mine\n')
+    })
+  }
+
+  test('uninstall never removes bot data, whatever the deployed manifest says', () => {
+    install()
+    put('personalities/x.md', 'me\n')
+    put('runtime-files.txt', 'a\tbots.json\t600\nb\tpersonalities/x.md\t644\nc\t../home\t644\n')
+    expect(uninstall().code).toBe(0)
+    expect(existsSync(join(target, 'bots.json'))).toBe(true)
+    expect(read('personalities/x.md')).toBe('me\n')
+  })
+
+  test('uninstall ignores comments in the manifest', () => {
+    install()
+    put('keep', 'k\n')
+    put('gone', 'g\n')
+    put('also-gone', 'g\n')
+    put('runtime-files.txt', '# x\tkeep\t644\n  #\tkeep\t644\n\na\tgone\t644 # note\nb\talso-gone\t644')
+    expect(uninstall().code).toBe(0)
+    expect(existsSync(join(target, 'keep'))).toBe(true)
+    expect(existsSync(join(target, 'gone'))).toBe(false)
+    expect(existsSync(join(target, 'also-gone'))).toBe(false)
+  })
+
+  test('uninstall of an install without a manifest uses the plugin manifest', () => {
+    install()
+    rmSync(join(target, 'runtime-files.txt'))
+    expect(uninstall().code).toBe(0)
+    expect(existsSync(join(target, 'sentinel.ts'))).toBe(false)
+    expect(existsSync(join(target, 'bots.json'))).toBe(true)
+  })
+})
+
+// ── doctor.sh ───────────────────────────────────────────────────────────────
+
+describe('doctor.sh', () => {
+  const REPO_PLUGIN = join(import.meta.dir, '..')
+  // Deliberately not token-shaped: only reading bots.json can reveal it.
+  const TOKEN = 'test-secret-token-value'
+  // Assembled so that no token-shaped literal sits in the repository.
+  const SHAPED = 'M'.repeat(24) + '.' + 'a'.repeat(6) + '.' + 'b'.repeat(27)
+
+  let target: string // the temporary install doctor looks at
+  let home: string
+  let project: string
+  let fakes: string
+
+  const put = (path: string, text: string, fileMode = 0o600) => {
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, text)
+    chmodSync(path, fileMode)
+  }
+  const inTarget = (path: string) => join(target, path)
+  const fake = (name: string, body: string) => put(join(fakes, name), `#!/bin/bash\n${body}\n`, 0o755)
+  const sibling = (name: string) => join(outer, name)
+
+  type Bot = Record<string, unknown>
+  const writeBots = (bots: Record<string, Bot>, config: Bot = { owner_id: '123456789' }, fileMode = 0o600) =>
+    put(inTarget('bots.json'), JSON.stringify({ _config: config, ...bots }, null, 2), fileMode)
+  const oneBot = (extra: Bot = {}) => writeBots({ 'test-one': { token: TOKEN, label: 'One', project, ...extra } })
+  const trust = (...paths: string[]) =>
+    put(join(home, '.claude.json'),
+      JSON.stringify({ projects: Object.fromEntries(paths.map(p => [p, { hasTrustDialogAccepted: true }])) }))
+  const installedPlugin = (...entries: Array<[version: string, lastUpdated: string]>) => {
+    const list = entries.map(([version, lastUpdated]) => {
+      const installPath = sibling(`plugin-${version}`)
+      put(join(installPath, '.claude-plugin', 'plugin.json'), JSON.stringify({ version }))
+      return { installPath, lastUpdated }
+    })
+    put(join(home, '.claude', 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list } }))
+  }
+  /** A screen whose -ls lists exactly these session names. */
+  const screens = (...names: string[]) => {
+    const rows = names.map((n, i) => `\\t${1000 + i}.${n}\\t(Detached)\\n`).join('')
+    fake('screen', names.length
+      ? `printf 'There are screens on:\\n${rows}${names.length} Sockets in /tmp/x.\\n'`
+      : `echo 'No Sockets found in /tmp/x.'; exit 1`)
+  }
+
+  beforeEach(() => {
+    target = sibling('install')
+    home = sibling('home')
+    project = sibling('projects/app')
+    fakes = sibling('doctor-fakes')
+    for (const d of [target, home, project, fakes, inTarget('logs'), inTarget('locks'),
+      inTarget('personalities'), inTarget('run')]) mkdirSync(d, { recursive: true })
+    chmodSync(inTarget('logs'), 0o700)
+    copyFileSync(join(import.meta.dir, 'doctor.sh'), inTarget('doctor'))
+    chmodSync(inTarget('doctor'), 0o755)
+    put(inTarget('package.json'), '{"version":"2.0.0"}')
+    put(inTarget('sentinel.ts'), '')
+    for (const tool of ['claude', 'launchctl', 'systemctl']) {
+      fake(tool, `echo "${tool} $*" >>'${sibling('tripped.log')}'`)
+    }
+    // Records arguments and stdin apart; answers with the status in the environment.
+    fake('curl', `printf '%s\\n' "$*" >>'${sibling('curl.args')}'\ncat >>'${sibling('curl.stdin')}'\nprintf '%s' "\${FAKE_HTTP:-200}"\nexit "\${FAKE_CURL_EXIT:-0}"`)
+    screens()
+    oneBot()
+    put(inTarget('personalities/test-one.md'), 'me\n')
+    trust(project)
+    installedPlugin(['2.0.0', '2026-12-01T00:00:00Z'])
+  })
+
+  function doctor(args: string[] = [], opts: { env?: Record<string, string>; script?: string; path?: string } = {}) {
+    const r = Bun.spawnSync([opts.script ?? inTarget('doctor'), ...args], {
+      env: {
+        PATH: `${fakes}:${opts.path ?? process.env.PATH ?? ''}`,
+        HOME: home,
+        SENTINEL_SKIP_SERVICE: '1',
+        ...opts.env,
+      },
+      cwd: outer,
+      timeout: 15_000,
+    })
+    const stdout = r.stdout.toString()
+    const stderr = r.stderr.toString()
+    // Nothing may call claude or reach the service, and no secret may be printed.
+    expect(existsSync(sibling('tripped.log'))).toBe(false)
+    for (const secret of [TOKEN, SHAPED]) expect(stdout + stderr).not.toContain(secret)
+    const lines = stdout.split('\n').filter(Boolean)
+    const find = (level: string, id: string) => lines.filter(l => l.startsWith(`${level} ${id} — `))
+    return { code: r.exitCode, stdout, stderr, lines, find }
+  }
+
+  describe('checks', () => {
+    test('a healthy install has no FAIL and exits 0', () => {
+      const r = doctor()
+      expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
+      expect(r.code).toBe(0)
+      for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'relay', 'logs']) {
+        expect([id, r.find('PASS', id).length]).toEqual([id, 1])
+      }
+      expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
+      expect(existsSync(sibling('curl.args'))).toBe(false)
+    })
+
+    test('a freshly installed directory passes, checked by its deployed copy', () => {
+      rmSync(target, { recursive: true })
+      const install = Bun.spawnSync([join(import.meta.dir, 'install-daemon.sh'), REPO_PLUGIN], {
+        env: {
+          PATH: `${fakes}:${process.env.PATH ?? ''}`, HOME: home, SENTINEL_DIR: target,
+          SENTINEL_SKIP_SERVICE: '1', SENTINEL_SKIP_DEPS: '1',
+        },
+        cwd: outer,
+      })
+      expect(install.exitCode).toBe(0)
+      // The installer's own bots.json: no owner and no bots yet.
+      const r = doctor()
+      expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
+      expect(r.find('WARN', 'registry')).toEqual(
+        ['WARN registry — _config.owner_id is not set; set it before adding a bot (/configure)'])
+      expect(r.code).toBe(0)
+    })
+
+    test('SENTINEL_DIR overrides the directory of the script', () => {
+      const elsewhere = sibling('elsewhere-doctor')
+      copyFileSync(inTarget('doctor'), elsewhere)
+      chmodSync(elsewhere, 0o755)
+      const r = doctor([], { script: elsewhere, env: { SENTINEL_DIR: target } })
+      expect(r.find('PASS', 'registry')).toHaveLength(1)
+      expect(r.code).toBe(0)
+    })
+
+    test('a missing dependency fails deps', () => {
+      const bin = pathWithoutJq()
+      const r = doctor([], { path: bin })
+      expect(r.find('FAIL', 'deps')[0]).toContain('jq')
+      expect(r.code).toBe(1)
+    })
+
+    for (const [name, arrange, wanted] of [
+      ['mode 0644', () => chmodSync(inTarget('bots.json'), 0o644), '0600'],
+      ['no file', () => rmSync(inTarget('bots.json')), 'bots.json'],
+      ['invalid JSON', () => put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`), 'JSON'],
+      ['no owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: '' }),
+        '_config.owner_id is not set, so every DM is ignored'],
+      ['a null owner_id and a bot', () => writeBots({ 'test-one': { token: TOKEN, project } }, { owner_id: null }),
+        '_config.owner_id is not set, so every DM is ignored'],
+      ['no owner_id and only an invalid bot', () => writeBots({ '../x': { token: TOKEN } }, {}), 'owner_id'],
+      ['an invalid bot name', () => writeBots({ '../x': { token: TOKEN } }), '../x'],
+      ['a token as a bot name', () => writeBots({ [SHAPED]: { token: TOKEN } }), '[redacted]'],
+      ['an entry that is not an object', () => put(inTarget('bots.json'),
+        `{"_config":{"owner_id":"1"},"test-one":"${TOKEN}"}`), 'test-one'],
+      ['a bot without a token', () => writeBots({ 'test-one': { project } }), 'token'],
+    ] as const) {
+      test(`registry fails on ${name}`, () => {
+        arrange()
+        const r = doctor()
+        expect(r.find('FAIL', 'registry')).toHaveLength(1)
+        expect(r.find('FAIL', 'registry')[0]).toContain(wanted)
+        expect(r.code).toBe(1)
+      })
+    }
+
+    for (const [name, config] of [['empty', { owner_id: '' }], ['absent', {}], ['null', { owner_id: null }]] as const) {
+      test(`registry only warns about an ${name} owner_id while no bot is registered`, () => {
+        writeBots({}, config)
+        const r = doctor()
+        expect(r.find('WARN', 'registry')).toHaveLength(1)
+        expect(r.find('FAIL', 'registry')).toEqual([])
+        expect(r.code).toBe(0)
+      })
+    }
+
+    // A Discord id does not survive as a JSON number, and the daemon ignores one.
+    for (const [name, owner] of [
+      ['an unquoted number', 123456789012345678], ['zero', 0], ['a boolean', true], ['false', false],
+      ['an array', ['1']], ['an object', { id: '1' }],
+    ] as const) {
+      for (const [registered, bots] of [
+        ['with a bot', () => ({ 'test-one': { token: TOKEN, project } })], ['without bots', () => ({})],
+      ] as const) {
+        test(`registry fails on an owner_id that is ${name}, ${registered}`, () => {
+          writeBots(bots() as Record<string, Bot>, { owner_id: owner })
+          const r = doctor()
+          expect(r.find('FAIL', 'registry')).toEqual(['FAIL registry — _config.owner_id must be a quoted string'])
+          expect(r.find('WARN', 'registry')).toEqual([])
+          expect(r.code).toBe(1)
+        })
+      }
+    }
+
+    test('registry warns about an unknown permission_mode', () => {
+      oneBot({ permission_mode: 'atuo' })
+      const r = doctor()
+      expect(r.find('WARN', 'registry')[0]).toContain('atuo')
+      expect(r.code).toBe(0)
+    })
+
+    test('a token pasted into another field is not printed', () => {
+      oneBot({ project: `/nope/${TOKEN}`, permission_mode: SHAPED })
+      doctor()
+      doctor(['--status'])
+    })
+
+    test('a missing project fails', () => {
+      oneBot({ project: sibling('gone') })
+      const r = doctor()
+      expect(r.find('FAIL', 'project')[0]).toContain('test-one')
+      expect(r.code).toBe(1)
+    })
+
+    test('a bot without a project is checked against default_project', () => {
+      writeBots({ 'test-one': { token: TOKEN } }, { owner_id: '1', default_project: project })
+      expect(doctor().find('PASS', 'project')[0]).toContain(project)
+    })
+
+    test('without any project setting the check uses ~/Documents', () => {
+      writeBots({ 'test-one': { token: TOKEN } })
+      mkdirSync(join(home, 'Documents'))
+      expect(doctor().find('PASS', 'project')[0]).toContain(join(home, 'Documents'))
+    })
+
+    test('trust is inherited from a trusted parent', () => {
+      trust(sibling('projects'))
+      expect(doctor().find('PASS', 'trust')).toHaveLength(1)
+    })
+
+    for (const [name, arrange] of [
+      ['nothing above is trusted', () => trust(sibling('projects/other'), `${project}-2`, join(project, 'sub'))],
+      ['the folder is listed as not accepted', () => put(join(home, '.claude.json'),
+        JSON.stringify({ projects: { [project]: { hasTrustDialogAccepted: false } } }))],
+      ['.claude.json is missing', () => rmSync(join(home, '.claude.json'))],
+      ['.claude.json is broken', () => put(join(home, '.claude.json'), '{')],
+    ] as const) {
+      test(`trust warns when ${name}`, () => {
+        arrange()
+        const r = doctor()
+        expect(r.find('WARN', 'trust')).toHaveLength(1)
+        expect(r.find('WARN', 'trust')[0]).toContain(`run \`claude\` in ${project}`)
+        expect(r.code).toBe(0)
+      })
+    }
+
+    test('a missing personality warns', () => {
+      rmSync(inTarget('personalities/test-one.md'))
+      expect(doctor().find('WARN', 'personality')).toHaveLength(1)
+    })
+
+    for (const [name, pid, sessions, level] of [
+      ['a live lock with its screen', 'live', ['claude-test-one'], 'PASS'],
+      ['neither', null, [], 'PASS'],
+      ["another bot's screen only", null, ['claude-test-one-2'], 'PASS'],
+      ['a live lock without a screen', 'live', ['claude-test-one-2'], 'FAIL'],
+      ['a screen without a lock', null, ['claude-test-one'], 'FAIL'],
+      ['a screen with a dead lock', 'dead', ['claude-test-one'], 'FAIL'],
+      ['a dead lock without a screen', 'dead', [], 'WARN'],
+      ['a junk lock', 'junk', [], 'WARN'],
+    ] as const) {
+      test(`lock: ${name} is ${level}`, () => {
+        if (pid) {
+          const text = pid === 'live' ? String(process.pid) : pid === 'dead' ? '2147483000' : '0'
+          put(inTarget('locks/test-one.lock'), text + '\n')
+        }
+        screens(...sessions)
+        const r = doctor()
+        expect(r.find(level, 'lock')).toHaveLength(1)
+        expect(r.code).toBe(level === 'FAIL' ? 1 : 0)
+      })
+    }
+
+    test('a screen listing that fails only warns', () => {
+      put(inTarget('locks/test-one.lock'), String(process.pid))
+      fake('screen', 'exit 1')
+      const r = doctor()
+      expect(r.find('WARN', 'lock')).toHaveLength(1)
+      expect(r.code).toBe(0)
+    })
+
+    test('pin passes when the transcript exists and warns when it is gone', () => {
+      const transcript = sibling('t.jsonl')
+      put(inTarget('run/test-one/session.json'), JSON.stringify({ transcript_path: transcript }))
+      put(transcript, '{}')
+      expect(doctor().find('PASS', 'pin')).toHaveLength(1)
+      rmSync(transcript)
+      const r = doctor()
+      expect(r.find('WARN', 'pin')[0]).toContain('fresh conversation')
+      expect(r.code).toBe(0)
+    })
+
+    test('relay is not checked under the skip switch', () => {
+      oneBot({ permission_mode: 'auto' })
+      expect(doctor().find('WARN', 'relay')[0]).toContain('skipped')
+    })
+
+    test('bypassPermissions needs no relay', () => {
+      oneBot({ permission_mode: 'bypassPermissions' })
+      expect(doctor().find('PASS', 'relay')).toHaveLength(1)
+    })
+
+    test('the relay version comparison', () => {
+      const older = (version: string) => Bun.spawnSync(['bash', '-c',
+        `eval "$(sed -n '/^version_older()/,/^}/p' "$1")"; version_older "$2" 2.1.234`,
+        'x', inTarget('doctor'), version]).exitCode === 0
+      for (const v of ['2.1.233', '2.1.99', '2.0.999', '1.9.999']) expect([v, older(v)]).toEqual([v, true])
+      for (const v of ['2.1.234', '2.1.333', '2.2.0', '3.0.0', '2.1.1000']) expect([v, older(v)]).toEqual([v, false])
+    })
+
+    for (const [name, arrange] of [
+      ['the installed plugin is newer', () => installedPlugin(['2.1.0', '2026-12-01T00:00:00Z'])],
+      ['the latest of two entries differs', () => installedPlugin(
+        ['2.0.0', '2026-11-01T00:00:00Z'], ['2.1.0', '2026-12-01T00:00:00Z'])],
+    ] as const) {
+      test(`version warns to run /update when ${name}`, () => {
+        arrange()
+        expect(doctor().find('WARN', 'version')[0]).toContain('/update')
+      })
+    }
+
+    test('version picks the entry updated last', () => {
+      installedPlugin(['2.0.0', '2026-12-01T00:00:00Z'], ['1.0.0', '2026-11-01T00:00:00Z'])
+      expect(doctor().find('PASS', 'version')).toHaveLength(1)
+    })
+
+    for (const [name, content] of [['the file', null], ['the entry', '{"plugins":{}}'], ['valid JSON', '{']] as const) {
+      test(`version only warns without ${name}`, () => {
+        const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
+        if (content === null) rmSync(file)
+        else put(file, content)
+        const r = doctor()
+        expect(r.find('WARN', 'version')).toHaveLength(1)
+        expect(r.code).toBe(0)
+      })
+    }
+
+    test('a token in a log fails, naming the file and not the token', () => {
+      put(inTarget('logs/sentinel-2026-12-01.log'), `x\0\nlogin failed: ${SHAPED}\n`)
+      put(inTarget('logs/old dir/b.txt'), SHAPED)
+      put(inTarget('logs/clean.log'), 'fine\n')
+      const r = doctor()
+      const failed = r.find('FAIL', 'logs').join('\n')
+      expect(r.find('FAIL', 'logs')).toHaveLength(2)
+      expect(failed).toContain('sentinel-2026-12-01.log')
+      expect(failed).toContain('old dir/b.txt')
+      expect(failed).toContain('Developer Portal')
+      expect(failed).not.toContain('clean.log')
+      expect(r.code).toBe(1)
+    })
+
+    test('a logs directory that is not private fails', () => {
+      chmodSync(inTarget('logs'), 0o755)
+      const r = doctor()
+      expect(r.find('FAIL', 'logs')[0]).toContain('0700')
+      expect(r.code).toBe(1)
+    })
+
+    for (const [name, env, level] of [
+      ['200', { FAKE_HTTP: '200' }, 'PASS'],
+      ['401', { FAKE_HTTP: '401' }, 'FAIL'],
+      ['503', { FAKE_HTTP: '503' }, 'WARN'],
+      ['no connection', { FAKE_HTTP: '000', FAKE_CURL_EXIT: '7' }, 'WARN'],
+    ] as const) {
+      test(`--online: ${name} is ${level}`, () => {
+        const r = doctor(['--online'], { env })
+        expect(r.find(level, 'online')).toHaveLength(1)
+        expect(r.code).toBe(level === 'FAIL' ? 1 : 0)
+        if (name === '401') expect(r.find(level, 'online')[0]).toContain('token rejected by Discord')
+        const args = readFileSync(sibling('curl.args'), 'utf8')
+        expect(args).toContain('https://discord.com/api/v10/users/@me')
+        expect(args).toContain('--max-time 10')
+        // The token travels on stdin, not on the command line.
+        expect(args).not.toContain(TOKEN)
+        expect(args).toContain('--config -')
+        expect(readFileSync(sibling('curl.stdin'), 'utf8')).toBe(`header = "Authorization: Bot ${TOKEN}"\n`)
+      })
+    }
+
+    test('an unknown flag is refused', () => {
+      expect(doctor(['--nope']).code).toBe(2)
+    })
+  })
+
+  describe('--status', () => {
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString()
+    const session = { pid: 456, started_at: '2026-12-01T00:00:00.000Z', session_id: SESSION_ID, ready: true }
+    const daemonStatus = (secondsAgo: number) => put(inTarget('status.json'), JSON.stringify({
+      version: '2.0.0', pid: 123, started_at: iso(3600), updated_at: iso(secondsAgo),
+      bots: { 'test-one': { label: 'stale label', status: 'active', session } },
+    }))
+    const status = (env: Record<string, string> = {}) => {
+      const r = doctor(['--status'], { env })
+      expect(r.code).toBe(0)
+      return JSON.parse(r.stdout)
+    }
+    const settings = {
+      label: 'One', project: null, model: null, effort: null, permission_mode: null, approval_channel: null,
+      idle_timeout_minutes: null, timeout_hours: null, auto_recover_rate_limit: null,
+    }
+
+    test('a fresh status.json supplies the runtime fields', () => {
+      daemonStatus(5)
+      writeBots({ 'test-one': { token: TOKEN, label: 'One', auto_recover_rate_limit: false, timeout_hours: 0, extra: TOKEN } },
+        { owner_id: '123456789', default_project: project })
+      const out = status()
+      expect(out).toEqual({
+        source: 'daemon',
+        service: 'unknown',
+        daemon: { version: '2.0.0', pid: 123, started_at: expect.any(String), updated_at: expect.any(String) },
+        config: { owner_id: '123456789', default_project: project },
+        bots: {
+          'test-one': {
+            ...settings, auto_recover_rate_limit: false, timeout_hours: 0,
+            personality: true, status: 'active', session,
+          },
+        },
+      })
+    })
+
+    test('a bot the daemon does not list yet comes from its lock', () => {
+      daemonStatus(5)
+      writeBots({ 'test-one': { token: TOKEN }, 'test-two': { token: TOKEN } })
+      const out = status()
+      expect(out.bots['test-two']).toMatchObject({ status: 'offline', session: null, personality: false })
+    })
+
+    for (const [name, arrange] of [
+      ['stale', () => daemonStatus(600)],
+      ['missing', () => {}],
+      ['broken', () => put(inTarget('status.json'), '{')],
+    ] as const) {
+      test(`a ${name} status.json falls back to locks`, () => {
+        arrange()
+        writeBots({ 'test-one': { token: TOKEN, label: 'One' }, 'test-two': { token: TOKEN } })
+        put(inTarget('locks/test-one.lock'), `${process.pid}\n`)
+        put(inTarget('locks/test-two.lock'), '2147483000\n')
+        const out = status()
+        expect(out.source).toBe('fallback')
+        expect(out.daemon).toBeNull()
+        expect(out.bots['test-one']).toEqual({
+          ...settings, personality: true, status: 'active',
+          session: { pid: process.pid, started_at: null, session_id: null, ready: null },
+        })
+        expect(out.bots['test-two']).toMatchObject({ status: 'offline', session: null })
+      })
+    }
+
+    test('without bots.json there is no config and no bots', () => {
+      rmSync(inTarget('bots.json'))
+      expect(status()).toMatchObject({ source: 'fallback', config: null, bots: {} })
+    })
+
+    test('with nothing installed it still answers', () => {
+      const out = status({ SENTINEL_DIR: sibling('nothing-here') })
+      expect(out).toEqual({ source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {} })
+    })
+
+    test('a broken bots.json is reported without its content', () => {
+      put(inTarget('bots.json'), `{"test-one":{"token":"${TOKEN}",`)
+      const r = doctor(['--status'])
+      expect(r.code).toBe(0)
+      expect(JSON.parse(r.stdout)).toMatchObject({ config: null, bots: {} })
+      expect(r.stderr).toContain('not valid')
+    })
+
+    for (const [name, owner] of [
+      ['a number', 123456789012345678], ['false', false], ['an array', ['1']], ['an object', { id: '1' }],
+    ] as const) {
+      test(`an owner_id that is ${name} is reported as null`, () => {
+        writeBots({}, { owner_id: owner, default_project: project })
+        expect(status().config).toEqual({ owner_id: null, default_project: project })
+      })
+    }
+
+    test('an empty owner_id is reported as written', () => {
+      writeBots({}, { owner_id: '' })
+      expect(status().config.owner_id).toBe('')
+    })
+
+    test('odd entries still produce JSON without the token', () => {
+      put(inTarget('bots.json'), `{"test-one":"${TOKEN}","../x":{"token":"${TOKEN}"}}`)
+      const out = status()
+      expect(out.config).toEqual({ owner_id: null, default_project: null })
+      expect(out.bots['test-one']).toMatchObject({ label: null, status: 'offline' })
+    })
+  })
+})
+
+// ── add-bot.sh and remove-bot.sh ────────────────────────────────────────────
+
+describe('add-bot.sh and remove-bot.sh', () => {
+  const TOKEN = 'test-secret-token-value'
+  let home: string
+  let target: string
+  let fakes: string
+
+  beforeEach(() => {
+    home = join(outer, 'home')
+    target = join(outer, 'install')
+    fakes = join(outer, 'bot-fakes')
+    for (const d of [home, target, fakes]) mkdirSync(d, { recursive: true })
+    writeFileSync(join(target, 'bots.json'), '{"_config":{"owner_id":"1"}}\n', { mode: 0o600 })
+    // No real screen session is ever listed or quit by these tests.
+    writeFileSync(join(fakes, 'screen'),
+      `#!/bin/bash\necho "$*" >>'${join(outer, 'screen.log')}'\n`, { mode: 0o755 })
+  })
+
+  /** The only way these tests run the two scripts: all four switches set. */
+  function run(script: 'add-bot' | 'remove-bot', args: string[],
+    opts: { stdin?: string; env?: Record<string, string> } = {}) {
+    const copy = join(outer, `${script}.sh`)
+    copyFileSync(join(import.meta.dir, `${script}.sh`), copy)
+    chmodSync(copy, 0o755)
+    const r = Bun.spawnSync([copy, ...args], {
+      stdin: Buffer.from(opts.stdin ?? ''),
+      env: {
+        PATH: `${fakes}:${process.env.PATH ?? ''}`,
+        HOME: home,
+        SENTINEL_DIR: target,
+        SENTINEL_SKIP_SERVICE: '1',
+        SENTINEL_SKIP_DEPS: '1',
+        ...opts.env,
+      },
+      cwd: outer,
+      timeout: 15_000,
+    })
+    expect(readdirSync(home)).toEqual([])
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
+  }
+
+  const registry = () => JSON.parse(readFileSync(join(target, 'bots.json'), 'utf8'))
+
+  for (const bad of ['../x', 'a b', '-lead', '_config', 'x'.repeat(65), 'test-agent\nx', '']) {
+    test(`add-bot rejects the name ${JSON.stringify(bad)}`, () => {
+      const r = run('add-bot', [bad, TOKEN])
+      expect(r.code).not.toBe(0)
+      expect(registry()).toEqual({ _config: { owner_id: '1' } })
+    })
+  }
+
+  for (const good of ['test-agent', '1test', 'test_' + 'x'.repeat(59)]) {
+    test(`add-bot accepts ${good}`, () => {
+      const project = join(outer, 'project')
+      const r = run('add-bot', [good, TOKEN, project, 'sonnet'])
+      expect(r.code).toBe(0)
+      expect(registry()[good]).toEqual({ token: TOKEN, label: good, project, model: 'sonnet' })
+      expect(existsSync(project)).toBe(true)
+      expect(mode(join(target, 'bots.json'))).toBe(0o600)
+    })
+  }
+
+  test('add-bot refuses a name that is already registered', () => {
+    run('add-bot', ['test-agent', TOKEN])
+    const r = run('add-bot', ['test-agent', 'another-token-value'])
+    expect(r.code).not.toBe(0)
+    expect(registry()['test-agent'].token).toBe(TOKEN)
+  })
+
+  for (const [name, content] of [['missing', null], ['broken', `{"a":{"token":"${TOKEN}",`]] as const) {
+    test(`add-bot fails without claiming success when bots.json is ${name}`, () => {
+      const file = join(target, 'bots.json')
+      if (content === null) rmSync(file)
+      else writeFileSync(file, content)
+      const r = run('add-bot', ['test-agent', 'another-token-value'])
+      expect(r.code).not.toBe(0)
+      expect(r.stdout).not.toContain('Added')
+      expect(r.stdout + r.stderr).not.toContain(TOKEN)
+    })
+  }
+
+  /** A jq that records its arguments and then does the real work. */
+  const spyJq = () => {
+    writeFileSync(join(fakes, 'jq'),
+      `#!/bin/bash\nprintf '%s\\n' "$*" >>'${join(outer, 'jq.args')}'\nexec '${Bun.which('jq')}' "$@"\n`, { mode: 0o755 })
+  }
+  const jqArgs = () => readFileSync(join(outer, 'jq.args'), 'utf8')
+  const tokenFile = (content: string) => {
+    const file = join(outer, 'token file')
+    writeFileSync(file, content, { mode: 0o600 })
+    return file
+  }
+
+  for (const [name, content] of [
+    ['a plain line', `${TOKEN}\n`], ['no final newline', TOKEN],
+    ['surrounding whitespace', `  \t${TOKEN} \r\nsecond line\n`],
+  ]) {
+    test(`add-bot --token-file reads ${name}, then deletes the file`, () => {
+      spyJq()
+      const file = tokenFile(content)
+      const project = join(outer, 'project')
+      const r = run('add-bot', ['test-agent', '--token-file', file, project, 'sonnet'])
+      expect(r.code).toBe(0)
+      expect(registry()['test-agent']).toEqual({ token: TOKEN, label: 'test-agent', project, model: 'sonnet' })
+      expect(existsSync(file)).toBe(false)
+      expect(jqArgs()).not.toContain(TOKEN)
+      expect(r.stdout + r.stderr).not.toContain(TOKEN)
+      expect(r.stdout + r.stderr).not.toContain('process list')
+      expect(mode(join(target, 'bots.json'))).toBe(0o600)
+    })
+  }
+
+  test('add-bot - reads the token from stdin', () => {
+    spyJq()
+    const r = run('add-bot', ['test-agent', '-', '', 'opus'], { stdin: `  ${TOKEN}  \n` })
+    expect(r.code).toBe(0)
+    expect(registry()['test-agent']).toEqual({ token: TOKEN, label: 'test-agent', model: 'opus' })
+    expect(jqArgs()).not.toContain(TOKEN)
+    expect(r.stdout + r.stderr).not.toContain('process list')
+  })
+
+  test('the positional token still works, with one note and nothing on jq\'s command line', () => {
+    spyJq()
+    const r = run('add-bot', ['test-agent', TOKEN])
+    expect(r.code).toBe(0)
+    expect(registry()['test-agent'].token).toBe(TOKEN)
+    const notes = (r.stdout + r.stderr).split('\n').filter(l => l.includes('process list'))
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toContain('--token-file')
+    expect(r.stdout + r.stderr).not.toContain(TOKEN)
+    expect(jqArgs()).not.toContain(TOKEN)
+  })
+
+  for (const [name, args, stdin] of [
+    ['an empty file', () => ['--token-file', tokenFile('')], ''],
+    ['a blank first line', () => ['--token-file', tokenFile(`  \n${TOKEN}\n`)], ''],
+    ['a missing file', () => ['--token-file', join(outer, 'nope')], ''],
+    ['no file name', () => ['--token-file'], ''],
+    ['empty stdin', () => ['-'], ''],
+    ['an empty argument', () => [''], ''],
+    ['an unknown option', () => ['--tokenfile', 'x'], ''],
+  ] as const) {
+    test(`add-bot refuses ${name}`, () => {
+      const r = run('add-bot', ['test-agent', ...args()], { stdin })
+      expect(r.code).not.toBe(0)
+      expect(registry()).toEqual({ _config: { owner_id: '1' } })
+    })
+  }
+
+  test('add-bot keeps the token file when the name is refused', () => {
+    const file = tokenFile(TOKEN)
+    expect(run('add-bot', ['../x', '--token-file', file]).code).not.toBe(0)
+    expect(existsSync(file)).toBe(true)
+  })
+
+  test('a relative SENTINEL_DIR is made absolute', () => {
+    const r = run('add-bot', ['test-agent', '-'], { stdin: TOKEN, env: { SENTINEL_DIR: 'install' } })
+    expect(r.code).toBe(0)
+    expect(registry()['test-agent'].token).toBe(TOKEN)
+  })
+
+  const seed = () => {
+    for (const bot of ['test-agent', 'test-agent-2']) {
+      run('add-bot', [bot, TOKEN])
+      mkdirSync(join(target, 'run', bot), { recursive: true })
+      writeFileSync(join(target, 'run', bot, 'session.json'), '{}')
+      mkdirSync(join(target, 'locks'), { recursive: true })
+      writeFileSync(join(target, 'locks', `${bot}.lock`), '2147483000\n')
+      mkdirSync(join(target, 'personalities'), { recursive: true })
+      writeFileSync(join(target, 'personalities', `${bot}.md`), 'me\n')
+    }
+  }
+
+  test('remove-bot removes the entry, run state and lock, and keeps the personality', () => {
+    seed()
+    const r = run('remove-bot', ['test-agent'])
+    expect(r.code).toBe(0)
+    expect(Object.keys(registry())).toEqual(['_config', 'test-agent-2'])
+    expect(existsSync(join(target, 'run', 'test-agent'))).toBe(false)
+    expect(existsSync(join(target, 'locks', 'test-agent.lock'))).toBe(false)
+    expect(existsSync(join(target, 'personalities', 'test-agent.md'))).toBe(true)
+    expect(existsSync(join(target, 'run', 'test-agent-2', 'session.json'))).toBe(true)
+    expect(existsSync(join(target, 'locks', 'test-agent-2.lock'))).toBe(true)
+    expect(mode(join(target, 'bots.json'))).toBe(0o600)
+  })
+
+  test('remove-bot cleans run state of a bot that has no lock', () => {
+    seed()
+    rmSync(join(target, 'locks', 'test-agent.lock'))
+    expect(run('remove-bot', ['test-agent']).code).toBe(0)
+    expect(existsSync(join(target, 'run', 'test-agent'))).toBe(false)
+  })
+
+  for (const name of ['_config', 'test-missing', '../x']) {
+    test(`remove-bot refuses ${name}`, () => {
+      seed()
+      const before = readFileSync(join(target, 'bots.json'), 'utf8')
+      expect(run('remove-bot', [name]).code).not.toBe(0)
+      expect(readFileSync(join(target, 'bots.json'), 'utf8')).toBe(before)
+    })
+  }
+
+  test('remove-bot of an old entry with an invalid name touches no files', () => {
+    seed()
+    writeFileSync(join(target, 'bots.json'),
+      JSON.stringify({ _config: {}, '..': { token: TOKEN }, 'test-agent': { token: TOKEN } }))
+    writeFileSync(join(target, 'keep'), 'k')
+    expect(run('remove-bot', ['..']).code).toBe(0)
+    expect(Object.keys(registry())).toEqual(['_config', 'test-agent'])
+    expect(existsSync(join(target, 'keep'))).toBe(true)
+    expect(existsSync(join(target, 'run', 'test-agent', 'session.json'))).toBe(true)
+  })
+})
+
+// ── which directory the scripts act on ──────────────────────────────────────
+
+// The functions are taken out of the scripts and called on their own: running the
+// scripts without SENTINEL_DIR or without the service switch is not allowed here.
+describe('script directory rules', () => {
+  const scriptText = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8')
+  const fn = (script: string, name: string) =>
+    scriptText(script).match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))?.[0] ?? ''
+  const bashRun = (code: string, args: string[], env: Record<string, string>) => {
+    const r = Bun.spawnSync(['/bin/bash', '-c', `set -euo pipefail\n${code}`, 'x', ...args],
+      { env: { PATH: process.env.PATH ?? '', ...env }, cwd: outer })
+    return { code: r.exitCode, stdout: r.stdout.toString().trimEnd(), stderr: r.stderr.toString() }
+  }
+
+  const SHARED = ['add-bot.sh', 'remove-bot.sh', 'uninstall-daemon.sh', 'doctor.sh']
+
+  test('the four scripts share one rule and use it', () => {
+    const bodies = SHARED.map(s => fn(s, 'resolve_sentinel_dir'))
+    expect(bodies[0]).not.toBe('')
+    expect(new Set(bodies).size).toBe(1)
+    for (const s of SHARED) {
+      expect(scriptText(s)).toMatch(/^ *SENTINEL_DIR="\$\(resolve_sentinel_dir /m)
+    }
+  })
+
+  for (const [name, envDir, deployed, wanted] of [
+    ['the environment wins', '/from/env', true, () => '/from/env'],
+    ['a relative value is made absolute', 'rel/dir', true, () => join(outer, 'rel/dir')],
+    ['a deployed copy uses its own directory', '', true, () => dir],
+    ['otherwise the default', '', false, () => join(outer, 'h/.claude/discord-sentinel')],
+  ] as const) {
+    test(`resolve_sentinel_dir: ${name}`, () => {
+      if (deployed) writeFileSync(join(dir, 'sentinel.ts'), '')
+      const env: Record<string, string> = { HOME: join(outer, 'h') }
+      if (envDir) env.SENTINEL_DIR = envDir
+      const r = bashRun(`${fn('doctor.sh', 'resolve_sentinel_dir')}\nresolve_sentinel_dir "$1"`, [dir], env)
+      expect(r.stdout).toBe(wanted())
+    })
+  }
+
+  const guard = (env: Record<string, string>) => bashRun(
+    `${fn('install-daemon.sh', 'resolve_path')}\n${fn('install-daemon.sh', 'check_install_dir')}\ncheck_install_dir "$1" "$2"`,
+    [env.TARGET, join(outer, 'h/.claude/discord-sentinel')], env)
+
+  test('install refuses a non-default directory while it would manage the service', () => {
+    const r = guard({ TARGET: join(outer, 'elsewhere') })
+    expect(r.code).not.toBe(0)
+    expect(r.stderr).toContain('set SENTINEL_SKIP_SERVICE=1 to install files only')
+  })
+
+  test('install allows any directory when the service is skipped', () => {
+    expect(guard({ TARGET: join(outer, 'elsewhere'), SENTINEL_SKIP_SERVICE: '1' }).code).toBe(0)
+  })
+
+  for (const spelling of [
+    'h/.claude/discord-sentinel', 'h/.claude/discord-sentinel/', 'h//.claude/./discord-sentinel',
+    'h/.claude/x/../discord-sentinel', 'link/.claude/discord-sentinel',
+  ]) {
+    for (const exists of [false, true]) {
+      test(`install accepts the default written as ${spelling} (${exists ? 'existing' : 'new'})`, () => {
+        mkdirSync(join(outer, exists ? 'h/.claude/discord-sentinel' : 'h'), { recursive: true })
+        if (exists) mkdirSync(join(outer, 'h/.claude/x'))
+        symlinkSync(join(outer, 'h'), join(outer, 'link'))
+        // String concatenation keeps the odd spelling as written.
+        expect(guard({ TARGET: `${outer}/${spelling}` })).toMatchObject({ code: 0 })
+      })
+    }
+  }
+
+  for (const other of ['h/.claude/discord-sentinel-canary', 'h/.claude', 'h/.claude/discord-sentinel/../x']) {
+    test(`install does not mistake ${other} for the default`, () => {
+      expect(guard({ TARGET: `${outer}/${other}` }).code).not.toBe(0)
+    })
+  }
+
+  test('the guard runs before anything is written', () => {
+    const text = scriptText('install-daemon.sh')
+    const call = text.search(/^check_install_dir "/m)
+    expect(call).toBeGreaterThan(0)
+    expect(call).toBeLessThan(text.search(/^mkdir /m))
+  })
+})
+
+// ── the service belongs to the default directory ────────────────────────────
+
+// Functions are taken out of the scripts and run with stand-ins for the service
+// tools: uninstall may not be run here without the service switch.
+describe('service ownership', () => {
+  const scriptText = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8')
+  const fn = (script: string, name: string) =>
+    scriptText(script).match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))?.[0] ?? ''
+  const home = () => join(outer, 'h')
+  const defaultDir = () => join(home(), '.claude', 'discord-sentinel')
+  const bashRun = (code: string, env: Record<string, string> = {}) => {
+    const r = Bun.spawnSync(['/bin/bash', '-c', code], {
+      env: { PATH: process.env.PATH ?? '', HOME: home(), ...env }, cwd: outer,
+    })
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
+  }
+
+  test('install, uninstall and doctor resolve paths and ownership the same way', () => {
+    for (const [name, scripts] of [
+      ['resolve_path', ['install-daemon.sh', 'uninstall-daemon.sh', 'doctor.sh']],
+      ['service_is_ours', ['uninstall-daemon.sh', 'doctor.sh']],
+    ] as const) {
+      const bodies = scripts.map(s => fn(s, name))
+      expect([name, bodies[0] !== '', new Set(bodies).size]).toEqual([name, true, 1])
+    }
+  })
+
+  for (const [path, ours] of [
+    ['h/.claude/discord-sentinel', true], ['h/.claude/discord-sentinel/', true],
+    ['link/.claude/discord-sentinel', true], ['h/.claude/discord-sentinel-canary', false],
+    ['h/.claude', false], ['elsewhere', false],
+  ] as const) {
+    test(`the service ${ours ? 'manages' : 'does not manage'} ${path}`, () => {
+      mkdirSync(defaultDir(), { recursive: true })
+      symlinkSync(home(), join(outer, 'link'))
+      const r = bashRun(`${fn('doctor.sh', 'resolve_path')}\n${fn('doctor.sh', 'service_is_ours')}\n` +
+        `service_is_ours '${outer}/${path}'`)
+      expect(r.code).toBe(ours ? 0 : 1)
+    })
+  }
+
+  /** Run uninstall's service section against stand-ins that only record calls. */
+  const uninstallService = (sentinelDir: string, env: Record<string, string> = {}) => {
+    const text = scriptText('uninstall-daemon.sh')
+    const section = text.slice(text.indexOf('if [ "${SENTINEL_SKIP_SERVICE:-}" = "1" ]'),
+      text.indexOf('# Kill any running screen sessions'))
+    const calls = join(outer, 'calls')
+    const r = bashRun([
+      'set -euo pipefail',
+      `launchctl() { echo "launchctl $*" >>'${calls}'; }`,
+      `systemctl() { echo "systemctl $*" >>'${calls}'; }`,
+      `rm() { echo "rm $*" >>'${calls}'; }`,
+      fn('uninstall-daemon.sh', 'resolve_path'),
+      fn('uninstall-daemon.sh', 'service_is_ours'),
+      `SENTINEL_DIR='${sentinelDir}'`,
+      'OS=Darwin',
+      section,
+    ].join('\n'), env)
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    return { stdout: r.stdout, calls: existsSync(calls) ? readFileSync(calls, 'utf8') : '' }
+  }
+
+  test('uninstall leaves the service alone outside the default directory', () => {
+    const r = uninstallService(join(outer, 'second'))
+    expect(r.calls).toBe('')
+    expect(r.stdout).toContain('leaving the service alone')
+    expect(r.stdout).toContain(join(outer, 'second'))
+  })
+
+  test('uninstall removes the service of the default directory', () => {
+    const r = uninstallService(defaultDir())
+    expect(r.calls).toContain('launchctl unload')
+    expect(r.calls).toContain('com.claude.discord-sentinel.plist')
+  })
+
+  test('uninstall leaves even the default service alone when told to', () => {
+    expect(uninstallService(defaultDir(), { SENTINEL_SKIP_SERVICE: '1' }).calls).toBe('')
+  })
+
+  /** doctor's service check and state, with a service that reports it is running. */
+  const doctorService = (sentinelDir: string, env: Record<string, string> = {}) => {
+    const calls = join(outer, 'calls')
+    const names = ['skip_service', 'resolve_path', 'service_is_ours', 'service_state',
+      'unit_kills_sessions', 'check_service']
+    const r = bashRun([
+      `launchctl() { echo launchctl >>'${calls}'; echo '"PID" = 1;'; }`,
+      `systemctl() { echo systemctl >>'${calls}'; }`,
+      'uname() { echo Darwin; }',
+      'report() { echo "$1 $2 — $3"; }',
+      'LAUNCHD_LABEL=x',
+      'SYSTEMD_UNIT=x',
+      `SENTINEL_DIR='${sentinelDir}'`,
+      ...names.map(n => fn('doctor.sh', n)),
+      'check_service',
+      'service_state',
+    ].join('\n'), env)
+    return { lines: r.stdout.trim().split('\n'), called: existsSync(calls) }
+  }
+
+  test('the systemd unit leaves bot sessions alive when the daemon exits', () => {
+    const unit = scriptText('install-daemon.sh').match(/<<SERVICE\n([\s\S]*?)\nSERVICE\n/)![1]
+    const service = unit.slice(unit.indexOf('[Service]'), unit.indexOf('[Install]'))
+    expect(service.split('\n')).toContain('KillMode=process')
+    // The comment sits in an unquoted heredoc: nothing in it may expand.
+    for (const line of unit.split('\n').filter(l => l.startsWith('#'))) expect(line).not.toMatch(/[$`\\]/)
+  })
+
+  /** The installer's Linux branch, run against stand-ins that record their order. */
+  const linuxInstall = (active: boolean) => {
+    const text = scriptText('install-daemon.sh')
+    const start = text.indexOf('\n  Linux)\n') + '\n  Linux)\n'.length
+    const section = text.slice(start, text.indexOf('\n    ;;\n', start))
+    const calls = join(outer, 'calls')
+    const unit = join(home(), '.config', 'systemd', 'user', 'claude-discord-sentinel.service')
+    mkdirSync(join(unit, '..'), { recursive: true })
+    writeFileSync(unit, '[Service]\nType=simple\n') // an old unit, without KillMode
+    const r = bashRun([
+      'set -euo pipefail',
+      // Notes, at each call, whether the unit on disk already has the new setting.
+      'systemctl() {',
+      `  if grep -qx 'KillMode=process' '${unit}'; then echo "new: $*"; else echo "old: $*"; fi >>'${calls}'`,
+      `  case "$*" in *is-active*) return ${active ? 0 : 3} ;; esac`,
+      '}',
+      `loginctl() { echo "loginctl $*" >>'${calls}'; }`,
+      'BUN_PATH=/b/bun',
+      `SENTINEL_DIR='${defaultDir()}'`,
+      'USER=someone',
+      section,
+    ].join('\n'))
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    return readFileSync(calls, 'utf8').trim().split('\n').filter(c => !c.startsWith('loginctl'))
+  }
+  const SERVICE = 'claude-discord-sentinel'
+
+  test('the new unit is loaded before a running service is stopped', () => {
+    expect(linuxInstall(true)).toEqual([
+      'new: --user daemon-reload',
+      `new: --user is-active ${SERVICE}`,
+      `new: --user stop ${SERVICE}`,
+      `new: --user enable ${SERVICE}.service`,
+      `new: --user start ${SERVICE}.service`,
+    ])
+  })
+
+  test('a service that is not running is not stopped', () => {
+    expect(linuxInstall(false)).toEqual([
+      'new: --user daemon-reload',
+      `new: --user is-active ${SERVICE}`,
+      `new: --user enable ${SERVICE}.service`,
+      `new: --user start ${SERVICE}.service`,
+    ])
+  })
+
+  test('the installer decides about the service before reaching any of it', () => {
+    const text = scriptText('install-daemon.sh')
+    const linux = text.indexOf('\n  Linux)\n')
+    const skipExit = text.search(/^  echo "SENTINEL_SKIP_SERVICE=1 — files installed/m)
+    expect(skipExit).toBeGreaterThan(0)
+    expect(skipExit).toBeLessThan(linux)
+    expect(text.search(/^check_install_dir "/m)).toBeLessThan(skipExit)
+  })
+
+  const STALE_UNIT =
+    'WARN service — the service unit ends bot sessions whenever the daemon restarts; run /update to rewrite it'
+  /** doctor's service check on Linux, against a unit file in the temporary HOME. */
+  const linuxService = (unit: string | null,
+    opts: { sentinelDir?: string; env?: Record<string, string>; active?: boolean } = {}) => {
+    const units = join(home(), '.config', 'systemd', 'user')
+    mkdirSync(units, { recursive: true })
+    if (unit !== null) writeFileSync(join(units, 'claude-discord-sentinel.service'), unit)
+    const calls = join(outer, 'calls')
+    const names = ['have', 'skip_service', 'resolve_path', 'service_is_ours', 'service_state',
+      'unit_kills_sessions', 'check_service']
+    const r = bashRun([
+      `systemctl() { echo "$*" >>'${calls}'; return ${opts.active === false ? 3 : 0}; }`,
+      'uname() { echo Linux; }',
+      'report() { echo "$1 $2 — $3"; }',
+      scriptText('doctor.sh').match(/^SYSTEMD_UNIT=.*$/m)![0],
+      `SENTINEL_DIR='${opts.sentinelDir ?? defaultDir()}'`,
+      ...names.map(n => fn('doctor.sh', n)),
+      'check_service',
+    ].join('\n'), opts.env)
+    expect(r.stderr).toBe('')
+    return {
+      lines: r.stdout.trim().split('\n'),
+      calls: existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n') : [],
+    }
+  }
+  const unitWith = (line: string) => `[Service]\nType=simple\n${line}\nRestart=always\n`
+
+  for (const [name, line] of [
+    ['no KillMode', ''], ['a commented KillMode', '# KillMode=process'],
+    ['KillMode=control-group', 'KillMode=control-group'],
+  ]) {
+    test(`doctor warns about a unit with ${name}`, () => {
+      const r = linuxService(unitWith(line))
+      expect(r.lines).toEqual([STALE_UNIT])
+      // Only the running state is asked of systemctl; the unit is read as a file.
+      expect(r.calls).toEqual(['--user is-active --quiet claude-discord-sentinel'])
+    })
+  }
+
+  for (const line of ['KillMode=process', ' KillMode = process ']) {
+    test(`doctor accepts a unit with ${JSON.stringify(line)}`, () => {
+      expect(linuxService(unitWith(line)).lines).toEqual(['PASS service — the daemon service is running'])
+    })
+  }
+
+  test('doctor says nothing about a unit that is not installed', () => {
+    expect(linuxService(null).lines).toEqual(['PASS service — the daemon service is running'])
+  })
+
+  test('a stopped service is reported before its unit', () => {
+    const r = linuxService(unitWith(''), { active: false })
+    expect(r.lines).toHaveLength(1)
+    expect(r.lines[0]).toStartWith('FAIL service — the daemon service is not running')
+  })
+
+  test('the unit is not checked under the service switch or from another directory', () => {
+    expect(linuxService(unitWith(''), { env: { SENTINEL_SKIP_SERVICE: '1' } }).lines)
+      .toEqual(['WARN service — skipped'])
+    expect(linuxService(unitWith(''), { sentinelDir: join(outer, 'second') }).lines)
+      .toEqual(['WARN service — this directory is not the one the service manages'])
+  })
+
+  test('doctor does not describe the live service from another directory', () => {
+    expect(doctorService(join(outer, 'second'))).toEqual({
+      lines: ['WARN service — this directory is not the one the service manages', 'unknown'],
+      called: false,
+    })
+  })
+
+  test('doctor reports the service from the default directory', () => {
+    expect(doctorService(defaultDir())).toEqual({
+      lines: ['PASS service — the daemon service is running', 'running'],
+      called: true,
+    })
+  })
+
+  test('doctor says skipped under the service switch', () => {
+    expect(doctorService(join(outer, 'second'), { SENTINEL_SKIP_SERVICE: '1' }))
+      .toEqual({ lines: ['WARN service — skipped', 'unknown'], called: false })
+  })
+})

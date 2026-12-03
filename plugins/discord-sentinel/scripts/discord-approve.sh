@@ -9,67 +9,157 @@
 #   DISCORD_APPROVE_BOT_TOKEN  — Bot token for sending messages
 #   DISCORD_APPROVE_CHANNEL_ID — DM channel ID to send approval requests to
 #   DISCORD_APPROVE_USER_ID    — Your Discord user ID (for checking reactions)
-#   DISCORD_APPROVE_TIMEOUT    — Timeout in seconds (default: 120)
+#   DISCORD_APPROVE_TIMEOUT    — Timeout in seconds (default: 120, at most 240)
+#   DISCORD_APPROVE_POLL_INTERVAL — Seconds between reaction checks (default: 3,
+#                                at most 10)
+#
+# The generated settings give this hook a 300-second timeout, and a hook that
+# Claude Code times out does not block. So the script must answer first: waiting
+# ends 240 s after it starts, and the last round of requests (10 s each at most)
+# finishes well within the remaining minute.
 #
 # Exit codes:
-#   0 = approved (tool runs)
-#   2 = rejected or timed out (tool blocked, feedback sent to Claude)
+#   0 = approved, or no approval needed (tool runs)
+#   2 = rejected, timed out, or approval could not be obtained (tool blocked,
+#       the reason on stderr goes to Claude)
+#
+# Once configured the hook fails closed. Claude Code lets the tool run on any
+# exit code other than 2, so every unexpected exit is turned into 2.
 
 set -euo pipefail
+
+# Bash counts seconds since start in SECONDS, unless the environment seeds it.
+SECONDS=0
+MAX_WAIT=240
+MAX_POLL_INTERVAL=10
 
 # ── Configuration ───────────────────────────────────────────────────────────
 BOT_TOKEN="${DISCORD_APPROVE_BOT_TOKEN:-}"
 CHANNEL_ID="${DISCORD_APPROVE_CHANNEL_ID:-}"
 USER_ID="${DISCORD_APPROVE_USER_ID:-}"
 TIMEOUT="${DISCORD_APPROVE_TIMEOUT:-120}"
-POLL_INTERVAL=3
+POLL_INTERVAL="${DISCORD_APPROVE_POLL_INTERVAL:-3}"
+# Zero or junk would keep the elapsed time from ever reaching the timeout.
+[[ "$POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]] || POLL_INTERVAL=3
+# The length test comes first: [ -gt ] fails on numbers too big for the shell.
+if [ ${#POLL_INTERVAL} -gt 3 ] || [ "$POLL_INTERVAL" -gt "$MAX_POLL_INTERVAL" ]; then
+  POLL_INTERVAL=$MAX_POLL_INTERVAL
+fi
 
 if [ -z "$BOT_TOKEN" ] || [ -z "$CHANNEL_ID" ] || [ -z "$USER_ID" ]; then
   exit 0
 fi
 
+# ── Fail closed from here on ────────────────────────────────────────────────
+ALLOWED=false
+
+trap '[ "$ALLOWED" = "true" ] || exit 2' EXIT
+
+allow() {
+  ALLOWED=true
+  exit 0
+}
+
+block() {
+  echo "Discord approval hook: $1, so this tool call is blocked." >&2
+  exit 2
+}
+
+command -v jq >/dev/null 2>&1 || block "jq is not installed"
+
 # ── Read hook input from stdin ──────────────────────────────────────────────
-INPUT=$(cat)
-TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // "unknown"')
-TOOL_INPUT=$(echo "$INPUT" | jq -r '.tool_input // "{}"')
+INPUT=$(cat) || block "the hook input could not be read"
+
+# Print the string at jq path $1 of the hook input; fail if it is not a string.
+input_string() {
+  jq -r "($1) | if type == \"string\" then . else error(\"not a string\") end" <<<"$INPUT" 2>/dev/null
+}
+
+TOOL_NAME=$(input_string '.tool_name') || block "the hook input is not valid"
+[ -n "$TOOL_NAME" ] || block "the hook input is not valid"
+
+# ── The bot's own sleep command ─────────────────────────────────────────────
+# bot-hook.sh tells the model to run exactly one command to go to sleep. Its path
+# and bot name may contain a keyword below, so that exact string is exempt.
+
+# $1 as one single-quoted shell word. Keep identical to bot-hook.sh.
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# True only if $1, without surrounding whitespace, is this bot's sleep command.
+is_own_sleep_command() {
+  local LC_ALL=C
+  local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+  local dir expected command="$1"
+  [[ "$bot" =~ $name_re ]] || return 1
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
+  [ -n "$dir" ] || return 1
+  expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
+  # Trimming a very long string is slow, and it cannot be this command anyway.
+  [ ${#command} -le $((${#expected} + 256)) ] || return 1
+  command="${command#"${command%%[![:space:]]*}"}"
+  command="${command%"${command##*[![:space:]]}"}"
+  [ "$command" = "$expected" ]
+}
 
 # ── Define which tools need approval ────────────────────────────────────────
+# Matched with [[ =~ ]] rather than a pipe into grep -q: under pipefail an early
+# grep match on a long command reads as "no match".
+DANGEROUS_COMMAND='(git push|git reset --hard|rm -rf|drop table|delete from|force|--no-verify|shutdown|reboot)'
+SENSITIVE_PATH='(\.env|credentials|settings\.json|\.ssh|\.gitignore)'
 NEEDS_APPROVAL=false
+MATCHED=""
+CMD=""
+FILE=""
 
 case "$TOOL_NAME" in
   Bash)
-    CMD=$(echo "$TOOL_INPUT" | jq -r '.command // ""')
-    if echo "$CMD" | grep -qiE '(git push|git reset --hard|rm -rf|drop table|delete from|force|--no-verify|shutdown|reboot)'; then
-      NEEDS_APPROVAL=true
+    CMD=$(input_string '.tool_input.command') || block "the Bash command could not be read"
+    if is_own_sleep_command "$CMD"; then
+      allow
     fi
+    shopt -s nocasematch
+    if [[ "$CMD" =~ $DANGEROUS_COMMAND ]]; then
+      NEEDS_APPROVAL=true
+      MATCHED="${BASH_REMATCH[0]}"
+    fi
+    shopt -u nocasematch
     ;;
-  Write)
-    FILE=$(echo "$TOOL_INPUT" | jq -r '.file_path // ""')
-    if echo "$FILE" | grep -qiE '(\.env|credentials|settings\.json|\.ssh|\.gitignore)'; then
+  Write | Edit | MultiEdit | NotebookEdit)
+    FILE=$(input_string '.tool_input.file_path // .tool_input.notebook_path') ||
+      block "the file path could not be read"
+    shopt -s nocasematch
+    if [[ "$FILE" =~ $SENSITIVE_PATH ]]; then
       NEEDS_APPROVAL=true
+      MATCHED="${BASH_REMATCH[0]}"
     fi
+    shopt -u nocasematch
     ;;
 esac
 
 if [ "$NEEDS_APPROVAL" != "true" ]; then
-  exit 0
+  allow
+fi
+
+[[ "$TIMEOUT" =~ ^(0|[1-9][0-9]*)$ ]] || block "DISCORD_APPROVE_TIMEOUT is not a number"
+if [ ${#TIMEOUT} -gt 3 ] || [ "$TIMEOUT" -gt "$MAX_WAIT" ]; then
+  TIMEOUT=$MAX_WAIT
 fi
 
 # ── Format the approval message ─────────────────────────────────────────────
 case "$TOOL_NAME" in
   Bash)
-    CMD=$(echo "$TOOL_INPUT" | jq -r '.command // ""')
+    # The keyword may sit past the cut, so it is named above the command.
+    CUT_NOTE=""
     if [ ${#CMD} -gt 500 ]; then
+      CUT_NOTE=$'\n'"(Cut: showing the first 500 of ${#CMD} characters.)"
       CMD="${CMD:0:500}..."
     fi
-    DISPLAY=$'**Tool:** `Bash`\n**Command:**\n```\n'"${CMD}"$'\n```'
-    ;;
-  Write)
-    FILE=$(echo "$TOOL_INPUT" | jq -r '.file_path // ""')
-    DISPLAY=$'**Tool:** `Write`\n**File:** `'"${FILE}"'`'
+    DISPLAY=$'**Tool:** `Bash`\n**Matched:** `'"${MATCHED}"$'`\n**Command:**\n```\n'"${CMD}"$'\n```'"${CUT_NOTE}"
     ;;
   *)
-    DISPLAY="**Tool:** \`${TOOL_NAME}\`"
+    DISPLAY=$'**Tool:** `'"${TOOL_NAME}"$'`\n**Matched:** `'"${MATCHED}"$'`\n**File:** `'"${FILE}"'`'
     ;;
 esac
 
@@ -78,59 +168,74 @@ MESSAGE_BODY=$(jq -n --arg display "$DISPLAY" --arg timeout "$TIMEOUT" \
 
 # ── Send the approval request ───────────────────────────────────────────────
 API="https://discord.com/api/v10"
-AUTH="Authorization: Bot ${BOT_TOKEN}"
 
-RESPONSE=$(curl -s -X POST "${API}/channels/${CHANNEL_ID}/messages" \
-  -H "$AUTH" \
+# The token reaches curl in a config line on stdin, never on its command line.
+# The characters refused here could change the meaning of that line.
+TOKEN_RE='^[^[:space:]"\\]+$'
+[[ "$BOT_TOKEN" =~ $TOKEN_RE ]] || block "the bot token is malformed"
+
+# Every request is bounded: a hook that hangs until Claude Code gives up on it
+# does not block the tool.
+discord() {
+  curl -s --connect-timeout 5 --max-time 10 --config - "$@" \
+    < <(printf 'header = "Authorization: Bot %s"\n' "$BOT_TOKEN")
+}
+
+# Rewrite the request message to show the outcome. Cosmetic: never changes it.
+mark_request() {
+  local body
+  body=$(jq -n --arg title "$1" --arg display "$DISPLAY" '{content: ($title + "\n\n" + $display)}') || return 0
+  discord -X PATCH "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}" \
+    -H "Content-Type: application/json" -d "$body" >/dev/null 2>&1 || true
+}
+
+# True only if the reaction list for emoji $1 is an array that contains the user.
+user_reacted() {
+  local users
+  users=$(discord "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}/reactions/$1" 2>/dev/null) || return 1
+  # -s with an explicit length: jq 1.6 reports success for empty input otherwise.
+  jq -es --arg id "$USER_ID" \
+    'length == 1 and (.[0] | type == "array" and any(.[]; type == "object" and .id == $id))' \
+    <<<"$users" >/dev/null 2>&1
+}
+
+SEND_FAILED="the approval request could not be sent"
+
+RESPONSE=$(discord -X POST "${API}/channels/${CHANNEL_ID}/messages" \
   -H "Content-Type: application/json" \
-  -d "$MESSAGE_BODY")
+  -d "$MESSAGE_BODY") || block "$SEND_FAILED"
 
-MESSAGE_ID=$(echo "$RESPONSE" | jq -r '.id // ""')
-
-if [ -z "$MESSAGE_ID" ] || [ "$MESSAGE_ID" = "null" ]; then
-  echo "Discord approval hook: failed to send message, auto-approving"
-  exit 0
-fi
+MESSAGE_ID=$(jq -r '.id // empty' <<<"$RESPONSE" 2>/dev/null) || block "$SEND_FAILED"
+[[ "$MESSAGE_ID" =~ ^[0-9]+$ ]] || block "$SEND_FAILED"
 
 # ── Add reaction options ────────────────────────────────────────────────────
-curl -s -X PUT "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}/reactions/%F0%9F%91%8D/@me" \
-  -H "$AUTH" -H "Content-Length: 0" > /dev/null 2>&1
-
-curl -s -X PUT "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}/reactions/%F0%9F%91%8E/@me" \
-  -H "$AUTH" -H "Content-Length: 0" > /dev/null 2>&1
+for EMOJI in %F0%9F%91%8D %F0%9F%91%8E; do
+  discord -X PUT "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}/reactions/${EMOJI}/@me" \
+    -H "Content-Length: 0" >/dev/null 2>&1 || true
+done
 
 # ── Poll for user reaction ──────────────────────────────────────────────────
+# ELAPSED counts the waits; the wall-clock deadline also counts slow requests, so
+# the hook cannot run long enough for Claude Code to give up on it.
 ELAPSED=0
+DEADLINE=$((SECONDS + TIMEOUT))
+# Time already spent sending the request counts against the overall limit.
+[ "$DEADLINE" -le "$MAX_WAIT" ] || DEADLINE=$MAX_WAIT
 
-while [ "$ELAPSED" -lt "$TIMEOUT" ]; do
+while [ "$ELAPSED" -lt "$TIMEOUT" ] && [ "$SECONDS" -le "$DEADLINE" ]; do
   sleep "$POLL_INTERVAL"
   ELAPSED=$((ELAPSED + POLL_INTERVAL))
 
-  THUMBS_UP=$(curl -s "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}/reactions/%F0%9F%91%8D" \
-    -H "$AUTH" 2>/dev/null)
-
-  if echo "$THUMBS_UP" | jq -e ".[] | select(.id == \"${USER_ID}\")" > /dev/null 2>&1; then
-    curl -s -X PATCH "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}" \
-      -H "$AUTH" -H "Content-Type: application/json" \
-      -d "$(jq -n --arg display "$DISPLAY" '{content: ("**Approved**\n\n" + $display)}')" > /dev/null 2>&1
-    exit 0
+  if user_reacted %F0%9F%91%8D; then
+    mark_request "**Approved**"
+    allow
   fi
 
-  THUMBS_DOWN=$(curl -s "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}/reactions/%F0%9F%91%8E" \
-    -H "$AUTH" 2>/dev/null)
-
-  if echo "$THUMBS_DOWN" | jq -e ".[] | select(.id == \"${USER_ID}\")" > /dev/null 2>&1; then
-    curl -s -X PATCH "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}" \
-      -H "$AUTH" -H "Content-Type: application/json" \
-      -d "$(jq -n --arg display "$DISPLAY" '{content: ("**Rejected**\n\n" + $display)}')" > /dev/null 2>&1
-    echo "Command rejected by user via Discord"
-    exit 2
+  if user_reacted %F0%9F%91%8E; then
+    mark_request "**Rejected**"
+    block "the user rejected it on Discord"
   fi
 done
 
-curl -s -X PATCH "${API}/channels/${CHANNEL_ID}/messages/${MESSAGE_ID}" \
-  -H "$AUTH" -H "Content-Type: application/json" \
-  -d "$(jq -n --arg display "$DISPLAY" --arg timeout "$TIMEOUT" '{content: ("**Timed out** (" + $timeout + "s)\n\n" + $display)}')" > /dev/null 2>&1
-
-echo "Approval timed out after ${TIMEOUT}s"
-exit 2
+mark_request "**Timed out** (${TIMEOUT}s)"
+block "approval timed out after ${TIMEOUT}s"

@@ -2383,6 +2383,29 @@ describe('doctor.sh', () => {
       expect(r.code).toBe(0)
     })
 
+    test('a pin chosen with /continue says what the next message does', () => {
+      const transcript = sibling('t.jsonl')
+      put(transcript, '{}')
+      put(inTarget('run/test-one/session.json'), JSON.stringify({ transcript_path: transcript, source: 'continue' }))
+      const r = doctor()
+      expect(r.find('PASS', 'pin')).toEqual(
+        ['PASS pin — test-one: the next message picks up a conversation chosen with /continue'])
+      expect(r.find('WARN', 'pin')).toEqual([])
+      expect(r.code).toBe(0)
+    })
+
+    test('a pin chosen with /continue whose transcript is gone warns as any other', () => {
+      put(inTarget('run/test-one/session.json'), '{"source":"continue","transcript_path":"/nope/t.jsonl"}')
+      expect(doctor().find('WARN', 'pin')[0]).toContain("transcript is missing")
+    })
+
+    test('a pin from a session keeps the usual wording', () => {
+      const transcript = sibling('t.jsonl')
+      put(transcript, '{}')
+      put(inTarget('run/test-one/session.json'), JSON.stringify({ transcript_path: transcript, source: 'resume' }))
+      expect(doctor().find('PASS', 'pin')).toEqual(['PASS pin — test-one: saved conversation found'])
+    })
+
     test('a marker that is not a reset is still judged by its transcript', () => {
       put(inTarget('run/test-one/session.json'), '{"reset":false,"transcript_path":"/nope/t.jsonl"}')
       expect(doctor().find('WARN', 'pin')).toHaveLength(1)

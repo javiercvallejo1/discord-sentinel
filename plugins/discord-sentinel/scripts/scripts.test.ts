@@ -73,8 +73,9 @@ function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; cu
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
     `If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
     'If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.',
-    `If the user sends '/continue', with or without more text: reply with one short line saying that their next message picks up the most recently used other conversation in this folder (if they added text, ask them to send it again then), then run exactly: touch '${sentinelDir}/run/${BOT}/continue'`,
-    'If the user asks in words to continue or join another conversation: tell them to send /continue. Do not run any command for that.',
+    `If the user sends the command '/continue', written with its slash, with or without more text: reply with one short line saying that their next message picks up the most recently used other conversation in this folder (if they added text, ask them to send it again then), then run exactly: touch '${sentinelDir}/run/${BOT}/continue'`,
+    'If the user asks in words to pick up or join a different conversation, such as one they have open in a terminal: tell them to send /continue. Do not run any command for that.',
+    "The word 'continue' without the slash is never that command: 'continue', 'go on', 'keep going' or 'continue with the deploy' mean carry on with what you were doing, and nothing else.",
     ...(projects ? [
       `Projects: ${projects.names.join(', ')}. This session works in: ${projects.current}.`,
       ...projects.names.map(name =>

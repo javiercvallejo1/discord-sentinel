@@ -331,16 +331,22 @@ reply_context() {
           .referenced_message as $ref
           | if ($ref.id | type) != "string" or ($ref.id | test("\\A[0-9]+\\z") | not)
             then error("no id") else . end
-          | ($ref.content | if type == "string" then . else "" end) as $text
+          # The earlier text must not look like the lines around it, so every
+          # line of it is quoted. This order is the one the daemon follows too:
+          # one kind of line break, cut by code points, no trailing breaks.
+          | ($ref.content | if type == "string" then . else "" end
+              | gsub("\r\n"; "\n") | gsub("[\r\u2028\u2029]"; "\n")) as $all
+          | (($all | length) > 4000) as $cut
+          | ($all | .[0:4000] | sub("\n+\\z"; "")
+              | if $cut then . + " … (cut)" else . end
+              | if . == "" then "(no text)" else . end) as $text
           | ($ref.attachments | if type == "array" then length else 0 end) as $files
           | "added ref=\($ref.id)",
             "\($head) in the same chat.",
             "in reply to: message \($ref.id) from \($ref.author.username? // "unknown")\(if $ref.author.bot? == true then " (you, this bot)" else "" end) sent \($ref.timestamp // "unknown")",
             (if $files > 0 then "replied-to attachments: \($files) (use download_attachment with chat_id \($chat) and that message id)" else empty end),
             "replied-to message:",
-            (if $text == "" then "(no text)"
-             elif ($text | length) > 4000 then $text[0:4000] + " … (cut)"
-             else $text end),
+            ($text | split("\n")[] | "> " + .),
             "=== END OF REPLIED-TO MESSAGE ==="
         elif .type == 19 then
           "unavailable", "\($head) that is no longer available."

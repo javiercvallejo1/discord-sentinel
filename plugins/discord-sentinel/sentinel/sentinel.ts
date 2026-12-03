@@ -2060,8 +2060,11 @@ const REPLY_CONTENT_MAX = 4000  // Characters (code points, so none is cut in ha
 /** What buildWakeFile says about a reply. bot-hook.sh words it the same way for a running session. */
 function replyLines(r: ReplyContext | 'unavailable'): string[] {
   if (r === 'unavailable') return ['in reply to: an earlier message that is no longer available']
-  const characters = Array.from(r.content)
-  const content = characters.length > REPLY_CONTENT_MAX ? `${characters.slice(0, REPLY_CONTENT_MAX).join('')} … (cut)` : r.content
+  // The order of these steps is shared with bot-hook.sh: line breaks become \n,
+  // cut, drop trailing breaks, mark the cut, then quote.
+  const characters = Array.from(r.content.replace(/\r\n|[\r\u2028\u2029]/g, '\n'))
+  const mark = characters.length > REPLY_CONTENT_MAX ? ' … (cut)' : ''
+  const content = characters.slice(0, REPLY_CONTENT_MAX).join('').replace(/(?<!\n)\n+$/, '') + mark
   return [
     `in reply to: message ${r.messageId} from ${r.author}${r.fromBot ? ' (you, this bot)' : ''} sent ${r.ts}`,
     ...(r.attachmentCount > 0 ? [`replied-to attachments: ${r.attachmentCount} (use download_attachment with this chat_id and that message id)`] : []),

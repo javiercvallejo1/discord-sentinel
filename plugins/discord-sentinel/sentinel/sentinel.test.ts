@@ -1083,6 +1083,49 @@ describe('renderMessage', () => {
 
 // ── Spawning a session (real `screen`, fake claude) ───────────────────────────
 const mode = (path: string) => statSync(path).mode & 0o777
+
+/**
+ * Reads a log directory so that a test sees only what was written after
+ * `mark()`. Sizes are kept per file: a directory lists its files in no
+ * particular order on Linux, so an offset into all of them joined together
+ * points at the wrong file as soon as one that is not listed last grows.
+ */
+function logsSince(logsDir: () => string) {
+  let sizes = new Map<string, number>()
+  const files = () => {
+    try { return readdirSync(logsDir()).sort().map(f => [f, readFileSync(join(logsDir(), f), 'utf8')] as const) } catch { return [] }
+  }
+  return {
+    mark: () => { sizes = new Map(files().map(([f, text]) => [f, text.length])) },
+    read: () => files().map(([f, text]) => text.slice(sizes.get(f) ?? 0)).join(''),
+  }
+}
+
+describe('logsSince (test helper)', () => {
+  test('returns only what was written after the mark, whichever file grew', () => {
+    const logs = mkdtempSync(join(tmpdir(), 'sentinel-logs-since-'))
+    try {
+      writeFileSync(join(logs, 'a.log'), 'old a\n')
+      writeFileSync(join(logs, 'b.log'), 'old b\n')
+      const since = logsSince(() => logs)
+      since.mark()
+      expect(since.read()).toBe('')
+      appendFileSync(join(logs, 'a.log'), 'new a\n')   // the file that is not listed last
+      expect(since.read()).toBe('new a\n')
+      appendFileSync(join(logs, 'b.log'), 'new b\n')
+      writeFileSync(join(logs, 'c.log'), 'new c\n')    // a file created after the mark
+      expect(since.read()).toBe('new a\nnew b\nnew c\n')
+    } finally {
+      rmSync(logs, { recursive: true, force: true })
+    }
+  })
+
+  test('reads nothing from a directory that does not exist', () => {
+    const since = logsSince(() => join(tmpdir(), `sentinel-no-such-logs-${process.pid}`))
+    since.mark()
+    expect(since.read()).toBe('')
+  })
+})
 // Screen names are machine-wide: a second test run must not quit this one's sessions.
 const WAKE_BOT = `test-wake-${process.pid}`
 const LADDER_BOT = `test-ladder-${process.pid}`
@@ -1880,10 +1923,10 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     const switchedMessage = (project: string, path: string, what = 'starts a new conversation') =>
       `**Test Tick** now works in **${project}** (\`${path}\`). Your next message ${what} there.`
 
-    let logStart = 0
-    const loggedNow = () => { try { return logged().slice(logStart) } catch { return '' } }  // this test's lines only
+    const since = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+    const loggedNow = () => since.read()  // this test's lines only
     beforeEach(() => {
-      try { logStart = logged().length } catch { logStart = 0 }  // no log directory yet
+      since.mark()
       work = join(dir, 'work'); play = join(dir, 'play')
       mkdirSync(work); mkdirSync(play)
     })
@@ -5009,12 +5052,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named p
   const run = () => runDirFor(rv)
   let dir: string
   let pid: number | null
-  const allLogs = () => {
-    const logs = join(process.env.SENTINEL_DIR!, 'logs')
-    try { return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('') } catch { return '' }
-  }
-  let logStart = 0
-  const logged = () => allLogs().slice(logStart)
+  const since = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+  const logged = () => since.read()
   const configFor = (extra: object = {}) => ({
     token: 't', label: 'Launch', project: join(dir, 'default'),
     projects: { work: join(dir, 'work'), play: join(dir, 'play') }, ...extra,
@@ -5024,7 +5063,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('launching in a named p
   beforeEach(() => {
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-launch-')))
     pid = null
-    logStart = allLogs().length
+    since.mark()
     mkdirSync(join(dir, 'work'))
     writeFileSync(join(dir, 'fake-claude'), `#!/bin/bash\n${recordAndStay(dir)}`, { mode: 0o755 })
     process.env.SENTINEL_CLAUDE_BIN = join(dir, 'fake-claude')
@@ -5634,12 +5673,8 @@ describe('projects after the review', () => {
   const config = (projects: Record<string, string>): any => ({ token: 't', label: 'After', project: folder('main'), projects })
   const ask = (name: string) => { mkdirSync(join(run(), 'switch'), { recursive: true }); writeFileSync(join(run(), 'switch', name), '') }
   const removedText = (project: string) => `**After** went back to its main folder: its project **${project}** is no longer configured. Its conversation there is kept; add the project again and send **/project ${project}** to return to it.`
-  const loggedAll = () => {
-    const logs = join(process.env.SENTINEL_DIR!, 'logs')
-    try { return readdirSync(logs).map(f => readFileSync(join(logs, f), 'utf8')).join('') } catch { return '' }
-  }
-  let logStart = 0
-  const loggedNow = () => loggedAll().slice(logStart)
+  const since = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+  const loggedNow = () => since.read()
 
   beforeEach(() => {
     work = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-afterrv-')))
@@ -5647,7 +5682,7 @@ describe('projects after the review', () => {
     mkdirSync(run(), { recursive: true, mode: 0o700 })
     mkdirSync(join(root(), 'locks'), { recursive: true })
     rmSync(join(root(), 'locks', `${bot}.lock`), { force: true })
-    logStart = loggedAll().length
+    since.mark()
   })
   afterEach(() => {
     for (const k of kids) k.kill()

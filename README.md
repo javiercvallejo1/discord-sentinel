@@ -14,6 +14,7 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [Trusting the project folder](#trusting-the-project-folder)
 - [Updating](#updating)
 - [Upgrading from 1.x](#upgrading-from-1x)
+- [Upgrading from 2.0](#upgrading-from-20)
 - [Uninstall](#uninstall)
 - [A second install](#a-second-install)
 
@@ -336,8 +337,13 @@ What changes:
 - `/sleep` still works.
 - `owner_id` must be a quoted string in `bots.json`.
 - Daily daemon logs older than 30 days are deleted.
+- `remember` is required: after the upgrade `/doctor` reports a `memory` failure until it is installed (`claude plugin install remember@claude-plugins-official`).
 
 See the [changelog](CHANGELOG.md) for everything else.
+
+## Upgrading from 2.0
+
+Run `/update`; nothing in `bots.json` has to change. Afterwards `/doctor` reports a `memory` failure until the required `remember` plugin is installed: `claude plugin install remember@claude-plugins-official`. The failure does not hold up the update or the daemon; without the plugin, bots keep no memory between conversations.
 
 ## Uninstall
 

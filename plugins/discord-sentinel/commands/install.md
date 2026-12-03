@@ -23,12 +23,12 @@ If any are missing, tell the user how to install them and stop.
 
 Check if the discord channel plugin is installed:
 ```bash
-claude plugins list 2>/dev/null | grep -q 'discord@claude-plugins-official' && echo "installed" || echo "missing"
+claude plugin list 2>/dev/null | grep -q 'discord@claude-plugins-official' && echo "installed" || echo "missing"
 ```
 
 If NOT installed, install it — **this plugin is required** for bots to send and receive Discord messages:
 ```bash
-claude plugins install discord@claude-plugins-official
+claude plugin install discord@claude-plugins-official
 ```
 
 The install script (Step 3) will also do this automatically, but surfacing it here makes the dependency explicit.
@@ -37,7 +37,7 @@ The install script (Step 3) will also do this automatically, but surfacing it he
 
 Check if the remember plugin is installed:
 ```bash
-claude plugins list 2>/dev/null | grep -q 'remember@claude-plugins-official' && echo "installed" || echo "missing"
+claude plugin list 2>/dev/null | grep -q 'remember@claude-plugins-official' && echo "installed" || echo "missing"
 ```
 
 If it is missing, say in one sentence what it does (it lets a bot keep what matters between conversations and become more personal over time), then install it:

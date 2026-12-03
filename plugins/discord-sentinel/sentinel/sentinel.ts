@@ -102,7 +102,7 @@ interface BotConfig {
   permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
   idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
   new_conversation_after_hours?: number  // A wake starts a new conversation when the saved one was last written more than this many hours ago. Omit for never.
-  plugins?: string[]  // Plugins the bot's sessions keep besides Discord: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only Discord.
+  plugins?: string[]  // Plugins the bot's sessions keep besides Discord and remember: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only the Discord channel plugin and `remember`, which are always kept.
   projects?: Record<string, string>  // More project folders the bot can work in, one at a time: name to absolute folder. "default" is the bot's `project`.
 }
 
@@ -1001,7 +1001,7 @@ export interface StatusFile {
     model: string | null
     effort: string | null
     permission_mode: ReturnType<typeof normalizePermissionMode>
-    plugins: string[] | null  // What the bot keeps besides Discord; null for no restriction
+    plugins: string[] | null  // What the bot keeps besides Discord and remember, which are always kept; null for no restriction
     new_conversation_after_hours: number | null
     conversation: ConversationState
     session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
@@ -1332,8 +1332,13 @@ export function validPlugins(value: unknown): string[] | null {
   return Array.isArray(value) && value.every(entry => typeof entry === 'string') ? value : null
 }
 
-/** The plugin that carries the Discord channel: a bot session always keeps it. */
-const DISCORD_PLUGIN_ID = 'discord@claude-plugins-official'
+/**
+ * The plugins a bot session always keeps, by exact id: the one that carries the Discord
+ * channel, and `remember`, which lets a bot keep what matters between conversations.
+ * A `plugins` list cannot drop them. (The --channels flag names the Discord id on its
+ * own; that is a separate use.)
+ */
+export const ALWAYS_KEPT_PLUGIN_IDS: readonly string[] = ['discord@claude-plugins-official', 'remember@claude-plugins-official']
 
 /**
  * The ids in Claude Code's installed_plugins.json, sorted; null when the file is
@@ -1358,7 +1363,7 @@ export function resolvePlugins(plugins: unknown[], installed: string[]): { disab
   const entries = plugins.filter((entry): entry is string => typeof entry === 'string')
   const matches = (entry: string, id: string) => entry.includes('@') ? entry === id : entry === id.split('@')[0]
   return {
-    disabled: installed.filter(id => id !== DISCORD_PLUGIN_ID && !entries.some(entry => matches(entry, id))),
+    disabled: installed.filter(id => !ALWAYS_KEPT_PLUGIN_IDS.includes(id) && !entries.some(entry => matches(entry, id))),
     unmatched: entries.filter(entry => !installed.some(id => matches(entry, id))),
   }
 }

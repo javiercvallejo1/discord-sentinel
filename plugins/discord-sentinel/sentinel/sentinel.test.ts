@@ -68,6 +68,7 @@ import {
   resolveClaudeBin,
   sameFolder,
   resolvePlugins,
+  ALWAYS_KEPT_PLUGIN_IDS,
   resolveProject,
   settleProject,
   switchProject,
@@ -690,12 +691,12 @@ describe('buildBotSettings', () => {
       expect(settings(null)).not.toHaveProperty('enabledPlugins')
     })
 
-    test('keeps only Discord for an empty list, and never writes true', () => {
+    test('keeps Discord and remember for an empty list, and never writes true', () => {
       const { enabledPlugins } = settings([]) as any
       expect(enabledPlugins).toEqual({
-        'remember@claude-plugins-official': false, 'remember@other-market': false,
-        'databricks@market': false, 'superpowers@claude-plugins-official': false,
+        'remember@other-market': false, 'databricks@market': false, 'superpowers@claude-plugins-official': false,
       })
+      expect(enabledPlugins).not.toHaveProperty('remember@claude-plugins-official')
       expect(Object.values(enabledPlugins).every(v => v === false)).toBe(true)
     })
 
@@ -704,12 +705,15 @@ describe('buildBotSettings', () => {
       expect((settings(['remember']) as any).enabledPlugins).toEqual({
         'databricks@market': false, 'superpowers@claude-plugins-official': false,
       })
-      expect((settings(['remember@other-market']) as any).enabledPlugins).toHaveProperty('remember@claude-plugins-official')
+      // remember@claude-plugins-official is always kept; the other marketplace's remember only when named.
+      expect((settings(['remember@other-market']) as any).enabledPlugins).not.toHaveProperty('remember@claude-plugins-official')
       expect((settings(['remember@other-market']) as any).enabledPlugins).not.toHaveProperty('remember@other-market')
+      expect((settings(['databricks']) as any).enabledPlugins).toHaveProperty('remember@other-market')
     })
 
-    test('keeps Discord even when its entry is missing or it is not installed', () => {
+    test('keeps Discord and remember even when no entry names them or they are not installed', () => {
       expect((settings([], ['remember@m']) as any).enabledPlugins).toEqual({ 'remember@m': false })
+      expect((settings([], ['remember@claude-plugins-official', 'x@y']) as any).enabledPlugins).toEqual({ 'x@y': false })
     })
 
     test('ignores an entry that matches nothing', () => {
@@ -743,6 +747,36 @@ describe('resolvePlugins', () => {
 
   test('ignores entries that are not text', () => {
     expect(resolvePlugins(['tools', 7, null, {}] as any, installed).disabled).toEqual(['remember@a', 'remember@b'])
+  })
+
+  // Two plugins are always kept, by exact id: Discord (the channel) and remember (memory).
+  describe('the plugins that are always kept', () => {
+    const ids = ['discord@claude-plugins-official', 'remember@claude-plugins-official', 'x@y']
+
+    test('an empty list disables only the others', () => {
+      expect(resolvePlugins([], ids)).toEqual({ disabled: ['x@y'], unmatched: [] })
+    })
+
+    test('no list entry can disable them, and naming them is not "unmatched"', () => {
+      expect(resolvePlugins(['x'], ids).disabled).toEqual([])
+      expect(resolvePlugins(['ghost'], ids)).toEqual({ disabled: ['x@y'], unmatched: ['ghost'] })
+    })
+
+    test('remember from another marketplace is not one of them: disabled under [], kept when named', () => {
+      const other = [...ids, 'remember@other-marketplace']
+      expect(resolvePlugins([], other).disabled).toEqual(['x@y', 'remember@other-marketplace'])
+      expect(resolvePlugins(['remember'], other).disabled).toEqual(['x@y'])
+      expect(resolvePlugins(['remember@other-marketplace'], other).disabled).toEqual(['x@y'])
+    })
+
+    test('the ids are exact: a look-alike is not kept', () => {
+      const lookalikes = ['remember@claude-plugins-official2', 'xremember@claude-plugins-official', 'Discord@claude-plugins-official']
+      expect(resolvePlugins([], lookalikes).disabled).toEqual(lookalikes)
+    })
+
+    test('the constant holds exactly those two ids', () => {
+      expect([...ALWAYS_KEPT_PLUGIN_IDS].sort()).toEqual(['discord@claude-plugins-official', 'remember@claude-plugins-official'])
+    })
   })
 })
 

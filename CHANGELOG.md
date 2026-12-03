@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.2.0] - Unreleased
+
+Updating from 2.1 needs nothing in `bots.json`: `/update`. Both features apply from a bot's next session; a session already running does not have them.
+
+### Added
+
+- **Reply context.** Use Discord's Reply on an earlier message and the bot sees the message replied to: its author, time, text (cut after 4000 characters) and number of attachments. It works asleep and awake, and for old messages. A deleted message is reported as no longer available. In a running session a new prompt hook looks the message up with the bot's token; if that fails, your message arrives without it.
+- **`/continue`**, sent to a bot: its next message picks up the most recently used other conversation in the folder of its current project, including one you had there yourself. It is the counterpart of `/new`. A sleeping bot switches at once and stays asleep; `/continue some text` switches and wakes the bot with that text. An awake bot replies with a line, ends the session and tells you (with extra text it asks you to send the text again); with no other conversation the session is not ended and you are told. Only the command does this, not a request in words. `new_conversation_after_hours` does not replace the chosen conversation before it has been picked up.
+- `/doctor` says when a bot's next message picks up a conversation chosen with `/continue`.
+
 ## [2.1.0] - 2026-12-03
 
 Updating from 2.0 needs nothing in `bots.json`: `/update`, and every key below is optional.

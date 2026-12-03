@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [2.2.0] - Unreleased
 
-Updating from 2.1 needs nothing in `bots.json`: `/update`.
+Updating from 2.1 needs nothing in `bots.json`: `/update`. Both features apply from a bot's next session: the daemon writes a session's settings and instructions when it starts it, so a session already running when the daemon updates keeps the old ones until it ends.
 
 ### Added
 

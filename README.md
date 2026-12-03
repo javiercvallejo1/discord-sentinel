@@ -186,16 +186,19 @@ Use Discord's **Reply** on any earlier message in the DM, and the bot sees the m
 in reply to: message <messageId> from <author> sent <ts>
 replied-to attachments: <n> (use download_attachment with this chat_id and that message id)
 replied-to message:
-<content>
+> <first line of the message>
+> <second line>
 === END OF REPLIED-TO MESSAGE ===
 ```
 
+Each line of the earlier message is quoted with `> `, so that nothing inside it can look like the lines around it.
+
 - The bot's own messages are marked `(you, this bot)` after the author.
 - The attachments line is there only when the message had some; the bot can download them.
-- A message without text shows as `(no text)`, and text longer than 4000 characters is cut there.
+- A message without text shows as `> (no text)`, and text longer than 4000 characters is cut there.
 - If the message was deleted, the bot is told that you replied to an earlier message that is no longer available.
 
-For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`.
+For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`. This applies from a bot's next session: one already running when the daemon updates keeps its old settings until it ends.
 
 ## Limiting a bot's plugins
 

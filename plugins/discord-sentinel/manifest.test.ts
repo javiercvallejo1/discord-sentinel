@@ -294,6 +294,7 @@ describe('plugin manifests', () => {
       const needles = [
         ...shared.filter(needle => needle !== 'an earlier message that is no longer available'),
         'no longer available', '4000', 'asleep or awake', 'reply=lookup-failed',
+        '\n> <first line of the message>\n> <second line>\n', '`> (no text)`',
       ]
       expect(needles.filter(needle => !section!.includes(needle))).toEqual([])
     })

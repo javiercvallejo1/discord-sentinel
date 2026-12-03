@@ -1112,7 +1112,7 @@ describe('discord-approve.sh', () => {
     expect(r.calls).toEqual([])
   })
 
-  for (const word of ['sleep', 'new']) describe(`the bot's own ${word} command`, () => {
+  for (const word of ['sleep', 'new', 'continue']) describe(`the bot's own ${word} command`, () => {
     const SLEEPER = 'test-salesforce'
     const asBot = { DISCORD_BOT_NAME: SLEEPER }
     const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/${word}'`
@@ -1410,6 +1410,12 @@ describe('discord-approve.sh', () => {
       ['both files in one command', () => `touch '${dir}/run/${BOTNAME}/new' '${dir}/run/${BOTNAME}/sleep'`],
       ['another word', () => `touch '${dir}/run/${BOTNAME}/ready'`],
       ['rm instead of touch', () => `rm '${dir}/run/${BOTNAME}/new'`],
+      ['continued', () => `touch '${dir}/run/${BOTNAME}/continued'`],
+      ['continue cut short', () => `touch '${dir}/run/${BOTNAME}/continu'`],
+      ['something under continue', () => `touch '${dir}/run/${BOTNAME}/continue/x'`],
+      ['a second command after continue', () => `touch '${dir}/run/${BOTNAME}/continue'; ls`],
+      ['a second file after continue', () => `touch '${dir}/run/${BOTNAME}/continue' x`],
+      ["another bot's continue", () => `touch '${dir}/run/test-other-force/continue'`],
     ] as const) {
       test(`${name} is not exempt (it still matches the keyword rules where it should)`, () => {
         const r = runApprove(bash(command()), asBot)

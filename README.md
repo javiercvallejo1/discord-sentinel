@@ -7,6 +7,7 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [Settings](#settings-botsjson)
 - [Commands](#commands)
 - [Commands you can send a bot](#commands-you-can-send-a-bot)
+- [Replying to an earlier message](#replying-to-an-earlier-message)
 - [Limiting a bot's plugins](#limiting-a-bots-plugins)
 - [One bot, several projects](#one-bot-several-projects)
 - [Permissions and security](#permissions-and-security)
@@ -83,7 +84,7 @@ stateDiagram-v2
     Idle --> Waking: owner DM
     Waking --> Active: session reports ready
     Waking --> Idle: launch fails, session exits or trust prompt
-    Active --> Idle: /sleep, /new, timeout, session exit, usage-limit prompt, authentication or account failure
+    Active --> Idle: /sleep, /new, /continue, timeout, session exit, usage-limit prompt, authentication or account failure
 ```
 
 | State | What you see |
@@ -91,11 +92,13 @@ stateDiagram-v2
 | Idle | The bot shows an idle status, "Watching Idle — *project* — DM to start", with the project's name for a named project and the folder name for `default`. |
 | Waking | The bot replies that it is waking, then connects as the Claude session. Your message is passed to the session, so don't retype it. |
 | Active | You chat with Claude in the DM. The first reply answers the message that woke it. |
-| Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds (`/new` ends it too; see [Commands you can send a bot](#commands-you-can-send-a-bot)). The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
+| Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds (`/new` and `/continue` can end it too; see [Commands you can send a bot](#commands-you-can-send-a-bot)). The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
 
 **A wake is not lost silently.** If the session exits before answering, the bot tells you. If you DM again within 15 seconds of the previous wake, it asks you to resend in a moment. Every failed turn is reported (repeats in quick succession are held back).
 
-The next DM resumes the same conversation, unless you started a new one with `/new`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the one the bot works in now. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. When a conversation is replaced, the sentinel does not delete it: it stays on disk until Claude Code's own cleanup removes it.
+The next DM resumes the same conversation, unless you started a new one with `/new`, chose another with `/continue`, it is older than `new_conversation_after_hours`, or it was made in another project folder than the one the bot works in now. If that conversation no longer exists (Claude Code deletes old transcripts, after 30 days by default), the bot starts a fresh one. If it cannot be resumed, the bot retries fresh once with the same message, and keeps the earlier conversation for next time if that fails too. When a conversation is replaced, the sentinel does not delete it: it stays on disk until Claude Code's own cleanup removes it.
+
+**The first wake joins what is there.** A bot's first wake in the folder of its own `project` continues the newest conversation in that folder, which may be a session you have open in a terminal. This is intended: the bot joins that work. Send `/continue` to do it again later, on purpose, or `/new` to give the bot a conversation of its own. Two running sessions on one conversation each keep their own memory of it from the moment the second one starts. (A [named project](#one-bot-several-projects)'s first conversation always starts new.)
 
 The daemon also DMs you when it starts, when it updates itself, and when a session [needs attention](#messages-the-bot-sends-you).
 
@@ -128,7 +131,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. See the limit below. |
 | `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin and `remember`. `[]` keeps only those two. A value that is not a list of text entries is ignored. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
 | `projects` | object (name to absolute folder) | absent | More project folders the bot can switch between with `/project`, each with its own conversation. Names are lowercase letters, digits, `-` and `_` (up to 32, starting with a letter or digit); `default` is reserved for the bot's own `project`. See [One bot, several projects](#one-bot-several-projects). |
-| `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago. Text such as `"8"` is ignored. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
+| `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago; a conversation you have just chosen with `/continue` is resumed however old it is. Text such as `"8"` is ignored. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
 
 The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
 
@@ -151,13 +154,17 @@ Run these inside Claude Code.
 
 ## Commands you can send a bot
 
-`/sleep`, `/new` and `/project` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new`, `/continue` and `/project` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
 | `/sleep` | The bot says goodbye and the session ends within a few seconds. | The bot answers that it is already asleep. No session starts. |
 | `/new` | The bot replies with one line and the session ends. Once the bot is back to idle, it tells you that your next message starts a new conversation; that holds even if the daemon restarts in between. Only the command does this: if you ask in words, the bot tells you to send `/new`. | The bot tells you at once that your next message starts a new conversation. No session starts. |
 | `/new some text` | The bot says that your next message starts a new conversation and asks you to send the text again, and the session ends. | Starts a new conversation with `some text` as its first message, like any other wake. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is reset. |
+| `/continue` | The bot replies with one line and the session ends; once it is back to idle it tells you which conversation your next message picks up. If there is no other conversation, the session is not ended and you get a notice instead. Only the command does this: if you ask in words, the bot tells you to send `/continue`. | The bot switches conversation at once and tells you, or tells you that it found no other one. No session starts. |
+| `/continue some text` | The bot says that your next message picks up the other conversation and asks you to send the text again. The session ends, or stays if there is no other conversation, as for `/continue`. | Switches conversation, then wakes the bot with `some text`, like any other wake. If it cannot switch, you are told and the bot is not woken. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is changed. |
+
+`/continue` picks the most recently used conversation in the folder of the bot's current project, other than the one the bot has now. That can be one you had in a terminal there, or one of another bot that shares the folder. Sent right after `/new`, it goes back to the most recent conversation there. The age limit of `new_conversation_after_hours` does not apply to the wake that picks up the chosen conversation.
 
 `/project` is for bots with [several projects](#one-bot-several-projects); `/projects` works the same.
 
@@ -170,6 +177,28 @@ Run these inside Claude Code.
 The previous conversation is kept on disk and the bot's memory files are untouched.
 
 **Why start new conversations.** A bot resumes its saved conversation on every wake, and that conversation grows with every wake: each one re-attaches the whole conversation's context before your message is read, so a long-lived conversation costs more to wake than a new one. Send `/new` when a topic is finished, or set `new_conversation_after_hours` so that a conversation that has been quiet for that long is replaced at the next wake by itself. Limiting a bot's plugins trims the start-up of a session, but does not stop the growth.
+
+## Replying to an earlier message
+
+Use Discord's **Reply** on any earlier message in the DM, and the bot sees the message you replied to along with yours. It works whether the bot is asleep or awake, and however old that message is. The bot gets who wrote it, when, its text and how many attachments it had:
+
+```
+in reply to: message <messageId> from <author> sent <ts>
+replied-to attachments: <n> (use download_attachment with this chat_id and that message id)
+replied-to message:
+> <first line of the message>
+> <second line>
+=== END OF REPLIED-TO MESSAGE ===
+```
+
+Each line of the earlier message is quoted with `> `, so that nothing inside it can look like the lines around it.
+
+- The bot's own messages are marked `(you, this bot)` after the author.
+- The attachments line is there only when the message had some; the bot can download them.
+- A message without text shows as `> (no text)`, and text longer than 4000 characters is cut there.
+- If the message was deleted, the bot is told that you replied to an earlier message that is no longer available.
+
+For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`. This applies from a bot's next session: one already running when the daemon updates keeps its old settings until it ends.
 
 ## Limiting a bot's plugins
 
@@ -203,8 +232,8 @@ A bot works in the folder of its `project`. If you use one Discord chat for seve
 ```
 
 - **`default` is the bot's own `project`** (or `_config.default_project`). Send `/project docs` to move to `docs`, `/project default` to move back, `/project` to see the list. An entry called `default` in `projects` is ignored.
-- **Each project keeps its own conversation.** Switching puts the current project's conversation aside and brings the other one back when you return. `/new` and `new_conversation_after_hours` apply to the project the bot works in at that moment.
-- **A project's first conversation always starts new.** It never picks up conversations you had in that folder yourself.
+- **Each project keeps its own conversation.** Switching puts the current project's conversation aside and brings the other one back when you return. `/new`, `/continue` and `new_conversation_after_hours` apply to the project the bot works in at that moment.
+- **A project's first conversation always starts new.** It does not pick up conversations you had in that folder yourself unless you send `/continue`.
 - **The bot works in one project at a time.** A switch ends the session if one is running. For real parallel work, keep one bot per project.
 - **The folder must exist and be trusted.** The bot never creates a project's folder. A project whose folder does not exist is not offered to an awake bot until the folder exists at the bot's next session. A switch to a missing folder is refused and the bot stays where it was, whichever way you ask for it. If the folder of the project the bot works in disappears, a message to the sleeping bot is answered with a notice and the bot stays asleep until you restore the folder or send `/project default` (that switch works even if the main folder is missing: it is created again at the next wake, as before). Trust each folder as described in [Trusting the project folder](#trusting-the-project-folder).
 - **Names and mistakes.** A name that does not fit the rule, or a value that is not an absolute path, is ignored, and `/doctor` warns about it. If you remove the project the bot is working in from `projects`, the sleeping bot goes back to `default` and tells you; its conversation there is kept, and you get back to it by adding the project again and sending `/project <name>`.
@@ -261,6 +290,9 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | **Agent 1** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched. | Nothing: that is the answer to `/new`. |
 | **Agent 1** is already asleep. Send any message to wake it. | Nothing: that is the answer to `/sleep` sent to a sleeping bot. |
 | ⚠️ **Agent 1** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor. | Run `/doctor`. The conversation was not reset, and if the bot was awake its session has ended. A `/new some text` sent to a sleeping bot did not wake it. |
+| **Agent 1** will pick up the conversation last used 2 hours ago in `/home/me/code/app` with your next message. The one it had is kept on disk. | Nothing: the answer to `/continue`. |
+| **Agent 1** found no other conversation in `/home/me/code/app`. Nothing changed. | Nothing: there is no other conversation in that folder to pick up. |
+| ⚠️ **Agent 1** could not change conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor. | Run `/doctor`. The conversation is the one it was, and if the bot was awake its session has ended. A `/continue some text` sent to a sleeping bot did not wake it. |
 | **Agent 1** now works in **docs** (`/home/me/code/docs`). Your next message continues its conversation there. | Nothing: the answer to `/project docs`. |
 | **Agent 1** now works in **docs** (`/home/me/code/docs`). Your next message starts a new conversation there. | Nothing: the answer to `/project docs` for a project without a saved conversation. |
 | **Agent 1** is working in **docs** (`/home/me/code/docs`). Projects: default, docs, api. Send **/project <name>** to switch. | Nothing: the answer to `/project`. |

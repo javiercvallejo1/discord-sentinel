@@ -967,17 +967,12 @@ describe('bot-hook.sh contract', () => {
   }
 
   // The run directory has a space and an apostrophe in it: both lines must quote it alike.
-  test('the allowed commands are the ones the hook tells the model to run for /sleep and /new', () => {
+  test('the allowed commands are the ones the hook tells the model to run for /sleep, /new and /continue', () => {
     const { settings, output } = sessionStart({ source: 'startup' })
     const told = [...output.matchAll(/then run exactly: (.*)$/gm)].map(match => match[1])
-    // The /continue line is the hook's to add; it is held to the allow list below.
-    expect(told.filter(command => !command.endsWith("/continue'"))).toEqual([
-      `touch '${join(dir, 'run', 'test-hook', 'sleep').replaceAll("'", "'\\''")}'`,
-      `touch '${join(dir, 'run', 'test-hook', 'new').replaceAll("'", "'\\''")}'`,
-    ])
-    const touch = (name: string) => `Bash(touch '${join(dir, 'run', 'test-hook', name).replaceAll("'", "'\\''")}')`
-    expect(settings.permissions.allow).toEqual(['sleep', 'new', 'continue'].map(touch))
-    for (const command of told) expect(settings.permissions.allow).toContain(`Bash(${command})`)
+    expect(told).toEqual(['sleep', 'new', 'continue'].map(name =>
+      `touch '${join(dir, 'run', 'test-hook', name).replaceAll("'", "'\\''")}'`))
+    expect(settings.permissions.allow).toEqual(told.map(command => `Bash(${command})`))
   })
 
   // The daemon writes projects.txt; the hook prints a switch command for each name in it; the
@@ -993,8 +988,7 @@ describe('bot-hook.sh contract', () => {
     const told = [...output.matchAll(/then run exactly: (.*)$/gm)].map(match => match[1])
     const switches = told.filter(c => c.includes('/switch/'))
     expect(switches).toEqual(names.map(n => `touch '${join(runDir, 'switch', n).replaceAll("'", "'\\''")}'`))
-    for (const c of told) expect(settings.permissions.allow).toContain(`Bash(${c})`)
-    expect(settings.permissions.allow.filter(a => a.includes('/switch/'))).toEqual(switches.map(c => `Bash(${c})`))
+    expect(settings.permissions.allow).toEqual(told.map(c => `Bash(${c})`))
   })
 
   test('a bot with no projects is told no switch command and allowed none', () => {

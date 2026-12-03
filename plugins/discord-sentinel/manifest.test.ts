@@ -304,7 +304,12 @@ describe('plugin manifests', () => {
     })
 
     test('the prompt hook prints those lines and logs a failed lookup', () => {
-      expect(missing('scripts/bot-hook.sh', [...shared, 'reply=lookup-failed'])).toEqual([])
+      // The hook builds its "no longer available" sentence from two parts, so each part is pinned.
+      const needles = [
+        ...shared.filter(needle => needle !== 'an earlier message that is no longer available'),
+        'is a reply to an earlier message', ' that is no longer available.', 'reply=lookup-failed',
+      ]
+      expect(missing('scripts/bot-hook.sh', needles)).toEqual([])
     })
   })
 

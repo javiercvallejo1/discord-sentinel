@@ -73,6 +73,8 @@ function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; cu
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
     `If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
     'If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.',
+    `If the user sends '/continue', with or without more text: reply with one short line saying that their next message picks up the most recently used other conversation in this folder (if they added text, ask them to send it again then), then run exactly: touch '${sentinelDir}/run/${BOT}/continue'`,
+    'If the user asks in words to continue or join another conversation: tell them to send /continue. Do not run any command for that.',
     ...(projects ? [
       `Projects: ${projects.names.join(', ')}. This session works in: ${projects.current}.`,
       ...projects.names.map(name =>
@@ -136,7 +138,7 @@ describe('bot-hook.sh session-start', () => {
     expect(r.stdout).toContain('If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.\n')
     // Only the /sleep line still accepts a request in words.
     expect(r.stdout).toContain(`If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${dir}/run/${BOT}/sleep'\n`)
-    expect(r.stdout.match(/run exactly: touch/g)).toHaveLength(2)
+    expect(r.stdout.match(/run exactly: touch/g)).toHaveLength(3)
   })
 
   // Claude Code's hook input carries the directory the session is in at that
@@ -404,9 +406,16 @@ describe('bot-hook.sh session-start', () => {
   test('tells the model how to start a new conversation, with the exact command', () => {
     const r = runHook(['session-start', BOT], startInput('resume'))
     expect(r.stdout).toContain(`run exactly: touch '${dir}/run/${BOT}/new'\n`)
-    // The two commands are on separate lines and differ.
+    // The three commands are on separate lines and differ.
     const commands = [...r.stdout.matchAll(/run exactly: (touch '[^\n]*)\n/g)].map(m => m[1])
-    expect(commands).toEqual([`touch '${dir}/run/${BOT}/sleep'`, `touch '${dir}/run/${BOT}/new'`])
+    expect(commands).toEqual([`touch '${dir}/run/${BOT}/sleep'`, `touch '${dir}/run/${BOT}/new'`, `touch '${dir}/run/${BOT}/continue'`])
+  })
+
+  test('the continue command is quoted as the others are, in a directory with an apostrophe', () => {
+    const odd = join(outer, "o'brien")
+    deployHook(odd)
+    const out = runHook(['session-start', BOT], startInput('resume'), { sentinelDir: odd }).stdout
+    expect(out).toContain(`then run exactly: touch '${outer}/o'\\''brien/run/${BOT}/continue'\n`)
   })
 
   test('marks the session ready with an empty private file', () => {

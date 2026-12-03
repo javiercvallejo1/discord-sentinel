@@ -193,6 +193,8 @@ You are running as the Discord bot '${BOT}'. Messages reach you through the Disc
 If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch $(shell_quote "${RUN_DIR}/sleep")
 If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch $(shell_quote "${RUN_DIR}/new")
 If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.
+If the user sends '/continue', with or without more text: reply with one short line saying that their next message picks up the most recently used other conversation in this folder (if they added text, ask them to send it again then), then run exactly: touch $(shell_quote "${RUN_DIR}/continue")
+If the user asks in words to continue or join another conversation: tell them to send /continue. Do not run any command for that.
 INSTRUCTIONS
   project_instructions
   cat <<INSTRUCTIONS

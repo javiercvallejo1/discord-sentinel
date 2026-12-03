@@ -159,6 +159,40 @@ describe('plugin manifests', () => {
       expect(text('README.md')).toContain('remember')
     })
 
+    // doctor.md follows the doctor script: the commands and the wording it quotes come from it.
+    describe('doctor.md matches doctor.sh', () => {
+      const script = text('scripts/doctor.sh')
+      const row = (id: string) => text('commands/doctor.md').split('\n').find(line => line.startsWith(`| \`${id}\` |`)) ?? ''
+
+      test('the memory row has the three levels, both fix commands and the settings file', () => {
+        const messages = [...script.matchAll(/report (PASS|WARN|FAIL) memory "([^"]*)"/g)].map(m => ({ level: m[1], text: m[2] }))
+        expect(messages.map(m => m.level).sort()).toEqual(['FAIL', 'FAIL', 'PASS', 'WARN'])
+        const memory = row('memory')
+        expect(memory).not.toBe('')
+        for (const level of ['PASS', 'WARN', 'FAIL']) expect(memory).toContain(`\`${level}\``)
+        const commands = messages.flatMap(m => m.text.match(/claude plugin (?:install|enable) \S+/g) ?? [])
+        expect(commands.length).toBe(2)
+        for (const command of commands) expect(memory).toContain(`\`${command}\``)
+        expect(memory).toContain('~/.claude/settings.json')
+      })
+
+      test('the plugins row uses the wording the script prints', () => {
+        const plugins = row('plugins')
+        for (const fragment of ['not a list of names', 'cannot be read', 'matches no installed plugin', 'keeps']) {
+          expect(script).toContain(fragment)
+        }
+        for (const fragment of ['not a list of names', 'cannot be read', 'keeps', 'matches no installed plugin']) {
+          expect(plugins).toContain(fragment)
+        }
+      })
+
+      test('neither the script nor the docs say memory capture is off', () => {
+        expect(script).not.toContain('memory capture is off')
+        expect(text('commands/doctor.md')).not.toContain('memory capture is off')
+        expect(text('../../README.md')).not.toContain('memory capture is off')
+      })
+    })
+
     test('/update installs it when the doctor reports the memory failure', () => {
       const update = text('commands/update.md')
       expect(update).toMatch(/`memory`[^\n]*FAIL|FAIL[^\n]*`memory`/)

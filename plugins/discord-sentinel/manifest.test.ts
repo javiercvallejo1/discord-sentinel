@@ -159,6 +159,26 @@ describe('plugin manifests', () => {
       expect(text('README.md')).toContain('remember')
     })
 
+    test('/update installs it when the doctor reports the memory failure', () => {
+      const update = text('commands/update.md')
+      expect(update).toMatch(/`memory`[^\n]*FAIL|FAIL[^\n]*`memory`/)
+      expect(update).toContain(`claude plugin install ${id}`)
+      expect(update).toContain('Remember plugin')
+      expect(update).not.toMatch(/block/i)
+    })
+
+    test('the README upgrade notes mention the memory failure and the install command', () => {
+      const root = text('../../README.md')
+      const section = root.split(/^## /m).find(s => s.startsWith('Upgrading from 2.0'))
+      expect(section).toBeDefined()
+      for (const needle of ['memory', `claude plugin install ${id}`]) expect(section).toContain(needle)
+    })
+
+    test('the docs spell the install command one way', () => {
+      const files = ['../../README.md', 'README.md', '../../CHANGELOG.md', ...readdirSync(COMMANDS_DIR).map(f => `commands/${f}`)]
+      expect(files.filter(f => /claude plugins (install|list)/.test(text(f)))).toEqual([])
+    })
+
     test('the changelog says it is required', () => {
       const changelog = text('../../CHANGELOG.md').split('## [2.0.0]')[0]
       expect(changelog).toMatch(/`remember`[^\n]*required|required[^\n]*`remember`/)

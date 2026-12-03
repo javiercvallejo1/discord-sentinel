@@ -57,6 +57,7 @@ SENTINEL_DIR="$(resolve_sentinel_dir "$(cd "$(dirname "${BASH_SOURCE[0]}")" && p
 BOTS_FILE="${SENTINEL_DIR}/bots.json"
 STATUS_FILE="${SENTINEL_DIR}/status.json"
 LOGS_DIR="${SENTINEL_DIR}/logs"
+INSTALLED_PLUGINS_FILE="${HOME}/.claude/plugins/installed_plugins.json"
 
 PLUGIN_ID="discord-sentinel@discord-sentinel"
 LAUNCHD_LABEL="com.claude.discord-sentinel"
@@ -87,6 +88,7 @@ valid_bot_names() {
 # Print the PID in a bot's lock file if that process is alive.
 live_lock_pid() {
   local pid
+  [ -f "${SENTINEL_DIR}/locks/$1.lock" ] || return 1
   pid="$(tr -d '[:space:]' 2>/dev/null <"${SENTINEL_DIR}/locks/$1.lock")" || return 1
   # 0 and 1 are never a session, and `kill -0 0` would succeed.
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "1" ] || return 1
@@ -126,6 +128,133 @@ service_is_ours() {
   [ "$(resolve_path "$1")" = "$(resolve_path "${HOME}/.claude/discord-sentinel")" ]
 }
 
+# The name in run/<bot>/project (its first line, without surrounding blanks) when
+# it is a valid project name, else "-". Whether it is still configured is for the
+# caller: this does not read bots.json.
+current_project_name() {
+  local LC_ALL=C
+  local file="${SENTINEL_DIR}/run/$1/project" line="" bytes
+  local re='^[a-z0-9][a-z0-9_-]{0,31}$'
+  if [ -f "$file" ] && [ -r "$file" ]; then
+    bytes="$(wc -c <"$file" 2>/dev/null)" || bytes=0
+    # A name is short: anything big is not one.
+    if [ "$((bytes))" -le 4096 ]; then
+      IFS= read -r line <"$file" 2>/dev/null || true
+      line="${line#"${line%%[! $'\t']*}"}"
+      line="${line%"${line##*[! $'\t']}"}"
+    fi
+  fi
+  if [[ "$line" =~ $re ]]; then
+    printf '%s' "$line"
+  else
+    printf -- '-'
+  fi
+}
+
+# The folder the daemon starts a bot in.
+bot_project() {
+  local project
+  project="$(jq -r --arg b "$1" \
+    '[.[$b].project, ._config.default_project] | map(strings | select(length > 0)) | first // empty' \
+    "$BOTS_FILE" 2>/dev/null)"
+  printf '%s' "${project:-${HOME}/Documents}"
+}
+
+# The folder of the bot's current project: the configured folder of a named one,
+# else the bot's own (project, _config.default_project, ~/Documents). $1 is the
+# bot, $2 the current project name from run/<bot>/project ("-" for none). Prints
+# "named" or "default", a tab, and the folder.
+current_folder() {
+  local folder=""
+  if [ "$2" != "-" ] && [ "$2" != "default" ]; then
+    folder="$(jq -r --arg b "$1" --arg n "$2" \
+      '.[$b] | objects | .projects | objects | .[$n] | strings | select(startswith("/"))' "$BOTS_FILE" 2>/dev/null)"
+  fi
+  if [ -n "$folder" ]; then
+    printf 'named\t%s' "$folder"
+  else
+    printf 'default\t%s' "$(bot_project "$1")"
+  fi
+}
+
+# True when absolute paths $1 and $2 are the same directory: both exist, and are
+# the same after links are resolved. A path that is missing or relative is a
+# different one.
+same_directory() {
+  local a b
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$2" in /*) ;; *) return 1 ;; esac
+  a="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  b="$(cd "$2" 2>/dev/null && pwd -P)" || return 1
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+# Whether a pin made in folder $1 belongs to the launch folder $2 of a "named" or
+# "default" project. A named project's folder must exist (it is never made); the
+# default project's folder is made again at launch, so when it is missing the two
+# paths are compared as text, without trailing slashes.
+same_launch_folder() {
+  local a b
+  if same_directory "$1" "$2"; then
+    return 0
+  fi
+  [ "$3" = "named" ] && return 1
+  case "$1" in /*) ;; *) return 1 ;; esac
+  [ -d "$1" ] && [ -d "$2" ] && return 1
+  a="$(printf '%s' "$1" | sed 's:/*$::')"
+  b="$(printf '%s' "$2" | sed 's:/*$::')"
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+# What the bot's next message does, from the files alone: pinned (a valid pin
+# whose transcript exists, made in the folder of the current project), new-on-
+# next-message (a pin file that will not be resumed: the reset marker, an
+# unusable file, a transcript that is gone, a pin from another folder) or none (no
+# pin file). $2 is the folder of the current project and $3 "named" or "default".
+# A pin that records no folder is a 2.0 pin: the default project resumes it, a
+# named project does not. The daemon also knows the age limit; its own value wins
+# when it is running.
+conversation_state() {
+  local file="${SENTINEL_DIR}/run/$1/session.json" verdict="" pin_folder=""
+  # A current project that is no longer configured is settled to default at the
+  # next launch, which resumes default's parked pin: that is the file to judge.
+  if [ "${4:-}" = "unconfigured" ]; then
+    file="${SENTINEL_DIR}/run/$1/pins/default.json"
+  fi
+  if [ ! -e "$file" ]; then
+    printf none
+    return
+  fi
+  # Anything that exists and is not an ordinary file is a pin file that cannot be
+  # resumed. It is never opened: a FIFO would block the reader.
+  if [ ! -f "$file" ]; then
+    printf new-on-next-message
+    return
+  fi
+  verdict="$(jq -r '
+    if type == "object"
+      and (.session_id | type) == "string"
+      and (.session_id | test("\\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z"))
+      and (.transcript_path | type) == "string" and .transcript_path != ""
+      and (.reset != true)
+    then "pin\t\(.transcript_path)"
+    else "unusable" end' "$file" 2>/dev/null)"
+  case "$verdict" in
+    pin$'\t'*)
+      if [ -e "${verdict#pin$'\t'}" ]; then
+        pin_folder="$(jq -r '.cwd | strings' "$file" 2>/dev/null)"
+        if [ -z "$pin_folder" ]; then
+          [ "$3" = "named" ] || { printf pinned; return; }
+        elif same_launch_folder "$pin_folder" "$2" "$3"; then
+          printf pinned
+          return
+        fi
+      fi
+      ;;
+  esac
+  printf new-on-next-message
+}
+
 # running, stopped or unknown.
 service_state() {
   local listing
@@ -156,7 +285,7 @@ service_state() {
 
 # ── --status ────────────────────────────────────────────────────────────────
 print_status() {
-  local bots_in=/dev/null status_in=/dev/null rows="" name pid personality
+  local bots_in=/dev/null status_in=/dev/null installed_in=/dev/null rows="" name pid personality conversation current kind folder unconfigured
 
   if ! have jq; then
     echo "doctor: jq is required for --status" >&2
@@ -169,13 +298,23 @@ print_status() {
       pid="$(live_lock_pid "$name")" || pid="-"
       personality=false
       [ -f "${SENTINEL_DIR}/personalities/${name}.md" ] && personality=true
-      rows="${rows}${name} ${pid} ${personality}"$'\n'
+      current="$(current_project_name "$name")"
+      IFS=$'\t' read -r kind folder <<<"$(current_folder "$name" "$current")"
+      unconfigured=""
+      if [ "$kind" = "default" ] && [ "$current" != "-" ] && [ "$current" != "default" ]; then
+        unconfigured="unconfigured"
+      fi
+      conversation="$(conversation_state "$name" "$folder" "$kind" "$unconfigured")"
+      rows="${rows}${name} ${pid} ${personality} ${conversation} ${current}"$'\n'
     done < <(valid_bot_names)
   elif [ -e "$BOTS_FILE" ]; then
     echo "doctor: bots.json is not valid JSON or cannot be read; run doctor for details" >&2
   fi
   if is_json_object "$STATUS_FILE"; then
     status_in="$STATUS_FILE"
+  fi
+  if is_json_object "$INSTALLED_PLUGINS_FILE"; then
+    installed_in="$INSTALLED_PLUGINS_FILE"
   fi
 
   # The output is built field by field: nothing else from bots.json can get in.
@@ -184,7 +323,8 @@ print_status() {
     --arg rows "$rows" \
     --arg shape "$TOKEN_RE" \
     --slurpfile registry "$bots_in" \
-    --slurpfile daemon_status "$status_in" '
+    --slurpfile daemon_status "$status_in" \
+    --slurpfile installed "$installed_in" '
     def object_or_empty: if type == "object" then . else {} end;
     ($registry[0]) as $reg
     | ($daemon_status[0]) as $st
@@ -194,24 +334,39 @@ print_status() {
       (try ($st.updated_at | sub("\\.[0-9]+"; "") | fromdateiso8601) catch null) as $updated
     | ($updated != null and (now - $updated) <= 120) as $fresh
     | ($rows | split("\n") | map(select(length > 0) | split(" ")
-        | {(.[0]): {pid: ((.[1] | tonumber?) // null), personality: (.[2] == "true")}})
+        | {(.[0]): {pid: ((.[1] | tonumber?) // null), personality: (.[2] == "true"), conversation: .[3], current: .[4]}})
         | add // {}) as $local
     | {
         source: (if $fresh then "daemon" else "fallback" end),
         service: $service,
         daemon: (if $fresh then $st | {version, pid, started_at, updated_at} else null end),
+        installed_plugins: (($installed[0] | objects | .plugins | if type == "object" then keys else [] end) // []),
         config: (if $reg == null then null
                  else $reg._config | object_or_empty
                    | {owner_id: (.owner_id | if type == "string" then . else null end), default_project} end),
         bots: ($entries | with_entries(
           .key as $name
           | (.value | object_or_empty) as $e
-          | ($local[$name] // {pid: null, personality: false}) as $l
+          | ($local[$name] // {pid: null, personality: false, conversation: "none", current: "-"}) as $l
+          | ($e.projects | if type == "object"
+              then with_entries(select((.key | test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")) and .key != "default"
+                and (.value | type == "string" and startswith("/"))))
+                | if length == 0 then null else . end
+              else null end) as $projects
           | (if $fresh then ($st.bots | object_or_empty | .[$name] | objects) // null else null end) as $d
           | .value = (
               ($e | {label, project, model, effort, permission_mode, approval_channel,
-                     idle_timeout_minutes, timeout_hours, auto_recover_rate_limit})
-              + {personality: $l.personality}
+                     idle_timeout_minutes, timeout_hours, auto_recover_rate_limit,
+                     plugins: (.plugins | if type == "array" and all(.[]; type == "string") then . else null end),
+                     new_conversation_after_hours:
+                       (.new_conversation_after_hours | if type == "number" and . > 0 and . < 1.7976931348623157e308 then . else null end)})
+              + {projects: $projects,
+                 current_project: ((($d // {}).current_project
+                   | select(type == "string" and test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")))
+                   // (if $l.current != "-" and $projects != null and ($projects | has($l.current)) then $l.current else "default" end))}
+              + {personality: $l.personality,
+                 conversation: ((($d // {}).conversation
+                   | select(. == "pinned" or . == "new-on-next-message" or . == "none")) // $l.conversation)}
               + (if $d != null then
                    {status: $d.status,
                     session: ($d.session
@@ -347,8 +502,12 @@ check_version() {
     report WARN version "no deployed version in ${SENTINEL_DIR}/package.json; run /update"
     return
   fi
-  install_path="$(jq -r --arg id "$PLUGIN_ID" \
-    '.plugins[$id] | max_by(.lastUpdated) | .installPath | strings' "$registry" 2>/dev/null)"
+  install_path=""
+  # Never opened unless it is an ordinary file: a FIFO would block the reader.
+  if [ -f "$registry" ]; then
+    install_path="$(jq -r --arg id "$PLUGIN_ID" \
+      '.plugins[$id] | max_by(.lastUpdated) | .installPath | strings' "$registry" 2>/dev/null)"
+  fi
   installed="$(jq -r '.version | strings' "${install_path}/.claude-plugin/plugin.json" 2>/dev/null)"
   if [ -z "$install_path" ] || [ -z "$installed" ]; then
     report WARN version "daemon v${deployed}; the installed plugin could not be found to compare"
@@ -426,14 +585,6 @@ check_registry() {
   fi
 }
 
-# The folder the daemon starts a bot in.
-bot_project() {
-  local project
-  project="$(jq -r --arg b "$1" \
-    '[.[$b].project, ._config.default_project] | map(strings | select(length > 0)) | first // empty' \
-    "$BOTS_FILE" 2>/dev/null)"
-  printf '%s' "${project:-${HOME}/Documents}"
-}
 
 # True if Claude Code trusts folder $1 or one of its ancestors.
 is_trusted() {
@@ -517,12 +668,171 @@ check_pin() {
     report PASS pin "${bot}: no saved conversation yet"
     return
   fi
+  # Never opened unless it is an ordinary file: a FIFO would block the reader.
+  if [ ! -f "$file" ]; then
+    report WARN pin "${bot}: the saved conversation file is not an ordinary file; the next session starts a fresh conversation"
+    return
+  fi
+  # The daemon writes this when a new conversation was asked for: the pin is gone
+  # on purpose, and the next message starts a conversation of its own.
+  if jq -e 'type == "object" and .reset == true' "$file" >/dev/null 2>&1; then
+    report PASS pin "${bot}: a new conversation starts on the next message"
+    return
+  fi
   transcript="$(jq -r '.transcript_path | strings' "$file" 2>/dev/null)"
   if [ -n "$transcript" ] && [ -f "$transcript" ]; then
     report PASS pin "${bot}: saved conversation found"
   else
     report WARN pin "${bot}: the saved conversation's transcript is missing; the next session starts a fresh conversation"
   fi
+}
+
+# What the bot's "projects" setting holds, and the checks of each folder in it.
+# A project is a name and an absolute folder; "default" is the bot's own project.
+check_projects() {
+  local bot="$1" tag a b name path listed="" count=0
+  local -a valid=()
+  while IFS=$'\t' read -r tag a b; do
+    case "$tag" in
+      B) report WARN projects "${bot}: \"projects\" is not an object, so it is ignored" ;;
+      N) report WARN projects "${bot}: project name ${a} is not valid (lower case letters, digits, - and _, at most 32, starting with a letter or digit), so it is ignored" ;;
+      D) report WARN projects "${bot}: \"default\" is the bot's own project and cannot be listed in \"projects\", so that entry is ignored" ;;
+      V) report WARN projects "${bot}: project ${a} must be an absolute folder path (got ${b}), so it is ignored" ;;
+      P) valid+=("$a") ;;
+    esac
+  done < <(jq -r --arg b "$bot" '
+    .[$b] | objects | .projects as $p
+    | if $p == null then empty
+      elif ($p | type) != "object" then "B"
+      else ($p | to_entries[]
+        | if (.key | test("\\A[a-z0-9][a-z0-9_-]{0,31}\\z")) | not then "N\t\(.key | @json)"
+          elif .key == "default" then "D"
+          elif (.value | type == "string" and startswith("/")) | not then "V\t\(.key)\t\(.value | @json)"
+          else "P\t\(.key)" end)
+      end' "$BOTS_FILE" 2>/dev/null)
+
+  [ "${#valid[@]}" -gt 0 ] || return 0
+  for name in "${valid[@]}"; do
+    listed="${listed:+${listed}, }${name}"
+    count=$((count + 1))
+  done
+  if [ "$count" -eq 1 ]; then
+    report PASS projects "${bot}: 1 project besides default: ${listed}"
+  else
+    report PASS projects "${bot}: ${count} projects besides default: ${listed}"
+  fi
+
+  for name in "${valid[@]}"; do
+    path="$(jq -r --arg b "$bot" --arg n "$name" '.[$b].projects[$n]' "$BOTS_FILE" 2>/dev/null)"
+    if [ -d "$path" ]; then
+      check_project "${bot} (project ${name})" "$path"
+      check_trust "${bot} (project ${name})" "$path"
+    else
+      report WARN projects "${bot}: the folder of project ${name} does not exist (${path}); switching to it will fail"
+    fi
+  done
+}
+
+# The installed plugin ids (the keys of installed_plugins.json) as a JSON array.
+# Fails when the file cannot be read as that.
+installed_plugin_ids() {
+  # Never opened unless it is an ordinary file: a FIFO would block the reader.
+  [ -f "$INSTALLED_PLUGINS_FILE" ] || return 1
+  jq -ec '.plugins | if type == "object" then keys else empty end' "$INSTALLED_PLUGINS_FILE" 2>/dev/null
+}
+
+# What a bot's "plugins" setting makes of the installed plugins. An entry is a
+# full id (name@marketplace) or a bare name, which matches every installed id of
+# that name; the Discord channel plugin is always kept.
+check_plugins() {
+  local bot="$1" kind ids tag value kept=""
+  kind="$(jq -r --arg b "$bot" '.[$b] | objects
+    | if has("plugins") then
+        (.plugins | if type == "array" then (if all(.[]; type == "string") then "list" else "bad" end)
+                    elif type == "null" then "absent" else "bad" end)
+      else "absent" end' "$BOTS_FILE" 2>/dev/null)"
+
+  case "$kind" in
+    list) ;;
+    bad)
+      report WARN plugins "${bot}: \"plugins\" is not a list of names, so the bot is not restricted"
+      return
+      ;;
+    *)
+      report PASS plugins "${bot}: no restriction, every installed plugin is kept"
+      return
+      ;;
+  esac
+
+  if ! ids="$(installed_plugin_ids)"; then
+    report WARN plugins "${bot}: the installed plugins cannot be read (${INSTALLED_PLUGINS_FILE}), so the \"plugins\" restriction is not applied"
+    return
+  fi
+
+  # U<TAB><entry as JSON>: nothing installed matches it. K<TAB><n of m>: how many
+  # installed plugins are kept. The channel plugin and remember are always kept.
+  while IFS=$'\t' read -r tag value; do
+    case "$tag" in
+      U) report WARN plugins "${bot}: ${value} matches no installed plugin" ;;
+      K) kept="$value" ;;
+    esac
+  done < <(jq -r --arg b "$bot" --argjson ids "$ids" '
+    def name: split("@")[0];
+    def matches($e; $id): $e == $id or (($e | contains("@") | not) and ($id | name) == $e);
+    .[$b].plugins as $p
+    | [$ids[] | . as $id | select($id == "discord@claude-plugins-official" or $id == "remember@claude-plugins-official" or ($p | any(matches(.; $id))))] as $kept
+    | ($p[] | . as $e | select(($ids | any(matches($e; .))) | not) | "U\t\(@json)"),
+      "K\t\($kept | length) of \($ids | length)"
+  ' "$BOTS_FILE" 2>/dev/null)
+
+  report PASS plugins "${bot}: keeps ${kept:-0 of 0} installed plugins"
+}
+
+# The remember plugin is required: it is what lets bots keep memory between
+# conversations. Once per run, not per bot.
+check_memory() {
+  local ids settings="${HOME}/.claude/settings.json"
+  if ! ids="$(installed_plugin_ids)"; then
+    report WARN memory "the installed plugins cannot be read (${INSTALLED_PLUGINS_FILE}), so it cannot be told whether the remember plugin is installed"
+    return
+  fi
+  if ! jq -e 'index("remember@claude-plugins-official")' <<<"$ids" >/dev/null 2>&1; then
+    report FAIL memory "the remember plugin is not installed, so bots keep no memory between conversations. Install it: claude plugin install remember@claude-plugins-official"
+    return
+  fi
+  # A missing, unreadable or invalid settings file, or anything but an ordinary
+  # file, counts as "not turned off".
+  if [ -f "$settings" ] \
+    && jq -e '.enabledPlugins | objects | .["remember@claude-plugins-official"] == false' "$settings" >/dev/null 2>&1; then
+    report FAIL memory "the remember plugin is installed but turned off in ${settings}, so bots keep no memory between conversations. Turn it on: claude plugin enable remember@claude-plugins-official"
+    return
+  fi
+  report PASS memory "the remember plugin is installed and every bot session keeps it"
+}
+
+# new_conversation_after_hours: absent or null means a saved conversation never
+# expires; a number above 0 is the limit; anything else is ignored, as the daemon
+# does, and the owner should know that it is.
+check_conversation() {
+  local bot="$1" hours
+  hours="$(jq -r --arg b "$bot" '.[$b] | objects
+    | if has("new_conversation_after_hours") then
+        (.new_conversation_after_hours
+         | if . == null then "never"
+           elif type == "number" and . > 0 and . < 1.7976931348623157e308 then "\(.)"
+           else "invalid" end)
+      else "never" end' "$BOTS_FILE" 2>/dev/null)"
+  case "$hours" in
+    never | "")
+      report PASS conversation "${bot}: a saved conversation never expires"
+      ;;
+    invalid)
+      report WARN conversation "${bot}: new_conversation_after_hours is not a number above 0, so it is ignored and the conversation never expires"
+      ;;
+    *)
+      report PASS conversation "${bot}: a saved conversation unused for more than ${hours} hours starts a new one"
+      ;;
+  esac
 }
 
 check_relay() {
@@ -615,6 +925,7 @@ check_deps
 check_service
 check_version
 check_registry
+check_memory
 SCREENS="$(screen -ls 2>/dev/null)"
 for bot in "${BOTS[@]}"; do
   # An entry that is not an object is already reported by the registry check.
@@ -622,9 +933,12 @@ for bot in "${BOTS[@]}"; do
   project="$(bot_project "$bot")"
   check_project "$bot" "$project"
   check_trust "$bot" "$project"
+  check_projects "$bot"
   check_personality "$bot"
   check_lock "$bot"
   check_pin "$bot"
+  check_plugins "$bot"
+  check_conversation "$bot"
   if [ "$ONLINE" = "true" ]; then
     check_online "$bot"
   fi

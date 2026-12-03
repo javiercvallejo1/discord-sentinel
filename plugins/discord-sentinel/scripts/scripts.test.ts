@@ -5,6 +5,8 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+// What the hook writes has to be what the daemon reads back.
+import { readSessionPin, sameFolder } from '../sentinel/sentinel.ts'
 
 const BOT = 'test-agent'
 const SESSION_ID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
@@ -31,13 +33,13 @@ afterEach(() => {
   rmSync(outer, { recursive: true, force: true })
 })
 
-function runHook(args: string[], stdin: unknown, opts: { sentinelDir?: string; path?: string } = {}) {
+function runHook(args: string[], stdin: unknown, opts: { sentinelDir?: string; path?: string; env?: Record<string, string> } = {}) {
   const sentinelDir = opts.sentinelDir ?? dir
   const input = typeof stdin === 'string' ? stdin : JSON.stringify(stdin)
   const r = Bun.spawnSync([join(sentinelDir, 'bot-hook.sh'), ...args], {
     stdin: Buffer.from(input),
     // HOME points inside the temp tree: the hook must never need the real one.
-    env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: sentinelDir },
+    env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: sentinelDir, ...opts.env },
     cwd: sentinelDir,
   })
   return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
@@ -52,7 +54,7 @@ function writePersonality(sentinelDir = dir) {
 function pathWithoutJq(): string {
   const bin = join(outer, 'bin')
   mkdirSync(bin)
-  for (const tool of ['cat', 'date', 'mkdir', 'mv', 'touch', 'rm', 'dirname', 'mktemp', 'sed']) {
+  for (const tool of ['cat', 'date', 'mkdir', 'mv', 'touch', 'rm', 'dirname', 'mktemp', 'sed', 'wc', 'tr']) {
     const real = Bun.which(tool)
     if (!real) throw new Error(`missing tool ${tool}`)
     symlinkSync(real, join(bin, tool))
@@ -64,11 +66,20 @@ const mode = (p: string) => statSync(p).mode & 0o777
 const runDir = () => join(dir, 'run', BOT)
 const hookLog = () => readFileSync(join(dir, 'logs', 'hook.log'), 'utf8')
 
-function sessionInstructions(sentinelDir = dir): string {
+function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; current: string }): string {
   return [
     '=== SESSION INSTRUCTIONS ===',
     `You are running as the Discord bot '${BOT}'. Messages reach you through the Discord channel; answer with the Discord reply tool.`,
     `If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${sentinelDir}/run/${BOT}/sleep'`,
+    `If the user sends '/new', with or without more text: reply with one short line saying that their next message starts a new conversation (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/new'`,
+    'If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.',
+    ...(projects ? [
+      `Projects: ${projects.names.join(', ')}. This session works in: ${projects.current}.`,
+      ...projects.names.map(name =>
+        `If the user sends '/project ${name}', with or without more text: reply with one short line saying that their next message continues in project ${name} (if they added text, ask them to send it again as that next message), then run exactly: touch '${sentinelDir}/run/${BOT}/switch/${name}'`),
+      "If the user sends '/project' alone, or with a name that is not listed: answer from that list and run nothing.",
+      'If the user asks in words to change project: tell them to send /project <name>. Do not run any command for that.',
+    ] : []),
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
@@ -84,7 +95,8 @@ describe('bot-hook.sh session-start', () => {
     expect(r.code).toBe(0)
     const file = join(runDir(), 'session.json')
     const pin = JSON.parse(readFileSync(file, 'utf8'))
-    expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    expect(Object.keys(pin).sort()).toEqual(['at', 'cwd', 'session_id', 'source', 'transcript_path'])
+    expect(pin.cwd).toBe('/p')
     expect(pin.session_id).toBe(SESSION_ID)
     expect(pin.transcript_path).toBe('/t.jsonl')
     expect(pin.source).toBe('resume')
@@ -93,6 +105,308 @@ describe('bot-hook.sh session-start', () => {
     expect(mode(runDir())).toBe(0o700)
     // no temp file left behind
     expect(readdirSync(runDir()).sort()).toEqual(['ready', 'session.json'])
+  })
+
+  for (const [name, cwd] of [
+    ['missing', undefined], ['empty', ''], ['a number', 5], ['null', null], ['a list', ['/p']],
+  ] as const) {
+    test(`a ${name} cwd is left out of the pin, which is still written`, () => {
+      runHook(['session-start', BOT], { ...startInput('resume'), cwd })
+      const pin = JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8'))
+      expect(Object.keys(pin).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+    })
+  }
+
+  test('the cwd is written as it comes, whatever characters it holds', () => {
+    const odd = `/p/it's "quoted" and has spaces\\and a backslash`
+    runHook(['session-start', BOT], { ...startInput('resume'), cwd: odd })
+    expect(JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8')).cwd).toBe(odd)
+  })
+
+  test('the new-conversation line covers a /new that comes with text, and only /new', () => {
+    const r = runHook(['session-start', BOT], startInput('resume'))
+    const line = r.stdout.split('\n').find(l => l.includes("'/new'"))!
+    // The session ends, so the daemon never sees what else was typed: say so.
+    expect(line.startsWith("If the user sends '/new', with or without more text: ")).toBe(true)
+    expect(line).toContain('their next message starts a new conversation')
+    expect(line).toContain('ask them to send it again as that next message')
+    expect(line.endsWith(`then run exactly: touch '${dir}/run/${BOT}/new'`)).toBe(true)
+    // Asking in words does not reset: the bot points to the command instead.
+    expect(line).not.toContain('asks')
+    expect(r.stdout).toContain('If the user asks in words for a new conversation: tell them to send /new. Do not run any command for that.\n')
+    // Only the /sleep line still accepts a request in words.
+    expect(r.stdout).toContain(`If the user sends '/sleep' or asks you to go to sleep: reply with a short goodbye in character, then run exactly: touch '${dir}/run/${BOT}/sleep'\n`)
+    expect(r.stdout.match(/run exactly: touch/g)).toHaveLength(2)
+  })
+
+  // Claude Code's hook input carries the directory the session is in at that
+  // moment. SessionStart fires again after /compact and /clear, and the model may
+  // have changed into a subfolder by then; the pin it leaves must still be the
+  // bot's conversation the next time the bot wakes in its own project folder.
+  describe('the folder written into the pin is the launch folder', () => {
+    const project = () => join(outer, 'project')
+    const pin = () => JSON.parse(readFileSync(join(runDir(), 'session.json'), 'utf8'))
+    const launch = (extra: Record<string, string> = {}) =>
+      runHook(['session-start', BOT], { ...startInput('startup'), cwd: project() }, { env: { CLAUDE_PROJECT_DIR: project(), ...extra } })
+    beforeEach(() => mkdirSync(join(project(), 'sub'), { recursive: true }))
+
+    for (const source of ['compact', 'clear', 'resume', 'startup']) {
+      test(`${source} from a subfolder keeps the launch folder when the environment names it`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: join(project(), 'sub') }, { env: { CLAUDE_PROJECT_DIR: project() } })
+        expect(pin().cwd).toBe(project())
+        expect(sameFolder(readSessionPin(runDir())!.cwd, project())).toBe(true)
+      })
+    }
+
+    test('the environment wins over the input, odd characters and all', () => {
+      const odd = `/p/it's "quoted" and has spaces\\and a backslash`
+      runHook(['session-start', BOT], { ...startInput('startup'), cwd: '/elsewhere' }, { env: { CLAUDE_PROJECT_DIR: odd } })
+      expect(pin().cwd).toBe(odd)
+    })
+
+    for (const source of ['startup', 'resume']) {
+      test(`without the environment, a ${source} takes the folder from the input`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: project() })
+        expect(pin().cwd).toBe(project())
+      })
+      test(`an empty environment value is the same as none (${source})`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: project() }, { env: { CLAUDE_PROJECT_DIR: '' } })
+        expect(pin().cwd).toBe(project())
+      })
+    }
+
+    for (const source of ['compact', 'clear']) {
+      test(`without the environment, a ${source} does not trust the input and keeps the folder already pinned`, () => {
+        runHook(['session-start', BOT], { ...startInput('startup'), cwd: project() })
+        runHook(['session-start', BOT], { ...startInput(source), session_id: '1111aaaa-0000-4000-8000-000000000000', cwd: join(project(), 'sub') })
+        expect(pin().cwd).toBe(project())
+        expect(pin().session_id).toBe('1111aaaa-0000-4000-8000-000000000000')  // the pin itself is still current
+      })
+
+      test(`without the environment or a pin to carry over, a ${source} leaves the folder out`, () => {
+        runHook(['session-start', BOT], { ...startInput(source), cwd: join(project(), 'sub') })
+        expect(Object.keys(pin()).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+        // A pin without a folder resumes anywhere, as 2.0 pins do.
+        expect(sameFolder(readSessionPin(runDir())!.cwd, project())).toBe(true)
+      })
+
+      for (const [name, body] of [
+        ['a reset marker', '{"reset":true,"at":"2026-12-02T00:00:00Z"}'], ['broken JSON', '{'], ['an empty object', '{}'],
+        ['a cwd that is not text', '{"cwd":5}'], ['an empty cwd', '{"cwd":""}'], ['a list', '[]'],
+      ] as const) {
+        test(`${source} after ${name} leaves the folder out and still writes the pin and ready`, () => {
+          mkdirSync(runDir(), { recursive: true })
+          writeFileSync(join(runDir(), 'session.json'), body)
+          runHook(['session-start', BOT], { ...startInput(source), cwd: join(project(), 'sub') })
+          expect(Object.keys(pin()).sort()).toEqual(['at', 'session_id', 'source', 'transcript_path'])
+          expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+        })
+      }
+    }
+
+    test('a pin that cannot be read does not stop the new one from being written', () => {
+      launch()
+      chmodSync(join(runDir(), 'session.json'), 0)
+      runHook(['session-start', BOT], { ...startInput('compact'), session_id: '2222bbbb-0000-4000-8000-000000000000' })
+      chmodSync(join(runDir(), 'session.json'), 0o600)
+      expect(pin().session_id).toBe('2222bbbb-0000-4000-8000-000000000000')
+      expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
+
+    test('without jq the session still reports ready', () => {
+      runHook(['session-start', BOT], startInput('compact'), { path: pathWithoutJq(), env: { CLAUDE_PROJECT_DIR: project() } })
+      expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
+  })
+
+  // run/<bot>/projects.txt is written by the daemon at each launch: the configured
+  // project names plus "default". The hook never reads bots.json.
+  describe('the projects the bot can switch between', () => {
+    const projectsFile = () => join(runDir(), 'projects.txt')
+    const writeProjects = (text: string | Buffer) => {
+      mkdirSync(runDir(), { recursive: true })
+      writeFileSync(projectsFile(), text)
+    }
+    const writeCurrent = (text: string) => writeFileSync(join(runDir(), 'project'), text)
+    const instructions = (opts: { stdin?: unknown; path?: string; sentinelDir?: string } = {}) =>
+      // compact: no first-run interview follows the instructions.
+      runHook(['session-start', BOT], opts.stdin ?? startInput('compact'), { path: opts.path, sentinelDir: opts.sentinelDir }).stdout
+    const block = (names: string[], current: string, sentinelDir = dir) =>
+      `${sessionInstructions(sentinelDir, { names, current })}\n`
+
+    test('no projects.txt: nothing about projects', () => {
+      expect(instructions()).toBe(sessionInstructions() + '\n')
+    })
+
+    for (const [name, text] of [
+      ['only default', 'default\n'], ['an empty file', ''], ['blank lines', '\n\n'], ['default twice', 'default\ndefault\n'],
+      ['default and names that are not valid', 'default\nAlpha\nbad name\n'],
+    ] as const) {
+      test(`${name}: nothing about projects`, () => {
+        writeProjects(text)
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+    }
+
+    test('lists the names, marks the current one, and gives one exact command per name', () => {
+      writeProjects('alpha\nbeta\ndefault\n')
+      writeCurrent('beta\n')
+      expect(instructions()).toBe(block(['alpha', 'beta', 'default'], 'beta'))
+    })
+
+    test('the project lines sit inside the instruction block, before the closing line about the session ending', () => {
+      writeProjects('alpha\ndefault\n')
+      const out = instructions()
+      expect(out.indexOf('Projects: ')).toBeGreaterThan(out.indexOf("'/new'"))
+      expect(out.indexOf('Projects: ')).toBeLessThan(out.indexOf('The sentinel ends the session'))
+      expect(out.indexOf('The sentinel ends the session')).toBeLessThan(out.indexOf('=== END SESSION INSTRUCTIONS ==='))
+    })
+
+    for (const [name, content, current] of [
+      ['absent', null, 'default'],
+      ['empty', '', 'default'],
+      ['only a newline', '\n', 'default'],
+      ['default', 'default\n', 'default'],
+      ['not listed', 'gamma\n', 'default'],
+      ['not a valid name', '../x\n', 'default'],
+      ['listed', 'alpha\n', 'alpha'],
+      ['listed, no final newline', 'alpha', 'alpha'],
+      ['listed, with a second line', 'alpha\nbeta\n', 'alpha'],
+      ['listed with trailing blanks', 'alpha  \t\n', 'alpha'],
+    ] as const) {
+      test(`the current project is ${current} when run/<bot>/project is ${name}`, () => {
+        writeProjects('alpha\nbeta\ndefault\n')
+        if (content !== null) writeCurrent(content)
+        expect(instructions()).toBe(block(['alpha', 'beta', 'default'], current))
+      })
+    }
+
+    test('a current project that is a directory or a very long line is default', () => {
+      writeProjects('alpha\ndefault\n')
+      mkdirSync(join(runDir(), 'project'))
+      expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
+      rmSync(join(runDir(), 'project'), { recursive: true })
+      writeCurrent('alpha'.padEnd(200_000, 'x'))
+      expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
+    })
+
+    test('a run/<bot>/project just over 4096 bytes is not a name, even when it starts with one', () => {
+      writeProjects('alpha\ndefault\n')
+      writeCurrent(`alpha${' '.repeat(4100)}\n`)
+      expect(instructions()).toBe(block(['alpha', 'default'], 'default'))
+    })
+
+    test('a run/<bot>/project of exactly 4096 bytes is still read', () => {
+      writeProjects('alpha\ndefault\n')
+      writeCurrent('alpha'.padEnd(4095, ' ') + '\n')
+      expect(instructions()).toBe(block(['alpha', 'default'], 'alpha'))
+    })
+
+    test('a very large run/<bot>/project does not stall session start', () => {
+      writeProjects('alpha\ndefault\n')
+      writeFileSync(join(runDir(), 'project'), 'a'.repeat(30_000_000))  // no newline: `read` takes it byte by byte
+      const started = Date.now()
+      // A real session has a UTF-8 locale, where bash reads a line far more slowly than in the C locale.
+      const out = runHook(['session-start', BOT], startInput('compact'), { env: { LANG: 'en_US.UTF-8' } }).stdout
+      expect(Date.now() - started).toBeLessThan(5000)
+      expect(out).toBe(block(['alpha', 'default'], 'default'))
+    }, 30000)
+
+    describe('a projects.txt that cannot be trusted', () => {
+      test('lines that are not names are left out, the rest is used', () => {
+        writeProjects([
+          'alpha', '', 'Alpha', 'a b', "a'b", '../x', '/abs', '-x', 'x'.repeat(33), 'alpha\r', 'tab\tx', 'ünï', '$(touch pwned)',
+          '`id`', 'a;b', 'a\\b', 'beta', 'alpha', 'default',
+        ].join('\n'))
+        expect(instructions()).toBe(block(['alpha', 'beta', 'default'], 'default'))
+        expect(existsSync(join(dir, 'pwned'))).toBe(false)
+      })
+
+      test('a name of exactly 32 characters is kept, 33 is not', () => {
+        writeProjects(`${'a'.repeat(32)}\n${'b'.repeat(33)}\ndefault\n`)
+        expect(instructions()).toBe(block(['a'.repeat(32), 'default'], 'default'))
+      })
+
+      test('a file with CRLF line ends lists nothing but what is clean', () => {
+        writeProjects('alpha\r\nbeta\r\ndefault\r\n')
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('a line of invalid UTF-8 is left out, the rest is used', () => {
+        writeProjects(Buffer.from('alpha\n\xff\xfe\ngamma\ndefault\n', 'latin1'))
+        expect(instructions()).toBe(block(['alpha', 'gamma', 'default'], 'default'))
+      })
+
+      test('a file with a NUL byte is not used at all (a line would not mean what it says)', () => {
+        writeProjects(Buffer.from('alpha\n\0beta\ndefault\n', 'latin1'))
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('a file over 64 KiB is not used at all (a cut could make a different name)', () => {
+        writeProjects(`alpha\ndefault\n${'x\n'.repeat(40_000)}`)
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('a thousand valid names are capped, never an unbounded prompt', () => {
+        writeProjects(Array.from({ length: 1000 }, (_, i) => `p${i}`).join('\n') + '\ndefault\n')
+        const out = instructions()
+        expect(out.length).toBeLessThan(40_000)
+        expect(out).toContain('Projects: p0, p1,')
+      })
+
+      test('a directory, an unreadable file and a FIFO list nothing, and the hook does not hang', () => {
+        mkdirSync(projectsFile(), { recursive: true })
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+        rmSync(projectsFile(), { recursive: true })
+        writeProjects('alpha\ndefault\n')
+        chmodSync(projectsFile(), 0)
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+        chmodSync(projectsFile(), 0o600)
+        rmSync(projectsFile())
+        Bun.spawnSync(['mkfifo', projectsFile()])
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+
+      test('the hook never reads bots.json for this', () => {
+        writeFileSync(join(dir, 'bots.json'), JSON.stringify({ [BOT]: { token: 'x', projects: { alpha: '/a' } } }))
+        expect(instructions()).toBe(sessionInstructions() + '\n')
+      })
+    })
+
+    test('the commands are quoted as the sleep and new ones are, in a directory with an apostrophe', () => {
+      const odd = join(outer, "o'brien dir")
+      deployHook(odd)
+      mkdirSync(join(odd, 'run', BOT), { recursive: true })
+      writeFileSync(join(odd, 'run', BOT, 'projects.txt'), 'alpha\ndefault\n')
+      mkdirSync(join(odd, 'run', BOT, 'switch'))
+      const out = runHook(['session-start', BOT], startInput('compact'), { sentinelDir: odd }).stdout
+      expect(out).toContain('Projects: alpha, default.')
+      const cmd = [...out.matchAll(/run exactly: (touch .*)$/gm)].map(m => m[1]).find(c => c.endsWith("/switch/alpha'"))!
+      expect(Bun.spawnSync(['bash', '-c', cmd]).exitCode).toBe(0)
+      expect(readdirSync(join(odd, 'run', BOT, 'switch'))).toEqual(['alpha'])
+    })
+
+    test('works without jq, and does not change the pin or ready', () => {
+      writeProjects('alpha\ndefault\n')
+      const out = instructions({ path: pathWithoutJq() })
+      expect(out).toBe(block(['alpha', 'default'], 'default'))
+      expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    })
+
+    test('says the same on every source, and still delivers the wake message after', () => {
+      writeProjects('alpha\ndefault\n')
+      for (const source of ['startup', 'resume', 'clear', 'compact']) {
+        expect(instructions({ stdin: startInput(source) })).toContain('Projects: alpha, default.')
+      }
+    })
+  })
+
+  test('tells the model how to start a new conversation, with the exact command', () => {
+    const r = runHook(['session-start', BOT], startInput('resume'))
+    expect(r.stdout).toContain(`run exactly: touch '${dir}/run/${BOT}/new'\n`)
+    // The two commands are on separate lines and differ.
+    const commands = [...r.stdout.matchAll(/run exactly: (touch '[^\n]*)\n/g)].map(m => m[1])
+    expect(commands).toEqual([`touch '${dir}/run/${BOT}/sleep'`, `touch '${dir}/run/${BOT}/new'`])
   })
 
   test('marks the session ready with an empty private file', () => {
@@ -789,10 +1103,10 @@ describe('discord-approve.sh', () => {
     expect(r.calls).toEqual([])
   })
 
-  describe("the bot's own sleep command", () => {
+  for (const word of ['sleep', 'new']) describe(`the bot's own ${word} command`, () => {
     const SLEEPER = 'test-salesforce'
     const asBot = { DISCORD_BOT_NAME: SLEEPER }
-    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/sleep'`
+    const sleepCommand = () => `touch '${dir}/run/${SLEEPER}/${word}'`
 
     for (const [name, wrap] of [
       ['exactly', (c: string) => c],
@@ -821,7 +1135,7 @@ describe('discord-approve.sh', () => {
 
     for (const [name, botName] of [['unset', ''], ['invalid', '../run/test-salesforce']]) {
       test(`there is no exemption when DISCORD_BOT_NAME is ${name}`, () => {
-        const command = botName ? `touch '${dir}/run/${botName}/sleep'` : sleepCommand()
+        const command = botName ? `touch '${dir}/run/${botName}/${word}'` : sleepCommand()
         const r = runApprove(bash(command), { DISCORD_BOT_NAME: botName })
         expect(sent(r.calls)).toHaveLength(1)
       })
@@ -831,11 +1145,270 @@ describe('discord-approve.sh', () => {
       const odd = join(outer, "o'brien force")
       deployHook(odd)
       const hook = runHook(['session-start', SLEEPER], startInput('resume'), { sentinelDir: odd })
-      const command = hook.stdout.match(/run exactly: (.*)$/m)![1]
+      const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
       const r = runApprove(bash(command), asBot, { sentinelDir: odd })
       expect(r.code).toBe(0)
       expect(r.calls).toEqual([])
     })
+  })
+
+  test('a directory with many apostrophes still gets its commands through', () => {
+    // Each apostrophe is four characters in the quoted command.
+    const odd = join(outer, "q'".repeat(120) + 'dir')
+    deployHook(odd)
+    const hook = runHook(['session-start', 'test-salesforce'], startInput('resume'), { sentinelDir: odd })
+    for (const word of ['sleep', 'new']) {
+      const command = [...hook.stdout.matchAll(/run exactly: (.*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/${word}'`))!
+      const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' }, { sentinelDir: odd })
+      expect([word, r.code, r.calls]).toEqual([word, 0, []])
+    }
+  })
+
+  // The exemption trims [:space:], which holds \r, \v and \f; bash treats only
+  // space, tab and newline as blanks, so these run as a different command (they
+  // touch a file named "new\r"). Not exact, so not exempt.
+  describe('whitespace the shell does not ignore is not trimmed', () => {
+    for (const [name, wrap] of [
+      ['a trailing carriage return', (c: string) => `${c}\r`],
+      ['a trailing form feed', (c: string) => `${c}\f`],
+      ['a trailing vertical tab', (c: string) => `${c}\v`],
+      ['a leading carriage return', (c: string) => `\r${c}`],
+    ] as const) {
+      test(`${name} is not the exempt command`, () => {
+        const command = wrap(`touch '${dir}/run/test-salesforce/new'`)
+        const r = runApprove(bash(command), { DISCORD_BOT_NAME: 'test-salesforce' })
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
+  })
+
+  // run/<bot>/projects.txt is written by the daemon, but its content is not trusted:
+  // a name is exempt only when it is a clean line of that file AND a valid name.
+  describe('the switch command is exempt only for a project the bot lists', () => {
+    const BOTN = 'test-salesforce'  // "force" makes every command that is not exempt a request
+    const asBot = { DISCORD_BOT_NAME: BOTN }
+    const runBot = () => join(dir, 'run', BOTN)
+    const listFile = () => join(runBot(), 'projects.txt')
+    const writeList = (text: string | Buffer) => {
+      mkdirSync(runBot(), { recursive: true })
+      writeFileSync(listFile(), text)
+    }
+    const switchCommand = (name: string, base = dir, bot = BOTN) => `touch '${base}/run/${bot}/switch/${name}'`
+    const outcome = (command: string, env: Record<string, string> = asBot, opts: { sentinelDir?: string } = {}) => {
+      const r = runApprove(bash(command), env, opts)
+      return { code: r.code, requests: sent(r.calls).length }
+    }
+    const passes = (command: string) => expect(outcome(command)).toEqual({ code: 0, requests: 0 })
+    const asks = (command: string) => expect(outcome(command)).toEqual({ code: 0, requests: 1 })
+
+    beforeEach(() => writeList('alpha\nbeta\ndefault\n'))
+
+    for (const name of ['alpha', 'beta', 'default']) {
+      test(`passes for the listed project ${name}, exactly or with space, tab and newline around it`, () => {
+        passes(switchCommand(name))
+        passes(`  \t${switchCommand(name)} \n\n`)
+      })
+    }
+
+    test('does not pass for a name that is not listed', () => {
+      asks(switchCommand('gamma'))
+    })
+
+    for (const [name, wrap] of [
+      ['a prefix of a listed name', () => switchCommand('alph')],
+      ['a listed name with something after it', () => switchCommand('alphabet')],
+      ['an upper case spelling', () => switchCommand('Alpha')],
+      ['a second path part', () => switchCommand('alpha/x')],
+      ['a path that leads back', () => switchCommand('alpha/../beta')],
+      ['a double slash', () => `touch '${dir}/run/${BOTN}/switch//alpha'`],
+      ['a dot part', () => `touch '${dir}/run/${BOTN}/switch/./alpha'`],
+      ['a trailing slash', () => switchCommand('alpha/')],
+      ['no name', () => switchCommand('')],
+      ['a name followed by a second file', () => `${switchCommand('alpha')} '${dir}/x'`],
+      ['a name followed by a command', () => `${switchCommand('alpha')}; true`],
+      ['a command before it', () => `true; ${switchCommand('alpha')}`],
+      ['two requests in one command', () => `${switchCommand('alpha')} ${switchCommand('beta').slice(6)}`],
+      ['rm', () => switchCommand('alpha').replace('touch', 'rm')],
+      ['the file made through tee', () => `tee '${dir}/run/${BOTN}/switch/alpha'`],
+      ['another bot', () => switchCommand('alpha', dir, 'test-force-other')],
+      ['another install', () => switchCommand('alpha', join(outer, 'elsewhere'))],
+      ['a carriage return after it', () => `${switchCommand('alpha')}\r`],
+      ['a form feed before it', () => `\f${switchCommand('alpha')}`],
+      ['the quote left open', () => `touch '${dir}/run/${BOTN}/switch/alpha`],
+      ['a glob', () => switchCommand('*')],
+      ['braces', () => switchCommand('{alpha,beta}')],
+      ['a substitution', () => switchCommand('$(id)')],
+    ] as const) {
+      test(`does not pass for ${name}`, () => {
+        asks(wrap())
+      })
+    }
+
+    describe('names the file lists that are not valid names', () => {
+      const bad = ['Alpha', 'a b', 'a;b', '-x', '_x', 'x'.repeat(33), '../x', '..', '.', 'a.b', 'ünï']
+      for (const name of bad) {
+        test(`${JSON.stringify(name)} stays a request even when listed`, () => {
+          writeList(`${name}\nalpha\n`)
+          asks(switchCommand(name))
+          passes(switchCommand('alpha'))
+        })
+      }
+
+      test('a name of 32 characters passes, 33 does not', () => {
+        writeList(`${'a'.repeat(32)}\n${'b'.repeat(33)}\n`)
+        passes(switchCommand('a'.repeat(32)))
+        asks(switchCommand('b'.repeat(33)))
+      })
+
+      test('a line that holds a path, a quote or a command exempts nothing but the listed names', () => {
+        writeList(`/etc/passwd\nalpha' x\n$(touch pwned)\n'; rm -rf /\nalpha\n`)
+        passes(switchCommand('alpha'))
+        asks(switchCommand("alpha' x"))
+        asks(`touch '${dir}/run/${BOTN}/switch/alpha' x`)
+        expect(existsSync(join(dir, 'pwned'))).toBe(false)
+      })
+
+      test('CRLF lines do not match: the exact line is "alpha\\r"', () => {
+        writeList('alpha\r\nbeta\r\n')
+        asks(switchCommand('alpha'))
+        asks(switchCommand('beta'))
+      })
+
+      test('blank lines, and lines of blanks, list nothing', () => {
+        writeList('\n \n\t\nalpha\n')
+        asks(switchCommand(' '))
+        asks(switchCommand(''))
+        passes(switchCommand('alpha'))
+      })
+
+      test('a name that is only a part of a listed line does not pass', () => {
+        writeList('alpha beta\nalpha-beta\n')
+        asks(switchCommand('alpha'))
+        asks(switchCommand('beta'))
+        passes(switchCommand('alpha-beta'))
+      })
+
+      test('a very long line does not make anything pass', () => {
+        writeList(`alpha${'x'.repeat(60_000)}\nbeta\n`)  // a long line, in a file small enough to be read
+        asks(switchCommand('alpha'))
+        passes(switchCommand('beta'))
+      })
+
+      test('a file with a final line that has no newline is read', () => {
+        writeList('alpha\nbeta')
+        passes(switchCommand('beta'))
+      })
+    })
+
+    describe('a projects.txt that is missing or cannot be used exempts nothing', () => {
+      test('missing', () => {
+        rmSync(listFile())
+        asks(switchCommand('alpha'))
+        asks(switchCommand('default'))
+      })
+      test('a directory', () => {
+        rmSync(listFile())
+        mkdirSync(listFile())
+        asks(switchCommand('alpha'))
+      })
+      test('unreadable', () => {
+        chmodSync(listFile(), 0)
+        asks(switchCommand('alpha'))
+        chmodSync(listFile(), 0o600)
+      })
+      test('a FIFO: no hang, no exemption', () => {
+        rmSync(listFile())
+        Bun.spawnSync(['mkfifo', listFile()])
+        asks(switchCommand('alpha'))
+      })
+      test('over 64 KiB, even when the name is in it (a cut could make a different name)', () => {
+        writeList(`alpha\n${'x\n'.repeat(40_000)}`)
+        asks(switchCommand('alpha'))
+      })
+      test('a NUL byte anywhere', () => {
+        writeList(Buffer.from('alpha\n\0\nbeta\n', 'latin1'))
+        asks(switchCommand('alpha'))
+        asks(switchCommand('beta'))
+      })
+      test('a symlink to a file elsewhere is a file like any other; to a directory it is not', () => {
+        rmSync(listFile())
+        mkdirSync(join(outer, 'a-directory'))
+        symlinkSync(join(outer, 'a-directory'), listFile())
+        asks(switchCommand('alpha'))
+      })
+    })
+
+    test('the list is read at the time of the call', () => {
+      passes(switchCommand('beta'))
+      writeList('alpha\n')
+      asks(switchCommand('beta'))
+      passes(switchCommand('alpha'))
+    })
+
+    test('the list of another bot is not used', () => {
+      mkdirSync(join(dir, 'run', 'test-force-other'), { recursive: true })
+      writeFileSync(join(dir, 'run', 'test-force-other', 'projects.txt'), 'gamma\n')
+      asks(switchCommand('gamma'))
+      asks(switchCommand('gamma', dir, 'test-force-other'))
+    })
+
+    for (const [name, env] of [['unset', {}], ['invalid', { DISCORD_BOT_NAME: '../run/test-salesforce' }]] as const) {
+      test(`nothing passes when DISCORD_BOT_NAME is ${name}`, () => {
+        expect(outcome(switchCommand('alpha'), env as Record<string, string>).requests).toBe(1)
+      })
+    }
+
+    test('sleep and new still pass, and the three do not leak into each other', () => {
+      passes(`touch '${dir}/run/${BOTN}/sleep'`)
+      passes(`touch '${dir}/run/${BOTN}/new'`)
+      asks(`touch '${dir}/run/${BOTN}/switch'`)
+      asks(`touch '${dir}/run/${BOTN}/projects.txt'`)
+    })
+
+    test('matches what bot-hook.sh prints, in a directory with an apostrophe and a keyword', () => {
+      const odd = join(outer, "o'brien force")
+      deployHook(odd)
+      mkdirSync(join(odd, 'run', BOTN), { recursive: true })
+      writeFileSync(join(odd, 'run', BOTN, 'projects.txt'), 'alpha\ndefault\n')
+      const printed = runHook(['session-start', BOTN], startInput('compact'), { sentinelDir: odd }).stdout
+      for (const name of ['alpha', 'default']) {
+        const command = [...printed.matchAll(/run exactly: (touch .*)$/gm)].map(m => m[1]).find(c => c.endsWith(`/switch/${name}'`))!
+        expect(command).toBeDefined()
+        const r = runApprove(bash(command), asBot, { sentinelDir: odd })
+        expect([name, r.code, r.calls]).toEqual([name, 0, []])
+      }
+    })
+
+    test('a directory with many apostrophes still gets its commands through', () => {
+      const odd = join(outer, "q'".repeat(120) + 'dir')
+      deployHook(odd)
+      mkdirSync(join(odd, 'run', BOTN), { recursive: true })
+      writeFileSync(join(odd, 'run', BOTN, 'projects.txt'), 'alpha\n')
+      const printed = runHook(['session-start', BOTN], startInput('compact'), { sentinelDir: odd }).stdout
+      expect(printed).toContain('Projects: alpha')
+    })
+  })
+
+  describe('the exempt commands are exact strings', () => {
+    const BOTNAME = 'test-salesforce'
+    const asBot = { DISCORD_BOT_NAME: BOTNAME }
+    for (const [name, command] of [
+      ['a longer word', () => `touch '${dir}/run/${BOTNAME}/newer'`],
+      ['a shorter word', () => `touch '${dir}/run/${BOTNAME}/ne'`],
+      ['a subfolder', () => `touch '${dir}/run/${BOTNAME}/new/x'`],
+      ['a glob', () => `touch '${dir}/run/${BOTNAME}/*'`],
+      ['a pattern for the word', () => `touch '${dir}/run/${BOTNAME}/{new,sleep}'`],
+      ['both files in one command', () => `touch '${dir}/run/${BOTNAME}/new' '${dir}/run/${BOTNAME}/sleep'`],
+      ['another word', () => `touch '${dir}/run/${BOTNAME}/ready'`],
+      ['rm instead of touch', () => `rm '${dir}/run/${BOTNAME}/new'`],
+    ] as const) {
+      test(`${name} is not exempt (it still matches the keyword rules where it should)`, () => {
+        const r = runApprove(bash(command()), asBot)
+        // None of these may pass as an exempt command: the keyword "force" in the
+        // bot's name makes every one of them a request.
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
   })
 
   for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {
@@ -1097,6 +1670,7 @@ describe('doctor.sh', () => {
   const trust = (...paths: string[]) =>
     put(join(home, '.claude.json'),
       JSON.stringify({ projects: Object.fromEntries(paths.map(p => [p, { hasTrustDialogAccepted: true }])) }))
+  const REMEMBER = 'remember@claude-plugins-official'
   const installedPlugin = (...entries: Array<[version: string, lastUpdated: string]>) => {
     const list = entries.map(([version, lastUpdated]) => {
       const installPath = sibling(`plugin-${version}`)
@@ -1104,7 +1678,16 @@ describe('doctor.sh', () => {
       return { installPath, lastUpdated }
     })
     put(join(home, '.claude', 'plugins', 'installed_plugins.json'),
-      JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list } }))
+      JSON.stringify({ plugins: { 'discord-sentinel@discord-sentinel': list, [REMEMBER]: [{ installPath: sibling('p-remember'), lastUpdated: '2026-12-01T00:00:00Z' }] } }))
+  }
+  /** installed_plugins.json with these ids besides the plugin itself (none: just that one). */
+  const installedIds = (...ids: string[]) => {
+    const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
+    const plugins: Record<string, unknown> = {
+      'discord-sentinel@discord-sentinel': [{ installPath: sibling('plugin-2.0.0'), lastUpdated: '2026-12-01T00:00:00Z' }],
+    }
+    for (const id of ids) plugins[id] = [{ installPath: sibling(`p-${id}`), lastUpdated: '2026-12-01T00:00:00Z' }]
+    put(file, JSON.stringify({ plugins }))
   }
   /** A screen whose -ls lists exactly these session names. */
   const screens = (...names: string[]) => {
@@ -1165,7 +1748,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
-      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'relay', 'logs']) {
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'memory', 'conversation', 'relay', 'logs']) {
         expect([id, r.find('PASS', id).length]).toEqual([id, 1])
       }
       expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
@@ -1356,6 +1939,448 @@ describe('doctor.sh', () => {
       expect(r.code).toBe(0)
     })
 
+    describe('the projects check', () => {
+      const folder = (name: string) => {
+        const path = join(outer, 'projects', name)
+        mkdirSync(path, { recursive: true })
+        return path
+      }
+      const lines = (r: ReturnType<typeof doctor>, id: string) => r.lines.filter(l => l.includes(` ${id} — `))
+
+      for (const [name, extra] of [['absent', {}], ['null', { projects: null }], ['empty', { projects: {} }]] as const) {
+        test(`${name}: nothing about projects, and one project line and one trust line as before`, () => {
+          oneBot(extra)
+          const r = doctor()
+          expect(lines(r, 'projects')).toEqual([])
+          expect(lines(r, 'project')).toHaveLength(1)
+          expect(lines(r, 'trust')).toHaveLength(1)
+        })
+      }
+
+      test('valid projects: one PASS naming them, and the project and trust checks run for every folder', () => {
+        const alpha = folder('alpha'), beta = folder('beta')
+        trust(project, alpha, beta)
+        oneBot({ projects: { alpha, beta } })
+        const r = doctor()
+        expect(lines(r, 'projects')).toEqual(['PASS projects — test-one: 2 projects besides default: alpha, beta'])
+        expect(lines(r, 'project')).toEqual([
+          `PASS project — test-one: ${project}`,
+          `PASS project — test-one (project alpha): ${alpha}`,
+          `PASS project — test-one (project beta): ${beta}`,
+        ])
+        expect(lines(r, 'trust')).toEqual([
+          `PASS trust — test-one: ${project} is trusted`,
+          `PASS trust — test-one (project alpha): ${alpha} is trusted`,
+          `PASS trust — test-one (project beta): ${beta} is trusted`,
+        ])
+        expect(r.lines.filter(l => l.startsWith('WARN') || l.startsWith('FAIL'))).toEqual([expect.stringContaining('WARN service')])
+        expect(r.code).toBe(0)
+      })
+
+      test('one project is "1 project", not "1 projects"', () => {
+        const alpha = folder('alpha')
+        trust(project, alpha)
+        oneBot({ projects: { alpha } })
+        expect(lines(doctor(), 'projects')).toEqual(['PASS projects — test-one: 1 project besides default: alpha'])
+      })
+
+      test('a folder Claude Code does not trust is a trust warning that names the folder and the project', () => {
+        const alpha = folder('alpha')
+        trust(project)
+        oneBot({ projects: { alpha } })
+        const r = doctor()
+        expect(lines(r, 'trust').find(l => l.startsWith('WARN'))).toContain(`test-one (project alpha): ${alpha}`)
+        expect(r.code).toBe(0)
+      })
+
+      test('a folder that does not exist: one warning, no project or trust line for it, never a failure', () => {
+        const gone = join(outer, 'projects', 'gone')
+        oneBot({ projects: { gone } })
+        const r = doctor()
+        expect(lines(r, 'projects').filter(l => l.startsWith('WARN'))).toEqual([
+          `WARN projects — test-one: the folder of project gone does not exist (${gone}); switching to it will fail`,
+        ])
+        expect(lines(r, 'project')).toEqual([`PASS project — test-one: ${project}`])
+        expect(lines(r, 'trust')).toHaveLength(1)
+        expect(r.find('FAIL', 'project')).toEqual([])
+        expect(r.code).toBe(0)
+      })
+
+      for (const [name, value] of [['a string', '/a'], ['a list', ['/a']], ['a number', 3], ['true', true]] as const) {
+        test(`projects as ${name} is ignored with one warning`, () => {
+          oneBot({ projects: value })
+          const r = doctor()
+          expect(lines(r, 'projects')).toEqual([`WARN projects — test-one: "projects" is not an object, so it is ignored`])
+          expect(lines(r, 'project')).toHaveLength(1)
+          expect(r.code).toBe(0)
+        })
+      }
+
+      for (const bad of ['Alpha', 'a b', '-x', '_x', 'x'.repeat(33), '../x', 'a.b', 'ünï', '', 'a;b', "a'b"]) {
+        test(`the name ${JSON.stringify(bad)} is ignored with one warning`, () => {
+          const alpha = folder('alpha')
+          trust(project, alpha)
+          oneBot({ projects: { [bad]: alpha, ok: alpha } })
+          const r = doctor()
+          expect(lines(r, 'projects').filter(l => l.startsWith('WARN'))).toEqual([
+            `WARN projects — test-one: project name ${JSON.stringify(bad)} is not valid (lower case letters, digits, - and _, at most 32, starting with a letter or digit), so it is ignored`,
+          ])
+          // the valid one next to it is still checked
+          expect(lines(r, 'project')).toContain(`PASS project — test-one (project ok): ${alpha}`)
+        })
+      }
+
+      test('a name of 32 characters is valid', () => {
+        const alpha = folder('alpha')
+        trust(project, alpha)
+        oneBot({ projects: { ['a'.repeat(32)]: alpha } })
+        expect(lines(doctor(), 'projects').filter(l => l.startsWith('WARN'))).toEqual([])
+      })
+
+      test('"default" cannot be listed: it is the bot\'s own project', () => {
+        const alpha = folder('alpha')
+        oneBot({ projects: { default: alpha } })
+        const r = doctor()
+        expect(lines(r, 'projects')).toEqual([
+          'WARN projects — test-one: "default" is the bot\'s own project and cannot be listed in "projects", so that entry is ignored',
+        ])
+        expect(lines(r, 'project')).toHaveLength(1)
+      })
+
+      for (const [name, value] of [
+        ['relative', 'sub/dir'], ['dot', '.'], ['home shorthand', '~/x'], ['empty', ''], ['a number', 5], ['null', null], ['a list', ['/a']], ['an object', {}],
+      ] as const) {
+        test(`a ${name} folder is ignored with one warning`, () => {
+          oneBot({ projects: { alpha: value } })
+          const r = doctor()
+          expect(lines(r, 'projects')).toEqual([
+            `WARN projects — test-one: project alpha must be an absolute folder path (got ${JSON.stringify(value)}), so it is ignored`,
+          ])
+          expect(lines(r, 'project')).toHaveLength(1)
+        })
+      }
+
+      test('a token pasted into a name or a folder is not printed', () => {
+        oneBot({ projects: { [SHAPED]: '/a', alpha: TOKEN } })
+        const r = doctor()
+        expect(lines(r, 'projects').filter(l => l.startsWith('WARN'))).toHaveLength(2)
+      })
+
+      test('each bot is judged on its own', () => {
+        const alpha = folder('alpha')
+        trust(project, alpha)
+        writeBots({
+          'test-one': { token: TOKEN, project, projects: { alpha } },
+          'test-two': { token: TOKEN, project },
+          'test-three': { token: TOKEN, project, projects: 'x' },
+        })
+        const r = doctor()
+        expect(lines(r, 'projects').map(l => l.slice(0, 40))).toEqual([
+          'PASS projects — test-one: 1 project besi',
+          'WARN projects — test-three: "projects" i',
+        ])
+      })
+    })
+
+    describe('the conversation check', () => {
+      const lines = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / conversation — /.test(l))
+
+      for (const [name, value] of [
+        ['text', '8'], ['text that holds a token', TOKEN], ['zero', 0], ['a negative number', -2], ['a list', [8]],
+        ['an object', { hours: 8 }], ['true', true], ['false', false], ['empty text', ''],
+      ] as const) {
+        test(`warns that ${name} is ignored and the conversation never expires`, () => {
+          oneBot({ new_conversation_after_hours: value })
+          const r = doctor()
+          expect(r.find('WARN', 'conversation')).toEqual([
+            'WARN conversation — test-one: new_conversation_after_hours is not a number above 0, so it is ignored and the conversation never expires',
+          ])
+          expect(r.code).toBe(0)
+        })
+      }
+
+      for (const [name, extra] of [['absent', {}], ['null', { new_conversation_after_hours: null }]] as const) {
+        test(`${name} is not a warning, and says the conversation never expires`, () => {
+          oneBot(extra)
+          const r = doctor()
+          expect(r.find('WARN', 'conversation')).toEqual([])
+          expect(lines(r)).toEqual(['PASS conversation — test-one: a saved conversation never expires'])
+        })
+      }
+
+      for (const hours of [8, 0.5, 1e6]) {
+        test(`${hours} hours is accepted and stated`, () => {
+          oneBot({ new_conversation_after_hours: hours })
+          const r = doctor()
+          expect(r.find('WARN', 'conversation')).toEqual([])
+          expect(lines(r)).toEqual([`PASS conversation — test-one: a saved conversation unused for more than ${hours} hours starts a new one`])
+        })
+      }
+
+      test('each bot is judged on its own, and an invalid name is left to the registry check', () => {
+        writeBots({
+          'test-one': { token: TOKEN, project, new_conversation_after_hours: 'x' },
+          'test-two': { token: TOKEN, project, new_conversation_after_hours: 4 },
+        })
+        const r = doctor()
+        expect(r.find('WARN', 'conversation')).toHaveLength(1)
+        expect(r.find('WARN', 'conversation')[0]).toContain('test-one')
+        expect(r.find('PASS', 'conversation')).toEqual([expect.stringContaining('test-two')])
+      })
+    })
+
+    describe('the memory check', () => {
+      const file = () => join(home, '.claude', 'plugins', 'installed_plugins.json')
+      const settings = () => join(home, '.claude', 'settings.json')
+      const memory = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / memory — /.test(l))
+      const INSTALL_TEXT = 'FAIL memory — the remember plugin is not installed, so bots keep no memory between conversations. Install it: claude plugin install remember@claude-plugins-official'
+
+      test('installed and not turned off passes, once, with the fixed text', () => {
+        const r = doctor()
+        expect(memory(r)).toEqual(['PASS memory — the remember plugin is installed and every bot session keeps it'])
+        expect(r.code).toBe(0)
+      })
+
+      test('it is reported once however many bots there are, and with none', () => {
+        writeBots({ 'test-one': { token: TOKEN, project }, 'test-two': { token: TOKEN, project } })
+        expect(memory(doctor())).toHaveLength(1)
+        writeBots({})
+        expect(memory(doctor())).toHaveLength(1)
+      })
+
+      test('not installed fails with the install command, and the run exits 1', () => {
+        installedIds('discord@claude-plugins-official')
+        const r = doctor()
+        expect(memory(r)).toEqual([INSTALL_TEXT])
+        expect(r.code).toBe(1)
+      })
+
+      test('another marketplace\'s remember does not count as installed', () => {
+        installedIds('remember@mkt-a')
+        expect(memory(doctor())).toEqual([INSTALL_TEXT])
+      })
+
+      test('installed but turned off in settings.json fails, naming the file', () => {
+        put(settings(), JSON.stringify({ enabledPlugins: { [REMEMBER]: false } }))
+        const r = doctor()
+        expect(memory(r)).toEqual([`FAIL memory — the remember plugin is installed but turned off in ${settings()}, so bots keep no memory between conversations. Turn it on: claude plugin enable remember@claude-plugins-official`])
+        expect(r.code).toBe(1)
+      })
+
+      for (const [name, content] of [
+        ['true', { enabledPlugins: { [REMEMBER]: true } }],
+        ['another plugin turned off', { enabledPlugins: { 'other@x': false } }],
+        ['no enabledPlugins', {}],
+        ['enabledPlugins a list', { enabledPlugins: [] }],
+        ['the value the string "false"', { enabledPlugins: { [REMEMBER]: 'false' } }],
+        ['the value null', { enabledPlugins: { [REMEMBER]: null } }],
+        ['another marketplace turned off', { enabledPlugins: { 'remember@mkt-a': false } }],
+      ] as const) {
+        test(`settings.json with ${name} is not turned off`, () => {
+          put(settings(), JSON.stringify(content))
+          expect(memory(doctor())).toEqual(['PASS memory — the remember plugin is installed and every bot session keeps it'])
+        })
+      }
+
+      for (const [name, write] of [
+        ['missing', () => {}],
+        ['not JSON', () => put(settings(), '{')],
+        ['a list', () => put(settings(), '[]')],
+        ['empty', () => put(settings(), '')],
+        ['a directory', () => mkdirSync(settings(), { recursive: true })],
+      ] as const) {
+        test(`a ${name} settings.json counts as not turned off`, () => {
+          write()
+          const r = doctor()
+          expect(memory(r)).toEqual(['PASS memory — the remember plugin is installed and every bot session keeps it'])
+          expect(r.code).toBe(0)
+        })
+      }
+
+      test('a settings.json that is a FIFO does not hang the run, and counts as not turned off', () => {
+        mkdirSync(join(home, '.claude'), { recursive: true })
+        Bun.spawnSync(['mkfifo', settings()])
+        try {
+          const r = doctor()
+          expect(r.code).toBe(0)
+          expect(memory(r)).toHaveLength(1)
+        } finally {
+          Bun.spawnSync(['bash', '-c', 'exec 3<>"$1"', 'x', settings()], { timeout: 5000 })
+        }
+      }, 30000)
+
+      for (const [name, write] of [
+        ['missing', () => rmSync(file())],
+        ['not JSON', () => put(file(), '{')],
+        ['without a plugins object', () => put(file(), '{"plugins":[]}')],
+        ['a directory', () => { rmSync(file()); mkdirSync(file(), { recursive: true }) }],
+      ] as const) {
+        test(`an installed plugins file that is ${name} warns, naming the file, and does not fail`, () => {
+          write()
+          put(settings(), JSON.stringify({ enabledPlugins: { [REMEMBER]: false } }))
+          const r = doctor()
+          expect(memory(r)).toEqual([`WARN memory — the installed plugins cannot be read (${file()}), so it cannot be told whether the remember plugin is installed`])
+          expect(r.find('FAIL', 'memory')).toEqual([])
+        })
+      }
+
+      test('an installed plugins file that is a FIFO does not hang the run', () => {
+        rmSync(file())
+        Bun.spawnSync(['mkfifo', file()])
+        try {
+          const r = doctor()
+          expect(memory(r)).toHaveLength(1)
+          expect(memory(r)[0]).toStartWith('WARN memory')
+        } finally {
+          Bun.spawnSync(['bash', '-c', 'exec 3<>"$1"', 'x', file()], { timeout: 5000 })
+        }
+      }, 30000)
+
+      test('--status has no new field', () => {
+        expect(doctor(['--status']).stdout).not.toContain('memory')
+      })
+    })
+
+    describe('the plugins check', () => {
+      const INSTALLED = ['discord@claude-plugins-official', REMEMBER, 'remember@mkt-a', 'tools@mkt-a', 'tools@mkt-b', 'other@mkt-a']
+      const check = (plugins: unknown, installed: string[] | null = INSTALLED) => {
+        if (installed) installedIds(...installed)
+        else rmSync(join(home, '.claude', 'plugins', 'installed_plugins.json'))
+        oneBot(plugins === undefined ? {} : { plugins })
+        return doctor()
+      }
+      const lines = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / plugins — /.test(l))
+
+      test('a bot without the key is not restricted', () => {
+        const r = check(undefined)
+        expect(lines(r)).toEqual([expect.stringMatching(/^PASS plugins — test-one: .*every installed plugin/)])
+        expect(r.code).toBe(0)
+      })
+
+      for (const [name, entries] of [
+        ['a full id', ['tools@mkt-a']],
+        ['a bare name matching two ids', ['tools']],
+        ['both forms and the channel plugin', ['discord', 'remember@mkt-a', 'tools', 'other']],
+      ] as const) {
+        test(`${name} matches without a warning`, () => {
+          const r = check([...entries])
+          expect(lines(r).every(l => l.startsWith('PASS'))).toBe(true)
+          expect(lines(r).length).toBeGreaterThan(0)
+          expect(r.code).toBe(0)
+        })
+      }
+
+      for (const [name, entry] of [
+        ['a name that is not installed', 'nope'],
+        ['a marketplace that is not the installed one', 'tools@mkt-c'],
+        ['a bare name given with a trailing space', 'tools '],
+        ['another case', 'Tools'],
+        ['an empty entry', ''],
+      ] as const) {
+        test(`warns for ${name}`, () => {
+          const r = check(['remember', entry])
+          expect(r.find('WARN', 'plugins')).toEqual([
+            `WARN plugins — test-one: ${JSON.stringify(entry)} matches no installed plugin`,
+          ])
+          expect(r.code).toBe(0)
+        })
+      }
+
+      test('warns once for each entry that matches nothing', () => {
+        const r = check(['x', 'y@z', 'tools'])
+        expect(r.find('WARN', 'plugins')).toHaveLength(2)
+      })
+
+      test('an empty list keeps the channel plugin and remember, and never mentions memory capture being off', () => {
+        const r = check([])
+        expect(r.find('WARN', 'plugins')).toEqual([])
+        expect(lines(r)).toEqual(['PASS plugins — test-one: keeps 2 of 7 installed plugins'])
+        expect(r.stdout).not.toContain('memory capture')
+        expect(r.code).toBe(0)
+      })
+
+      test('remember is counted as kept whatever the list names, and nothing about it is said', () => {
+        for (const entries of [[], ['tools'], ['remember'], ['remember@mkt-a']]) {
+          const text = lines(check(entries)).join('\n')
+          expect(text).not.toContain('memory capture')
+          expect(text).not.toContain('not kept')
+        }
+        // list [tools] keeps discord, remember (official) and the two tools
+        expect(lines(check(['tools']))).toEqual(['PASS plugins — test-one: keeps 4 of 7 installed plugins'])
+      })
+
+      test('another marketplace\'s remember is kept only when the list names it', () => {
+        expect(lines(check([])).join('\n')).toContain('keeps 2 of 7')
+        expect(lines(check(['remember@mkt-a'])).join('\n')).toContain('keeps 3 of 7')
+        expect(lines(check(['remember'])).join('\n')).toContain('keeps 3 of 7')
+      })
+
+      test('with remember not installed the kept count is only what is installed', () => {
+        expect(lines(check([], ['discord@claude-plugins-official', 'tools@mkt-a'])).join('\n')).toContain('keeps 1 of 3')
+      })
+
+      for (const [name, value] of [
+        ['a string', 'tools'], ['an object', { tools: true }], ['a number', 3], ['a list with a number', ['tools', 3]],
+        ['a list with null', [null]],
+      ] as const) {
+        test(`warns that ${name} is not a list of names, and that nothing is restricted`, () => {
+          const r = check(value)
+          expect(r.find('WARN', 'plugins')).toEqual([expect.stringContaining('not a list of names')])
+          expect(r.find('WARN', 'plugins')[0]).toContain('not restricted')
+          expect(r.code).toBe(0)
+        })
+      }
+
+      test('warns that the restriction is not applied when the installed plugins cannot be read', () => {
+        const r = check(['tools'], null)
+        expect(r.find('WARN', 'plugins')).toEqual([expect.stringContaining('cannot be read')])
+        expect(r.find('WARN', 'plugins')[0]).toContain('not applied')
+        const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
+        put(file, '{')
+        expect(doctor().find('WARN', 'plugins')).toHaveLength(1)
+        put(file, '{"plugins":[]}')
+        expect(doctor().find('WARN', 'plugins')).toHaveLength(1)
+      })
+
+      test('a bot without the key needs no installed list', () => {
+        const r = check(undefined, null)
+        expect(r.find('WARN', 'plugins')).toEqual([])
+      })
+
+      test('an entry that holds a token is not printed', () => {
+        const r = check([TOKEN, SHAPED])
+        expect(r.find('WARN', 'plugins')).toHaveLength(2)
+      })
+
+      test('each bot gets its own lines', () => {
+        installedIds(...INSTALLED)
+        writeBots({
+          'test-one': { token: TOKEN, project, plugins: ['nope'] },
+          'test-two': { token: TOKEN, project, plugins: [] },
+          'test-three': { token: TOKEN, project },
+        })
+        const out = lines(doctor())
+        expect(out.filter(l => l.includes('test-one')).some(l => l.startsWith('WARN'))).toBe(true)
+        expect(out.filter(l => l.includes('test-two'))).toHaveLength(1)
+        expect(out.filter(l => l.includes('test-three'))).toHaveLength(1)
+      })
+    })
+
+    test('a reset marker is a healthy pin and says what happens next', () => {
+      put(inTarget('run/test-one/session.json'), '{"reset":true,"at":"2026-12-02T00:00:00Z"}')
+      const r = doctor()
+      expect(r.find('PASS', 'pin')).toEqual(['PASS pin — test-one: a new conversation starts on the next message'])
+      expect(r.find('WARN', 'pin')).toEqual([])
+      expect(r.code).toBe(0)
+    })
+
+    test('a marker that is not a reset is still judged by its transcript', () => {
+      put(inTarget('run/test-one/session.json'), '{"reset":false,"transcript_path":"/nope/t.jsonl"}')
+      expect(doctor().find('WARN', 'pin')).toHaveLength(1)
+      put(inTarget('run/test-one/session.json'), '{"reset":"yes"}')
+      expect(doctor().find('WARN', 'pin')).toHaveLength(1)
+    })
+
     test('relay is not checked under the skip switch', () => {
       oneBot({ permission_mode: 'auto' })
       expect(doctor().find('WARN', 'relay')[0]).toContain('skipped')
@@ -1390,7 +2415,7 @@ describe('doctor.sh', () => {
       expect(doctor().find('PASS', 'version')).toHaveLength(1)
     })
 
-    for (const [name, content] of [['the file', null], ['the entry', '{"plugins":{}}'], ['valid JSON', '{']] as const) {
+    for (const [name, content] of [['the file', null], ['the entry', '{"plugins":{"remember@claude-plugins-official":[]}}'], ['valid JSON', '{']] as const) {
       test(`version only warns without ${name}`, () => {
         const file = join(home, '.claude', 'plugins', 'installed_plugins.json')
         if (content === null) rmSync(file)
@@ -1463,7 +2488,9 @@ describe('doctor.sh', () => {
     const settings = {
       label: 'One', project: null, model: null, effort: null, permission_mode: null, approval_channel: null,
       idle_timeout_minutes: null, timeout_hours: null, auto_recover_rate_limit: null,
+      plugins: null, new_conversation_after_hours: null, conversation: 'none', projects: null, current_project: 'default',
     }
+    const pinFile = (body: unknown) => put(inTarget('run/test-one/session.json'), JSON.stringify(body))
 
     test('a fresh status.json supplies the runtime fields', () => {
       daemonStatus(5)
@@ -1475,12 +2502,649 @@ describe('doctor.sh', () => {
         service: 'unknown',
         daemon: { version: '2.0.0', pid: 123, started_at: expect.any(String), updated_at: expect.any(String) },
         config: { owner_id: '123456789', default_project: project },
+        installed_plugins: ['discord-sentinel@discord-sentinel', REMEMBER],
         bots: {
           'test-one': {
             ...settings, auto_recover_rate_limit: false, timeout_hours: 0,
             personality: true, status: 'active', session,
           },
         },
+      })
+    })
+
+    // The fallback says what the next message does, as far as the files tell.
+    describe('the conversation, when only the files are known', () => {
+      const states = (out: any) => out.bots['test-one']
+      const transcript = () => join(outer, 'transcript.jsonl')
+
+      test('a session id that ends in a newline is not a pin', () => {
+        oneBot()
+        writeFileSync(transcript(), '')
+        pinFile({ session_id: `${SESSION_ID}\n`, transcript_path: transcript() })
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+
+      test('a session id with something in front of it is not a pin either', () => {
+        oneBot()
+        writeFileSync(transcript(), '')
+        pinFile({ session_id: `x\n${SESSION_ID}`, transcript_path: transcript() })
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+
+      test('a valid pin whose transcript is gone starts a new conversation, as the pin check says', () => {
+        oneBot()
+        pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'no-such-transcript.jsonl') })
+        expect(doctor().find('WARN', 'pin')[0]).toContain('fresh conversation')
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+
+      test('a valid pin with its transcript is resumed', () => {
+        oneBot()
+        writeFileSync(transcript(), '')
+        pinFile({ session_id: SESSION_ID, transcript_path: transcript() })
+        expect(states(status()).conversation).toBe('pinned')
+      })
+
+      test('a pin file that is a directory is a file that cannot be resumed', () => {
+        oneBot()
+        mkdirSync(inTarget('run/test-one/session.json'), { recursive: true })
+        expect(states(status()).conversation).toBe('new-on-next-message')
+      })
+    })
+
+    describe('projects and the current project', () => {
+      const states = (out: any) => out.bots['test-one']
+      const current = (text: string | null) => {
+        mkdirSync(inTarget('run/test-one'), { recursive: true })
+        if (text !== null) writeFileSync(inTarget('run/test-one/project'), text)
+      }
+
+      for (const source of ['fallback', 'daemon'] as const) {
+        describe(`from ${source}`, () => {
+          const arrange = () => { if (source === 'daemon') daemonStatus(5) }
+
+          for (const [name, value, expected] of [
+            ['absent', undefined, null], ['null', null, null], ['empty', {}, null], ['only invalid entries', { Bad: '/a', default: '/d', rel: 'x', num: 5 }, null], ['a string', '/a', null], ['a list', ['/a'], null], ['a number', 3, null],
+            ['valid entries', { alpha: '/a', beta: '/b/c' }, { alpha: '/a', beta: '/b/c' }],
+          ] as const) {
+            test(`projects ${name}`, () => {
+              arrange()
+              oneBot(value === undefined ? {} : { projects: value })
+              expect(states(status()).projects).toEqual(expected)
+            })
+          }
+
+          test('entries that would be ignored are left out', () => {
+            arrange()
+            oneBot({
+              projects: {
+                alpha: '/a', Bad: '/b', 'a b': '/c', default: '/d', rel: 'x/y', dot: '.', num: 5, nil: null, list: ['/a'],
+                ['x'.repeat(33)]: '/e', ['y'.repeat(32)]: '/f', 'tilde': '~/x', empty: '',
+              },
+            })
+            expect(states(status()).projects).toEqual({ alpha: '/a', ['y'.repeat(32)]: '/f' })
+          })
+
+          test('a token pasted into a name or a folder is not printed', () => {
+            arrange()
+            oneBot({ projects: { alpha: TOKEN, [SHAPED]: '/x' } })
+            expect(JSON.stringify(states(status()).projects)).not.toContain(TOKEN)
+          })
+
+          test('an entry that has a newline in its name does not get in', () => {
+            arrange()
+            oneBot({ projects: { 'alpha\n': '/a', beta: '/b' } })
+            expect(states(status()).projects).toEqual({ beta: '/b' })
+          })
+
+          for (const [name, text, expected] of [
+            ['absent', null, 'default'], ['empty', '', 'default'], ['default', 'default\n', 'default'],
+            ['a configured project', 'alpha\n', 'alpha'], ['no final newline', 'alpha', 'alpha'],
+            ['not configured', 'gamma\n', 'default'], ['an invalid name', 'Alpha\n', 'default'], ['a path', '../x\n', 'default'],
+            ['with trailing blanks', 'alpha \t\n', 'alpha'], ['a second line', 'alpha\nbeta\n', 'alpha'],
+          ] as const) {
+            test(`current_project is ${expected} when run/<bot>/project is ${name}`, () => {
+              arrange()
+              oneBot({ projects: { alpha: '/a', beta: '/b' } })
+              current(text)
+              expect(states(status()).current_project).toBe(expected)
+            })
+          }
+
+          test('a project that is no longer configured is default', () => {
+            arrange()
+            oneBot({ projects: { beta: '/b' } })
+            current('alpha\n')
+            expect(states(status()).current_project).toBe('default')
+          })
+
+          test('without any projects the current one is default whatever the file says', () => {
+            arrange()
+            oneBot()
+            current('alpha\n')
+            expect(states(status()).current_project).toBe('default')
+          })
+
+          test('a current-project file that is a directory or enormous is default', () => {
+            arrange()
+            oneBot({ projects: { alpha: '/a' } })
+            mkdirSync(inTarget('run/test-one/project'), { recursive: true })
+            expect(states(status()).current_project).toBe('default')
+            rmSync(inTarget('run/test-one/project'), { recursive: true })
+            current('alpha'.padEnd(300_000, 'x'))
+            expect(states(status()).current_project).toBe('default')
+          })
+        })
+      }
+
+      describe('what the daemon says', () => {
+        const daemonSays = (value: unknown) => put(inTarget('status.json'), JSON.stringify({
+          version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+          bots: { 'test-one': { status: 'idle', session: null, current_project: value } },
+        }))
+
+        test('its current project wins over the file', () => {
+          oneBot({ projects: { alpha: '/a', beta: '/b' } })
+          current('alpha\n')
+          daemonSays('beta')
+          expect(states(status()).current_project).toBe('beta')
+        })
+
+        for (const [name, value] of [['absent', undefined], ['a number', 3], ['null', null], ['an invalid name', 'Not Valid'], ['a path', '/a']] as const) {
+          test(`${name} falls back to the file`, () => {
+            oneBot({ projects: { alpha: '/a' } })
+            current('alpha\n')
+            daemonSays(value)
+            expect(states(status()).current_project).toBe('alpha')
+          })
+        }
+
+        test('the projects themselves still come from bots.json', () => {
+          oneBot({ projects: { alpha: '/a' } })
+          put(inTarget('status.json'), JSON.stringify({
+            version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+            bots: { 'test-one': { status: 'idle', session: null, projects: { other: '/o' } } },
+          }))
+          expect(states(status()).projects).toEqual({ alpha: '/a' })
+        })
+      })
+    })
+
+    describe('plugins, conversation and installed plugins', () => {
+      const states = (out: any) => out.bots['test-one']
+
+      test('the installed ids are sorted, and empty without the file', () => {
+        installedIds('zeta@m', 'alpha@m', 'discord@claude-plugins-official')
+        expect(status().installed_plugins).toEqual([
+          'alpha@m', 'discord-sentinel@discord-sentinel', 'discord@claude-plugins-official', 'zeta@m',
+        ])
+        rmSync(join(home, '.claude', 'plugins', 'installed_plugins.json'))
+        expect(status().installed_plugins).toEqual([])
+      })
+
+      for (const [name, content] of [['broken', '{'], ['a list', '[]'], ['no plugins key', '{}'], ['plugins as a list', '{"plugins":["a"]}']]) {
+        test(`${name} installed_plugins.json gives an empty list`, () => {
+          put(join(home, '.claude', 'plugins', 'installed_plugins.json'), content)
+          expect(status().installed_plugins).toEqual([])
+        })
+      }
+
+      for (const source of ['fallback', 'daemon'] as const) {
+        describe(`from ${source}`, () => {
+          const arrange = () => { if (source === 'daemon') daemonStatus(5) }
+
+          test('plugins and the hours are carried as written', () => {
+            arrange()
+            oneBot({ plugins: ['tools', 'remember@m'], new_conversation_after_hours: 8 })
+            expect(states(status())).toMatchObject({ plugins: ['tools', 'remember@m'], new_conversation_after_hours: 8 })
+            expect(status().source).toBe(source)
+          })
+
+          test('an empty list stays an empty list', () => {
+            arrange()
+            oneBot({ plugins: [] })
+            expect(states(status()).plugins).toEqual([])
+          })
+
+          for (const [name, extra] of [
+            ['unset', {}],
+            ['a string for plugins', { plugins: 'tools' }],
+            ['a list holding a number', { plugins: ['tools', 3] }],
+            ['an object for plugins', { plugins: {} }],
+            ['text for the hours', { new_conversation_after_hours: '8' }],
+            ['zero hours', { new_conversation_after_hours: 0 }],
+            ['negative hours', { new_conversation_after_hours: -2 }],
+            ['null', { plugins: null, new_conversation_after_hours: null }],
+          ] as const) {
+            test(`${name} is reported as null`, () => {
+              arrange()
+              oneBot(extra)
+              expect(states(status())).toMatchObject({ plugins: null, new_conversation_after_hours: null })
+            })
+          }
+
+          test('fractions of an hour are kept', () => {
+            arrange()
+            oneBot({ new_conversation_after_hours: 0.5 })
+            expect(states(status()).new_conversation_after_hours).toBe(0.5)
+          })
+
+          test('no pin means no conversation', () => {
+            arrange()
+            expect(states(status()).conversation).toBe('none')
+          })
+
+          test('a pin with its transcript means a pinned conversation', () => {
+            arrange()
+            put(join(outer, 'transcript-1.jsonl'), '')
+            pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'transcript-1.jsonl'), cwd: project })
+            expect(states(status()).conversation).toBe('pinned')
+          })
+
+          test('a pin whose transcript is gone means a new conversation on the next message', () => {
+            arrange()
+            pinFile({ session_id: SESSION_ID, transcript_path: join(outer, 'gone.jsonl'), cwd: '/p' })
+            expect(states(status()).conversation).toBe('new-on-next-message')
+          })
+
+          test('a reset marker means a new conversation on the next message', () => {
+            arrange()
+            pinFile({ reset: true, at: '2026-12-02T00:00:00Z' })
+            expect(states(status()).conversation).toBe('new-on-next-message')
+          })
+
+          for (const [name, body] of [
+            ['a pin without a transcript path', { session_id: SESSION_ID }],
+            ['a pin with an id that is not a UUID', { session_id: 'x', transcript_path: '/t.jsonl' }],
+            ['an empty object', {}],
+            ['a reset that is not true', { reset: 'true' }],
+            ['an array', []],
+          ] as const) {
+            test(`${name} is a pin file that will not be resumed`, () => {
+              arrange()
+              pinFile(body)
+              expect(states(status()).conversation).toBe('new-on-next-message')
+            })
+          }
+
+          test('a broken pin file is a pin file that will not be resumed', () => {
+            arrange()
+            put(inTarget('run/test-one/session.json'), '{')
+            expect(states(status()).conversation).toBe('new-on-next-message')
+          })
+        })
+      }
+
+      describe('what the daemon says about the conversation', () => {
+        const daemonSays = (conversation: unknown) => put(inTarget('status.json'), JSON.stringify({
+          version: '2.1.0', pid: 123, started_at: iso(3600), updated_at: iso(5),
+          bots: { 'test-one': { status: 'idle', session: null, conversation } },
+        }))
+
+        for (const value of ['pinned', 'new-on-next-message', 'none']) {
+          test(`${value} is taken over from status.json`, () => {
+            pinFile(value === 'none' ? { session_id: SESSION_ID, transcript_path: '/t' } : { reset: true })
+            daemonSays(value)
+            const out = status()
+            expect(out.source).toBe('daemon')
+            expect(states(out).conversation).toBe(value)
+          })
+        }
+
+        for (const [name, value] of [['absent', undefined], ['unknown', 'maybe'], ['a number', 3], ['null', null]] as const) {
+          test(`a value that is ${name} falls back to the files`, () => {
+            pinFile({ reset: true })
+            daemonSays(value)
+            expect(states(status()).conversation).toBe('new-on-next-message')
+          })
+        }
+
+        test('settings still come from bots.json, not from the daemon', () => {
+          oneBot({ plugins: ['a'], new_conversation_after_hours: 3 })
+          put(inTarget('status.json'), JSON.stringify({
+            version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+            bots: { 'test-one': { status: 'idle', session: null, plugins: ['other'], new_conversation_after_hours: 99 } },
+          }))
+          expect(states(status())).toMatchObject({ plugins: ['a'], new_conversation_after_hours: 3 })
+        })
+      })
+
+      test('a token pasted into plugins is not printed', () => {
+        oneBot({ plugins: [TOKEN, SHAPED] })
+        const r = doctor(['--status'])
+        expect(JSON.parse(r.stdout).bots['test-one'].plugins).toEqual(['[redacted]', '[redacted]'])
+      })
+
+      test('the conversation of a bot with an invalid name is none', () => {
+        writeBots({ '../x': { token: TOKEN } })
+        expect(status().bots['../x']).toMatchObject({ conversation: 'none', plugins: null })
+      })
+    })
+
+    describe('the fallback follows the launch rule as far as the files allow', () => {
+      const alpha = () => { const p = sibling('projects/alpha'); mkdirSync(p, { recursive: true }); return p }
+      const transcript = () => { put(inTarget('t.jsonl'), '{}\n'); return inTarget('t.jsonl') }
+      const conversation = (pin: Record<string, unknown>) => {
+        oneBot({ projects: { alpha: alpha() } })
+        put(inTarget('run/test-one/project'), 'alpha\n')
+        pinFile({ session_id: SESSION_ID, transcript_path: transcript(), ...pin })
+        return status().bots['test-one'].conversation
+      }
+
+      test('a pin made in another folder is not "pinned" in a named project', () => {
+        expect(conversation({ cwd: project })).toBe('new-on-next-message')
+      })
+
+      test('a pin that does not say where it ran is not "pinned" in a named project', () => {
+        expect(conversation({})).toBe('new-on-next-message')
+      })
+
+      test('a pin made in the project folder is "pinned"', () => {
+        expect(conversation({ cwd: alpha() })).toBe('pinned')
+      })
+
+      describe('which folder the pin has to come from', () => {
+        const folderAt = (name: string) => { const p = sibling(`folders/${name}`); mkdirSync(p, { recursive: true }); return p }
+        const withPin = (extra: Record<string, unknown>, pin: Record<string, unknown>, current?: string) => {
+          oneBot(extra)
+          if (current !== undefined) put(inTarget('run/test-one/project'), `${current}\n`)
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), ...pin })
+          return status().bots['test-one'].conversation
+        }
+
+        test('the default project: the pin of its own folder is pinned', () => {
+          expect(withPin({}, { cwd: project })).toBe('pinned')
+        })
+        test('the default project: the folder is compared as a directory, not as text', () => {
+          const link = sibling('link-to-project')
+          symlinkSync(project, link)
+          expect(withPin({}, { cwd: link })).toBe('pinned')
+          expect(withPin({}, { cwd: `${project}/` })).toBe('pinned')
+          expect(withPin({}, { cwd: `${project}/../app` })).toBe('pinned')
+        })
+        test('the default project: a pin made in another folder is not resumed', () => {
+          expect(withPin({}, { cwd: folderAt('elsewhere') })).toBe('new-on-next-message')
+        })
+        test('the default project: a pin from before 2.1, with no folder, is resumed', () => {
+          expect(withPin({}, {})).toBe('pinned')
+        })
+        for (const [name, cwd] of [['a folder that does not exist', '/no/such/folder'], ['a relative path', 'projects/app'], ['an empty path', ''], ['a number', 5]] as const) {
+          test(`the default project: ${name} as the pin's folder is a different folder`, () => {
+            const expected = cwd === '' || typeof cwd === 'number' ? 'pinned' : 'new-on-next-message'  // no usable cwd = a 2.0 pin
+            expect(withPin({}, { cwd })).toBe(expected)
+          })
+        }
+        test('the default project: a folder that is missing is made again at launch, so the same path is the same folder', () => {
+          expect(withPin({ project: sibling('not-there') }, { cwd: sibling('not-there') })).toBe('pinned')
+        })
+        test('without "project" the folder is _config.default_project', () => {
+          const main = folderAt('main')
+          writeBots({ 'test-one': { token: TOKEN, label: 'One' } }, { owner_id: '123456789', default_project: main })
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: main })
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: project })
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+        })
+        test('without either it is ~/Documents', () => {
+          mkdirSync(join(home, 'Documents'), { recursive: true })
+          writeBots({ 'test-one': { token: TOKEN, label: 'One' } })
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: join(home, 'Documents') })
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+        })
+        test('a named project: the pin of its folder, even through a link, is pinned', () => {
+          const a = folderAt('alpha')
+          const link = sibling('link-to-alpha')
+          symlinkSync(a, link)
+          expect(withPin({ projects: { alpha: a } }, { cwd: link }, 'alpha')).toBe('pinned')
+        })
+        test('a named project: the default folder is another folder', () => {
+          expect(withPin({ projects: { alpha: folderAt('alpha') } }, { cwd: project }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a named project: another project\'s folder is another folder', () => {
+          expect(withPin({ projects: { alpha: folderAt('alpha'), beta: folderAt('beta') } }, { cwd: folderAt('beta') }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a named project: a pin with no folder is not resumed', () => {
+          expect(withPin({ projects: { alpha: folderAt('alpha') } }, {}, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a named project whose folder is missing: nothing is resumed', () => {
+          const gone = sibling('folders/gone')
+          expect(withPin({ projects: { alpha: gone } }, { cwd: gone }, 'alpha')).toBe('new-on-next-message')
+        })
+        test('a current project that is not configured is the default project: its parked pin is what is judged', () => {
+          oneBot({ projects: { beta: folderAt('beta') } })
+          put(inTarget('run/test-one/project'), 'alpha\n')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify({ session_id: SESSION_ID, transcript_path: inTarget('t.jsonl'), cwd: project }))
+          put(inTarget('t.jsonl'), '{}\n')
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify({ session_id: SESSION_ID, transcript_path: inTarget('t.jsonl'), cwd: folderAt('alpha') }))
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+        })
+        test('a reset marker and a missing transcript still win', () => {
+          oneBot({})
+          pinFile({ reset: true })
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+          pinFile({ session_id: SESSION_ID, transcript_path: sibling('gone.jsonl'), cwd: project })
+          expect(status().bots['test-one'].conversation).toBe('new-on-next-message')
+        })
+        test('the daemon\'s own value still wins when it is running', () => {
+          daemonStatus(5)
+          put(inTarget('status.json'), JSON.stringify({
+            version: '2.1.0', pid: 1, started_at: iso(10), updated_at: iso(5),
+            bots: { 'test-one': { status: 'idle', session: null, conversation: 'pinned' } },
+          }))
+          oneBot({})
+          pinFile({ session_id: SESSION_ID, transcript_path: transcript(), cwd: folderAt('elsewhere') })
+          expect(status().bots['test-one'].conversation).toBe('pinned')
+        })
+      })
+
+      for (const [name, projects] of [['an empty object', {}], ['only invalid entries', { Bad: '/x', rel: 'x/y' }]] as const) {
+        test(`projects is null for ${name}, as the daemon reports it`, () => {
+          oneBot({ projects })
+          expect(status().bots['test-one'].projects).toBeNull()
+        })
+      }
+
+      test('a token pasted as a project folder is not printed by the projects check', () => {
+        oneBot({ projects: { alpha: TOKEN, beta: SHAPED } })
+        doctor()  // the helper fails the test if the output holds either secret
+      })
+
+      test('a token pasted as a project name is not printed by the projects check', () => {
+        oneBot({ projects: { [TOKEN]: '/x', [SHAPED]: '/y' } })
+        doctor()
+      })
+    })
+
+    test('a very large finite number of hours is still a limit', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","project":"${project}","new_conversation_after_hours":1e300}}`)
+      const r = doctor()
+      expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toEqual([])
+      expect(status().bots['test-one'].new_conversation_after_hours).toBe(1e300)
+    })
+
+    test('a number too large for a double is no limit in --status either', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","project":"${project}","new_conversation_after_hours":1e999}}`)
+      expect(status().bots['test-one'].new_conversation_after_hours).toBeNull()
+    })
+
+    test('1e999 hours is invalid, as the daemon reads it, and the doctor says it is ignored', () => {
+      put(inTarget('bots.json'), `{"_config":{"owner_id":"123456789"},"test-one":{"token":"${TOKEN}","label":"One","new_conversation_after_hours":1e999}}`)
+      const r = doctor()
+      expect(r.lines.filter(l => l.includes(' conversation — ') && l.startsWith('WARN'))).toHaveLength(1)
+    })
+
+    describe('the fallback judges the conversation as the daemon does', () => {
+      const folder = (name: string) => { const p = sibling(`projects/${name}`); mkdirSync(p, { recursive: true }); return p }
+      const transcript = () => { put(inTarget('t.jsonl'), '{}\n'); return inTarget('t.jsonl') }
+      const pin = (cwd?: string) => ({ session_id: SESSION_ID, transcript_path: transcript(), ...(cwd === undefined ? {} : { cwd }) })
+      const conversation = () => status().bots['test-one'].conversation
+      // alpha was the current project and is no longer configured; the next launch moves the bot
+      // back to default and resumes default's own, parked, conversation (or none if nothing is parked).
+      const removed = (parked: unknown | null, current: unknown) => {
+        oneBot({ project, projects: { beta: folder('beta') } })
+        put(inTarget('run/test-one/project'), 'alpha\n')
+        put(inTarget('run/test-one/session.json'), JSON.stringify(current))
+        if (parked !== null) put(inTarget('run/test-one/pins/default.json'), JSON.stringify(parked))
+      }
+
+      test('a project that is no longer configured: the parked conversation of default is what the next launch resumes', () => {
+        removed(pin(project), pin(folder('alpha')))
+        expect(conversation()).toBe('pinned')
+      })
+
+      test('a project that is no longer configured, with a reset marker in place: still default\'s parked conversation', () => {
+        removed(pin(project), { reset: true, at: '2026-12-02T00:00:00.000Z' })
+        expect(conversation()).toBe('pinned')
+      })
+
+      test('a project that is no longer configured and nothing parked: the next launch has no pin file', () => {
+        removed(null, pin(folder('alpha')))
+        expect(conversation()).toBe('none')
+      })
+
+      test('a pin made in the default folder is pinned although the folder is gone (the launch makes it again)', () => {
+        const gone = sibling('projects/gone-default')
+        oneBot({ project: gone })
+        put(inTarget('run/test-one/session.json'), JSON.stringify(pin(gone)))
+        expect(conversation()).toBe('pinned')
+      })
+
+      // A FIFO opened for reading waits for a writer. Whatever is stuck on it is let go
+      // by opening it for both reading and writing once, so no process outlives the test.
+      const release = (path: string) => Bun.spawnSync(['bash', '-c', 'exec 3<>"$1"', 'x', path], { timeout: 5000 })
+
+      test('a session.json that is a FIFO does not make --status hang, and is a file that will not be resumed', () => {
+        oneBot({ project })
+        mkdirSync(inTarget('run/test-one'), { recursive: true })
+        const fifo = inTarget('run/test-one/session.json')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          const r = doctor(['--status'])  // the helper gives up after 15 s: a hang shows as no exit code
+          expect(r.code).toBe(0)
+          expect(JSON.parse(r.stdout).bots['test-one'].conversation).toBe('new-on-next-message')
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      test('the checks do not hang on a session.json that is a FIFO either', () => {
+        oneBot({ project })
+        mkdirSync(inTarget('run/test-one'), { recursive: true })
+        const fifo = inTarget('run/test-one/session.json')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          const r = doctor()
+          expect(r.code).toBe(0)
+          expect(r.find('WARN', 'pin')).toEqual([expect.stringContaining('not an ordinary file')])
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      test('a lock file that is a FIFO does not make --status hang', () => {
+        oneBot({ project })
+        mkdirSync(inTarget('locks'), { recursive: true })
+        const fifo = inTarget('locks/test-one.lock')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          expect(doctor(['--status']).code).toBe(0)
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      test('a parked pin that is a FIFO does not hang either, and is a pin file that will not be resumed', () => {
+        removed(null, pin(folder('alpha')))
+        mkdirSync(inTarget('run/test-one/pins'), { recursive: true })
+        const fifo = inTarget('run/test-one/pins/default.json')
+        Bun.spawnSync(['mkfifo', fifo])
+        try {
+          const r = doctor(['--status'])
+          expect(r.code).toBe(0)
+          expect(JSON.parse(r.stdout).bots['test-one'].conversation).toBe('new-on-next-message')
+        } finally {
+          release(fifo)
+        }
+      }, 30000)
+
+      describe('a current project that is no longer configured: what the next launch resumes is default\'s parked pin', () => {
+        test('a parked pin of another folder is not resumed', () => {
+          removed(pin(folder('elsewhere')), pin(folder('alpha')))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a parked pin with no folder (2.0) is resumed in the default project', () => {
+          removed(pin(), pin(folder('alpha')))
+          expect(conversation()).toBe('pinned')
+        })
+        test('a parked reset marker, an unusable file and a missing transcript are pins that will not be resumed', () => {
+          removed({ reset: true }, pin(folder('alpha')))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/pins/default.json'), '{')
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify({ ...pin(project), transcript_path: sibling('gone.jsonl') }))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a parked pin that is a directory is a pin file that will not be resumed', () => {
+          removed(null, pin(folder('alpha')))
+          mkdirSync(inTarget('run/test-one/pins/default.json'), { recursive: true })
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('session.json is not consulted at all', () => {
+          removed(pin(project), pin(project))
+          rmSync(inTarget('run/test-one/session.json'))
+          expect(conversation()).toBe('pinned')
+        })
+        test('a current project that is still configured is judged by session.json, not by the parked default', () => {
+          oneBot({ project, projects: { alpha: folder('alpha') } })
+          put(inTarget('run/test-one/project'), 'alpha\n')
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify(pin(project)))
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(folder('beta'))))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(folder('alpha'))))
+          expect(conversation()).toBe('pinned')
+        })
+        test('the project name "default" and a missing project file are the default project too', () => {
+          oneBot({ project })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(project)))
+          put(inTarget('run/test-one/pins/default.json'), JSON.stringify(pin(folder('elsewhere'))))
+          expect(conversation()).toBe('pinned')
+          put(inTarget('run/test-one/project'), 'default\n')
+          expect(conversation()).toBe('pinned')
+        })
+      })
+
+      describe('the default folder is made again at launch, so a missing one still counts', () => {
+        test('the same path written with a trailing slash', () => {
+          const gone = sibling('projects/gone-default')
+          oneBot({ project: gone })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}/`)))
+          expect(conversation()).toBe('pinned')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}//`)))
+          expect(conversation()).toBe('pinned')
+        })
+        test('another path is another folder', () => {
+          const gone = sibling('projects/gone-default')
+          oneBot({ project: gone })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(sibling('projects/gone-other'))))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}x`)))
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a folder that exists is compared as a directory, a missing one as text', () => {
+          oneBot({ project: sibling('projects/not-yet') })
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(project)))  // an existing directory against a missing one
+          expect(conversation()).toBe('new-on-next-message')
+        })
+        test('a named project with a missing folder is never launched, so nothing is resumed', () => {
+          const gone = sibling('projects/gone-named')
+          oneBot({ projects: { alpha: gone } })
+          put(inTarget('run/test-one/project'), 'alpha\n')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(gone)))
+          expect(conversation()).toBe('new-on-next-message')
+          put(inTarget('run/test-one/session.json'), JSON.stringify(pin(`${gone}/`)))
+          expect(conversation()).toBe('new-on-next-message')
+        })
       })
     })
 
@@ -1519,7 +3183,10 @@ describe('doctor.sh', () => {
 
     test('with nothing installed it still answers', () => {
       const out = status({ SENTINEL_DIR: sibling('nothing-here') })
-      expect(out).toEqual({ source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {} })
+      expect(out).toEqual({
+        source: 'fallback', service: 'unknown', daemon: null, config: null, bots: {},
+        installed_plugins: ['discord-sentinel@discord-sentinel', REMEMBER],
+      })
     })
 
     test('a broken bots.json is reported without its content', () => {

@@ -75,6 +75,8 @@ Explain any `WARN` or `FAIL` line. If the file does not exist, the 2.0 files wer
 
 If the `service` line says the unit ends bot sessions whenever the daemon restarts (Linux), the daemon updated itself but the service unit is still the old one. Unless Step 4 told you not to run the installer, tell the user, run the installer command from Step 4 once to rewrite the unit, and run the doctor again.
 
+If the `memory` line is a `FAIL`, the required `remember` plugin is missing or turned off. Do the "Remember plugin" step of `/install`: say that it is required, install it with `claude plugin install remember@claude-plugins-official` (or, if it is only turned off, give the enable command the line quotes), and if the user refuses, say that bots keep no memory. This does not hold up the update: the daemon already runs the new version.
+
 ## Report
 
 State the daemon version now running, whether it synced itself or was reinstalled, and the doctor result. If it is not running the target version, say the update did not complete and point to `/sentinel logs`. Remind the user to restart Claude Code to load the new commands.

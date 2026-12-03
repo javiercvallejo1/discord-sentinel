@@ -31,6 +31,8 @@ import {
   watch,
   readdirSync,
   statSync,
+  lstatSync,
+  utimesSync,
   copyFileSync,
   chmodSync,
   openSync,
@@ -38,10 +40,11 @@ import {
   fstatSync,
   rmSync,
   renameSync,
+  realpathSync,
 } from 'fs'
 import { execFile, execFileSync } from 'child_process'
 import { homedir } from 'os'
-import { join, resolve } from 'path'
+import { isAbsolute, join, resolve } from 'path'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
 /** SENTINEL_DIR as an absolute path; unset or empty means the default install. */
@@ -98,6 +101,9 @@ interface BotConfig {
   effort?: string  // Optional: passed to claude --effort (low|medium|high|xhigh|max). Omit to inherit effortLevel from ~/.claude/settings.json.
   permission_mode?: string | null  // Optional: "bypass" (default, no permission prompts) or one of PERMISSION_MODES. See normalizePermissionMode.
   idle_timeout_minutes?: number  // End the session N minutes after its last turn. Omit or 0 to disable (default)
+  new_conversation_after_hours?: number  // A wake starts a new conversation when the saved one was last written more than this many hours ago. Omit for never.
+  plugins?: string[]  // Plugins the bot's sessions keep besides Discord and remember: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only the Discord channel plugin and `remember`, which are always kept.
+  projects?: Record<string, string>  // More project folders the bot can work in, one at a time: name to absolute folder. "default" is the bot's `project`.
 }
 
 interface PoolConfig {
@@ -134,6 +140,7 @@ export interface BotState {
   noticeSent?: { key: string; failureAt?: number }  // Sent ahead of a kill that had to wait
   sessionPid?: number  // For status.json
   sessionId?: string  // From this session's pin, for status.json
+  newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
 }
 
 export function newBotState(config: BotConfig): BotState {
@@ -154,6 +161,7 @@ function resetSessionState(state: BotState) {
   state.skippedKills = 0
   state.limitPrompt = undefined
   state.noticeSent = undefined
+  state.newPending = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -266,6 +274,16 @@ export const MESSAGES: Record<string, string> = {
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
+  new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
+  already_idle: '**{label}** is already asleep. Send any message to wake it.',
+  new_failed: '⚠️ **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
+  project_switched: '**{label}** now works in **{project}** (`{path}`). {conversation}',
+  project_list: '**{label}** is working in **{project}** (`{path}`). Projects: {names}. Send **/project <name>** to switch.',
+  project_unknown: '**{label}** has no project named **{name}**. Projects: {names}.',
+  project_none: '**{label}** has one project folder, `{path}`. More can be added with /configure.',
+  project_missing: '⚠️ **{label}** cannot start: the folder of its project **{project}** (`{path}`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.',
+  project_removed: '**{label}** went back to its main folder: its project **{project}** is no longer configured. Its conversation there is kept; add the project again and send **/project {project}** to return to it.',
+  project_failed: '⚠️ **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.',
   wake_cooldown: 'One moment: **{label}** is still settling from its last session. Send that again in a few seconds.',
   failure_other: '⚠️ **{label}**: a turn failed ({type}). The session is still up; send your message again.',
   failure_exited: '⚠️ **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.',
@@ -479,11 +497,14 @@ export interface TickInput {
   stoppedAt?: number
   transcriptMtime?: number
   sleepRequested: boolean
+  newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
+  switchRequested: boolean  // The model asked for another project (a file in run/<bot>/switch/)
+  dropped?: Array<{ name: string; why: 'folder' | 'unknown' }>  // Requests dropped while looking, for the owner to be told
   failure?: { type: string; at: number }
   failureHandledAt: number
 }
 
-export type KillReason = 'stale-screen' | 'sleep' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
+export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'timeout' | 'idle'
 
 export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
@@ -536,7 +557,10 @@ export function decideTick(i: TickInput): TickDecision {
   if (!i.sessionActive || i.status !== 'active') return {}
 
   if (i.screenMisses >= 2) return { kill: 'stale-screen' }
-  if (i.sleepRequested) return { kill: 'sleep' }
+  // Both asked for: the conversation is reset as well, which is the more.
+  if (i.sleepRequested && !i.newRequested) return { kill: 'sleep' }
+  if (i.newRequested) return { kill: 'new' }
+  if (i.switchRequested) return { kill: 'switch' }
   if (i.screen === 'trust-prompt') return { kill: 'trust-prompt', notify: 'trust_prompt' }
   if (i.screen === 'rate-limit' && i.autoRecoverRateLimit && stuckAtLimit(i)) return { kill: 'rate-limit', notify: 'rate_limit_prompt' }
 
@@ -971,10 +995,15 @@ export interface StatusFile {
   bots: Record<string, {
     label: string
     status: BotState['status']
-    project: string
+    project: string  // The folder of the current project
+    projects: Record<string, string> | null  // The valid configured projects; null when the bot has only its own folder
+    current_project: string  // `default` or a configured name
     model: string | null
     effort: string | null
     permission_mode: ReturnType<typeof normalizePermissionMode>
+    plugins: string[] | null  // What the bot keeps besides Discord and remember, which are always kept; null for no restriction
+    new_conversation_after_hours: number | null
+    conversation: ConversationState
     session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
   }>
 }
@@ -986,19 +1015,28 @@ export function buildStatus(i: {
   now: number
   bots: Map<string, BotState>
   defaultProject: string
+  conversationOf?: (botName: string) => ConversationState  // Judged from the bot's run directory, folder and limit by default
 }): StatusFile {
   const iso = (ms: number) => new Date(ms).toISOString()
   const entries: StatusFile['bots'] = {}
   for (const [name, state] of i.bots) {
     // Field by field: the config holds the token.
     const { config, sessionPid, sessionStartedAt } = state
+    const here = resolveProject(name, config, SENTINEL_DIR, i.defaultProject)
     entries[name] = {
       label: config.label,
       status: state.status,
-      project: config.project || i.defaultProject,
+      project: here.folder,
+      projects: Object.keys(here.projects).length ? here.projects : null,
+      current_project: here.name,
       model: config.model || null,
       effort: config.effort || null,
       permission_mode: normalizePermissionMode(config.permission_mode),
+      plugins: validPlugins(config.plugins),
+      new_conversation_after_hours: conversationLimit(config.new_conversation_after_hours),
+      conversation: i.conversationOf?.(name) ?? conversationState(runDirFor(name), {
+        folder: here.folder, hours: config.new_conversation_after_hours, named: here.named,
+      }),
       session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
         ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }
         : null,
@@ -1229,8 +1267,11 @@ export function hasResumableSession(projectDir: string, claudeDir?: string): boo
   }
 }
 
+/** Why a launch starts a new conversation although the bot has a pin file. */
+export type FreshReason = 'reset' | 'folder' | 'expired'
+
 /** Which conversation a new session picks up. */
-export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh' }
+export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh'; why?: FreshReason }
 
 export interface LaunchOptions {
   claudeBin: string
@@ -1286,10 +1327,59 @@ export const FAILURE_TYPES = [
   'invalid_request', 'model_not_found', 'server_error', 'max_output_tokens', 'cloud_credential_error', 'unknown',
 ] as const
 
+/** A bot's `plugins`: the list, only if every entry is text. Anything else limits nothing. */
+export function validPlugins(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every(entry => typeof entry === 'string') ? value : null
+}
+
+/**
+ * The plugins a bot session always keeps, by exact id: the one that carries the Discord
+ * channel, and `remember`, which lets a bot keep what matters between conversations.
+ * A `plugins` list cannot drop them. (The --channels flag names the Discord id on its
+ * own; that is a separate use.)
+ */
+export const ALWAYS_KEPT_PLUGIN_IDS: readonly string[] = ['discord@claude-plugins-official', 'remember@claude-plugins-official']
+
+/**
+ * The ids in Claude Code's installed_plugins.json, sorted; null when the file is
+ * missing or is not what it should be.
+ */
+export function readInstalledPluginIds(path = join(PLUGINS_DIR, 'installed_plugins.json')): string[] | null {
+  try {
+    const plugins = JSON.parse(readFileSync(path, 'utf8'))?.plugins
+    if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) return null
+    return Object.keys(plugins).sort()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * What a bot's plugin list means for the installed plugins: the ids to disable,
+ * and the entries that match nothing. An entry is a full id, or a bare name that
+ * matches that plugin in every marketplace.
+ */
+export function resolvePlugins(plugins: unknown[], installed: string[]): { disabled: string[]; unmatched: string[] } {
+  const entries = plugins.filter((entry): entry is string => typeof entry === 'string')
+  const matches = (entry: string, id: string) => entry.includes('@') ? entry === id : entry === id.split('@')[0]
+  return {
+    disabled: installed.filter(id => !ALWAYS_KEPT_PLUGIN_IDS.includes(id) && !entries.some(entry => matches(entry, id))),
+    unmatched: entries.filter(entry => !installed.some(id => matches(entry, id))),
+  }
+}
+
 /** The settings file a bot session is started with (`claude --settings`). */
-export function buildBotSettings(i: { sentinelDir: string; botName: string; approval: boolean }): {
+export function buildBotSettings(i: {
+  sentinelDir: string
+  botName: string
+  approval: boolean
+  plugins?: string[] | null  // The bot's own list; null or undefined for no restriction
+  installedPlugins?: string[] | null  // What is installed; null when that is not known
+  projectNames?: string[]  // The names a switch can be requested for (projects.txt); none when the bot has no projects
+}): {
   permissions: { allow: string[] }
   hooks: Record<string, unknown[]>
+  enabledPlugins?: Record<string, false>
 } {
   const script = (name: string) => `'${sq(join(i.sentinelDir, name))}'`
   const run = (command: string) => [{ type: 'command', command }]
@@ -1310,16 +1400,29 @@ export function buildBotSettings(i: { sentinelDir: string; botName: string; appr
     }]
   }
 
-  // Byte for byte the command bot-hook.sh tells the model to run for /sleep, so
-  // a bot that asks for permissions does not ask for this one.
-  const sleepFile = join(runDirFor(i.botName, i.sentinelDir), 'sleep')
-  return { permissions: { allow: [`Bash(touch '${sq(sleepFile)}')`] }, hooks }
+  // Byte for byte the commands bot-hook.sh tells the model to run for /sleep and
+  // /new, so a bot that asks for permissions does not ask for these.
+  const runDir = runDirFor(i.botName, i.sentinelDir)
+  const allow = [
+    ...['sleep', 'new'].map(name => `Bash(touch '${sq(join(runDir, name))}')`),
+    ...(i.projectNames ?? []).map(name => `Bash(touch '${sq(join(runDir, 'switch', name))}')`),
+  ]
+  const settings = { permissions: { allow }, hooks }
+
+  // Only ever false: the file may switch a plugin off for this session, and
+  // never on, which would override the owner's own choice elsewhere.
+  if (i.plugins && i.installedPlugins) {
+    const { disabled } = resolvePlugins(i.plugins, i.installedPlugins)
+    return { ...settings, enabledPlugins: Object.fromEntries(disabled.map(id => [id, false as const])) }
+  }
+  return settings
 }
 
 /** The conversation a bot's last session reported through its SessionStart hook. */
 export interface SessionPin {
   sessionId: string
   transcriptPath: string
+  cwd?: string  // The folder the session ran in; pins from 2.0 do not record it
   source: string
   at: number  // mtime of session.json in epoch ms; the JSON's own "at" only has second resolution
 }
@@ -1334,13 +1437,14 @@ export function readSessionPin(runDir: string): SessionPin | null {
     const fd = openSync(join(runDir, 'session.json'), 'r')
     try {
       const raw = JSON.parse(readFileSync(fd, 'utf8'))
-      const { session_id: sessionId, transcript_path: transcriptPath, source } = raw ?? {}
+      const { session_id: sessionId, transcript_path: transcriptPath, source, cwd } = raw ?? {}
       // The id ends up on a command line.
       if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) return null
       if (typeof transcriptPath !== 'string' || !transcriptPath) return null
       return {
         sessionId,
         transcriptPath,
+        cwd: typeof cwd === 'string' && cwd ? cwd : undefined,
         source: typeof source === 'string' ? source : '',
         at: fstatSync(fd).mtimeMs,
       }
@@ -1352,21 +1456,442 @@ export function readSessionPin(runDir: string): SessionPin | null {
   }
 }
 
+/** A path as the file system sees it: links resolved, or just made absolute when it is not there. */
+function isDirectory(path: string): boolean {
+  try { return statSync(path).isDirectory() } catch { return false }
+}
+
+function realPath(path: string): string {
+  try { return realpathSync(path) } catch { return resolve(path) }
+}
+
+/**
+ * Whether a conversation that ran in `pinFolder` belongs to `launchFolder`. A pin
+ * without a folder does, unless `requireFolder`: a named project has only ever
+ * had pins that say where they ran, so one that does not is another project's.
+ */
+export function sameFolder(pinFolder: string | undefined, launchFolder: string, requireFolder = false): boolean {
+  if (!pinFolder) return !requireFolder
+  return realPath(pinFolder) === realPath(launchFolder)
+}
+
+// ── Projects ───────────────────────────────────────────────────────────────────
+/** The rule for a project name, shared with the hook, the approval script and the doctor. */
+export const PROJECT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+
+/**
+ * The valid entries of a bot's `projects`, and one line for each thing ignored.
+ * Values are never shown in the lines: they are folders from a config file.
+ */
+export function parseProjects(value: unknown): { projects: Record<string, string>; problems: string[] } {
+  const projects: Record<string, string> = {}
+  const problems: string[] = []
+  if (value === undefined || value === null) return { projects, problems }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { projects, problems: ['projects: must be an object of names and folders — ignored'] }
+  }
+  for (const [name, folder] of Object.entries(value as Record<string, unknown>)) {
+    if (name === 'default') problems.push('projects: "default" is reserved for the bot\'s own project — ignored')
+    else if (!PROJECT_NAME_RE.test(name)) problems.push(`projects: ${JSON.stringify(name)} is not a valid project name — ignored`)
+    else if (typeof folder !== 'string' || !isAbsolute(folder)) problems.push(`projects: ${JSON.stringify(name)} must be an absolute folder — ignored`)
+    else projects[name] = folder
+  }
+  return { projects, problems }
+}
+
+/**
+ * The name in run/<bot>/project: its first line, without surrounding spaces and tabs
+ * (the hook and the doctor read it the same way), if it is a name; otherwise `default`.
+ * A file bigger than a name could be is not read. Whether the name is configured is
+ * resolveProject's business.
+ */
+export function readCurrentProject(botName: string, sentinelDir = SENTINEL_DIR): string {
+  try {
+    const file = join(runDirFor(botName, sentinelDir), 'project')
+    if (statSync(file).size > 4096) return 'default'
+    const first = readFileSync(file, 'utf8').split('\n')[0].replace(/^[ \t]+|[ \t]+$/g, '')
+    return PROJECT_NAME_RE.test(first) ? first : 'default'
+  } catch {
+    return 'default'
+  }
+}
+
+export interface ResolvedProject {
+  name: string  // `default` or a configured name
+  folder: string
+  named: boolean
+  projects: Record<string, string>  // The valid configured entries
+}
+
+/** Where the bot works now. A name that is no longer configured resolves to the default project. Silent: callers run often. */
+export function resolveProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, defaultProject = poolConfig.default_project): ResolvedProject {
+  const { projects } = parseProjects(config.projects)
+  const name = readCurrentProject(botName, sentinelDir)
+  if (name !== 'default' && Object.hasOwn(projects, name)) return { name, folder: projects[name], named: true, projects }
+  return { name: 'default', folder: config.project || defaultProject, named: false, projects }
+}
+
+export type SwitchResult =
+  | { ok: true; from: string; to: string; changed: boolean }
+  | { ok: false; reason: 'folder' | 'files' | 'unknown'; current: string }  // `current`: where the bot is now, read back from disk
+
+/**
+ * Moves the bot to project `to`, parking the conversation of the one it leaves.
+ * Only for a bot with no live session: the caller checks. Every step is a rename
+ * or one write, in this order, so a crash leaves nothing changed, the new project
+ * with the old project's pin (which is not resumed there: a pin is resumed only in
+ * the folder it ran in), or the finished switch. Never a conversation resumed in
+ * the wrong folder.
+ */
+export function switchProject(botName: string, to: string, config: BotConfig, sentinelDir = SENTINEL_DIR): SwitchResult {
+  const runDir = runDirFor(botName, sentinelDir)
+  const from = readCurrentProject(botName, sentinelDir)
+  const { projects } = parseProjects(config.projects)
+  const known = to === 'default' || (PROJECT_NAME_RE.test(to) && Object.hasOwn(projects, to))
+  if (!known) return { ok: false, reason: 'unknown', current: from }
+  if (from === to) return { ok: true, from, to, changed: false }
+  // A named project's folder is the owner's: never created. The default one is made at launch.
+  if (to !== 'default' && !isDirectory(projects[to])) return { ok: false, reason: 'folder', current: from }
+
+  const pin = join(runDir, 'session.json')
+  const previous = join(runDir, 'session.json.previous')
+  const rejected = join(runDir, 'session.json.rejected')
+  const projectFile = join(runDir, 'project')
+  const pins = join(runDir, 'pins')
+  const parked = (name: string) => join(pins, `${name}.json`)
+  const parkedPrevious = (name: string) => join(pins, `${name}.previous.json`)
+
+  // A switch that fails changes nothing: every step that is done leaves its way back here.
+  const snapshot = (path: string) => { try { return { data: readFileSync(path), at: statSync(path).mtime } } catch { return null } }
+  type Snapshot = ReturnType<typeof snapshot>
+  const restore = (path: string, snap: Snapshot) => {
+    if (!snap) { rmSync(path, { force: true }); return }
+    writePrivateFile(path, snap.data)
+    utimesSync(path, snap.at, snap.at)  // a pin's age is its file's
+  }
+  const undo: Array<() => void> = []
+  try {
+    ensurePrivateDir(join(sentinelDir, 'run')); ensurePrivateDir(runDir); ensurePrivateDir(pins)
+    const was = {
+      pin: snapshot(pin), previous: snapshot(previous), rejected: snapshot(rejected), project: snapshot(projectFile),
+      parkedFrom: snapshot(parked(from)), parkedPreviousFrom: snapshot(parkedPrevious(from)),
+    }
+
+    // 2. Park what belongs to the project being left.
+    undo.push(() => restore(parked(from), was.parkedFrom))
+    if (existsSync(pin)) {
+      const temp = `${parked(from)}.tmp-${process.pid}`
+      try {
+        copyFileSync(pin, temp)
+        chmodSync(temp, 0o600)
+        renameSync(temp, parked(from))
+      } catch (err) {
+        rmSync(temp, { force: true })
+        throw err
+      }
+    } else {
+      rmSync(parked(from), { force: true })  // nothing is saved now: an older parked pin would come back as if it were
+    }
+    if (existsSync(previous)) {
+      renameSync(previous, parkedPrevious(from))
+      undo.push(() => { renameSync(parkedPrevious(from), previous); restore(parkedPrevious(from), was.parkedPreviousFrom) })
+    } else {
+      undo.push(() => restore(parkedPrevious(from), was.parkedPreviousFrom))
+      rmSync(parkedPrevious(from), { force: true })
+    }
+    // A leftover of an earlier failed resume must never be restored into another project.
+    undo.push(() => restore(rejected, was.rejected))
+    rmSync(rejected, { force: true })
+
+    // 3. Record the new project.
+    undo.push(() => restore(projectFile, was.project))
+    writePrivateFile(projectFile, `${to}\n`)
+
+    // 4. Install the pin of the project being entered.
+    undo.push(() => restore(pin, was.pin))
+    if (existsSync(parked(to))) {
+      renameSync(parked(to), pin)
+      undo.push(() => renameSync(pin, parked(to)))  // runs before the restore above
+      if (existsSync(parkedPrevious(to))) {
+        renameSync(parkedPrevious(to), previous)
+        undo.push(() => renameSync(previous, parkedPrevious(to)))
+      }
+    } else if (to !== 'default') {
+      // Its folder holds conversations of the owner's own: it starts fresh, never --continue.
+      writePrivateFile(pin, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n')
+    } else {
+      rmSync(pin, { force: true })
+    }
+    return { ok: true, from, to, changed: true }
+  } catch (err: any) {
+    log(`[${botName}] Switching to project ${JSON.stringify(to)} failed: ${err.message}`)
+    for (const step of undo.reverse()) {
+      try { step() } catch (undoErr: any) { log(`[${botName}] Could not undo a step of the switch: ${undoErr.message}`) }
+    }
+    // What is on disk now: the old project, unless an undo failed too.
+    return { ok: false, reason: 'files', current: readCurrentProject(botName, sentinelDir) }
+  }
+}
+
+/**
+ * The bot's project, after moving a bot whose current one is no longer configured
+ * back to the default (its conversation stays parked, in case it is configured again).
+ */
+export function settleProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject & { removed?: string } {
+  const name = readCurrentProject(botName, sentinelDir)
+  let removed: string | undefined
+  if (name !== 'default' && !Object.hasOwn(parseProjects(config.projects).projects, name)) {
+    const moved = switchProject(botName, 'default', config, sentinelDir)
+    log(`[${botName}] Project ${name} is no longer configured — back to the default project${moved.ok ? '' : ` (${moved.reason})`}`)
+    if (moved.ok) removed = name
+  }
+  return { ...resolveProject(botName, config, sentinelDir), ...(removed ? { removed } : {}) }
+}
+
+/**
+ * Whether a conversation last written at `transcriptMtime` is older than the
+ * bot's `new_conversation_after_hours`. No usable limit (not a number above
+ * zero) means never.
+ */
+export function conversationExpired(transcriptMtime: number, hours: unknown, now = Date.now()): boolean {
+  const limit = conversationLimit(hours)
+  return limit !== null && now - transcriptMtime > limit * 3_600_000
+}
+
+/** A bot's new_conversation_after_hours when it is a finite number above zero; null (never) otherwise. */
+function conversationLimit(hours: unknown): number | null {
+  // The largest double and above is not a limit (the doctor reads it the same way).
+  return typeof hours === 'number' && hours > 0 && hours < Number.MAX_VALUE ? hours : null
+}
+
+/**
+ * What the next message does about the bot's conversation. `pinned`: the saved
+ * one is resumed. `new-on-next-message`: a pin file exists but is not resumed (a
+ * reset marker, an unusable file, a transcript that is gone; and, when the launch
+ * folder and age limit are given, another folder or an expired conversation).
+ * `none`: there is no pin file.
+ */
+export type ConversationState = 'pinned' | 'new-on-next-message' | 'none'
+
+function isResetMarker(runDir: string): boolean {
+  try {
+    return JSON.parse(readFileSync(join(runDir, 'session.json'), 'utf8'))?.reset === true
+  } catch {
+    return false
+  }
+}
+
+export function conversationState(
+  runDir: string,
+  launch: { folder?: string; hours?: unknown; now?: number; named?: boolean } = {},
+): ConversationState {
+  if (!existsSync(join(runDir, 'session.json'))) return 'none'
+  const pin = readSessionPin(runDir)
+  const resume = chooseResume({
+    pinFileExists: true,
+    pin,
+    transcriptExists: !!pin && existsSync(pin.transcriptPath),
+    projectHasSessions: false,
+    reset: isResetMarker(runDir),
+    sameFolder: launch.folder === undefined || sameFolder(pin?.cwd, launch.folder, launch.named),
+    namedProject: launch.named,
+    expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), launch.hours, launch.now),
+  })
+  return resume.kind === 'pinned' ? 'pinned' : 'new-on-next-message'
+}
+
+/**
+ * Start the bot's next conversation from scratch. The one place that does it:
+ * `/new` and the age limit both come here. The saved conversation moves to
+ * session.json.previous (one generation) and a marker takes its place: the file
+ * still exists, so the next launch is fresh and never --continue.
+ */
+export function resetConversation(botName: string, sentinelDir = SENTINEL_DIR) {
+  const runDir = runDirFor(botName, sentinelDir)
+  const pin = join(runDir, 'session.json')
+  const previous = join(runDir, 'session.json.previous')
+  ensurePrivateDir(join(sentinelDir, 'run'))
+  ensurePrivateDir(runDir)
+  if (isResetMarker(runDir)) return
+
+  // The bot is never left without a session.json: if cp or mv fails, the pin
+  // stays, and the next launch could not take the conversation just left by way
+  // of --continue. The marker only replaces the pin, in one rename, at the end.
+  const markerTemp = `${pin}.tmp-${process.pid}`
+  const previousTemp = `${previous}.tmp-${process.pid}`
+  try {
+    writeFileSync(markerTemp, JSON.stringify({ reset: true, at: new Date().toISOString() }) + '\n', { mode: 0o600 })
+    chmodSync(markerTemp, 0o600)
+    if (existsSync(pin)) {
+      copyFileSync(pin, previousTemp)
+      renameSync(previousTemp, previous)
+    }
+    renameSync(markerTemp, pin)
+  } catch (err) {
+    for (const leftover of [markerTemp, previousTemp]) {
+      try { rmSync(leftover, { force: true }) } catch {}
+    }
+    throw err
+  }
+}
+
+/**
+ * Carry out a `new` request: reset the conversation and remove the request,
+ * whatever happens, so that it is answered once. False when the reset failed.
+ */
+function honourNewRequest(botName: string): boolean {
+  try {
+    resetConversation(botName)
+    return true
+  } catch (err: any) {
+    log(`[${botName}] Could not start a new conversation: ${err.message}`)
+    return false
+  } finally {
+    try { rmSync(join(runDirFor(botName), 'new'), { force: true }) } catch {}
+  }
+}
+
+const newRequestExists = (botName: string) => existsSync(join(runDirFor(botName), 'new'))
+
+const switchDirFor = (botName: string) => join(runDirFor(botName), 'switch')
+
+const warnedSwitchDirs = new Set<string>()
+
+/**
+ * Whether run/<bot>/switch/ can be used: a real directory (lstat, so a link does not
+ * count), or absent. Anything else is never read or emptied; that is logged once.
+ */
+function switchDirUsable(botName: string): boolean {
+  try {
+    const info = lstatSync(switchDirFor(botName))
+    if (info.isDirectory()) return true
+    if (!warnedSwitchDirs.has(botName)) {
+      warnedSwitchDirs.add(botName)
+      log(`[${botName}] switch is not a directory — ignoring it, so /project requests from a session do nothing`)
+    }
+    return false
+  } catch {
+    return true  // absent: nothing to read
+  }
+}
+
+/**
+ * What the requests in run/<bot>/switch/ ask for: the most recently modified file whose
+ * name is `default` or a configured project. A name that passes the name rule but is not
+ * configured is dropped and reported in `unknown`; any other name is dropped silently.
+ * Valid files stay until the request is honoured.
+ */
+function pendingSwitch(botName: string, config: BotConfig): { name: string | null; unknown: string[] } {
+  const none = { name: null, unknown: [] as string[] }
+  if (!switchDirUsable(botName)) return none
+  const dir = switchDirFor(botName)
+  let names: string[]
+  try { names = readdirSync(dir) } catch { return none }
+  const { projects } = parseProjects(config.projects)
+  let best: { name: string; at: number } | null = null
+  const unknown: string[] = []
+  for (const name of names) {
+    const configured = name === 'default' || (PROJECT_NAME_RE.test(name) && Object.hasOwn(projects, name))
+    if (!configured) {
+      if (PROJECT_NAME_RE.test(name)) unknown.push(name)
+      try { rmSync(join(dir, name), { recursive: true, force: true }) } catch {}
+      continue
+    }
+    const at = mtimeOf(join(dir, name)) ?? 0
+    if (!best || at > best.at || (at === best.at && name > best.name)) best = { name, at }
+  }
+  return { name: best?.name ?? null, unknown }
+}
+
+/** Empties the directory: a request is honoured once, also when the switch failed. */
+function clearSwitchRequests(botName: string) {
+  if (!switchDirUsable(botName)) return
+  const dir = switchDirFor(botName)
+  try {
+    for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true })
+  } catch {}
+}
+
+const anyRequestExists = (botName: string) => {
+  if (newRequestExists(botName)) return true
+  if (!switchDirUsable(botName)) return false
+  try { return readdirSync(switchDirFor(botName)).length > 0 } catch { return false }
+}
+
+/** What honourRequests did; a field is absent when nothing asked for it. */
+export interface Honoured {
+  unknown?: string[]  // Names asked for that are not configured
+  target?: string  // The project a request asked for
+  switched?: SwitchResult
+  reset?: boolean  // true: the conversation was reset; false: it could not be
+}
+
+/**
+ * Carries out the requests a session left in run/<bot>/: first a switch of
+ * project, then a new conversation, which applies to the project switched to.
+ * Both files are always removed. Synchronous from the first look to the last
+ * removal, so that nothing can honour the same request twice.
+ * Only for a bot with no live session and no launch in progress.
+ */
+function honourRequests(botName: string, config: BotConfig, forceNew = false): Honoured {
+  const out: Honoured = {}
+  const { name: asked, unknown } = pendingSwitch(botName, config)
+  if (unknown.length) out.unknown = unknown
+  try {
+    if (asked) { out.target = asked; out.switched = switchProject(botName, asked, config) }
+  } finally {
+    clearSwitchRequests(botName)
+  }
+  if (forceNew || newRequestExists(botName)) out.reset = honourNewRequest(botName)
+  return out
+}
+
+/** Tells the owner what honourRequests did. One message for a switch that also reset. */
+function announceHonoured(botName: string, state: BotState, honoured: Honoured, io: Pick<MonitorIO, 'notify'>) {
+  const { switched, reset } = honoured
+  const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
+  for (const name of honoured.unknown ?? []) {
+    notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(name), names } })
+  }
+  if (switched?.ok) refreshIdlePresence(botName, state)
+  if (switched?.ok) {
+    const where = resolveProject(botName, state.config)
+    notifyBot(botName, state, 'project_switched', io, {
+      urgent: true,
+      vars: { project: where.name, path: where.folder, conversation: nextConversationText(botName, state.config) },
+    })
+  } else if (switched) {
+    notifyBot(botName, state, 'project_failed', io, {
+      urgent: true,
+      vars: { project: honoured.target ?? '', reason: SWITCH_FAILED_REASONS[switched.reason], current: switched.current },
+    })
+  }
+  // The switch notice already says the next message starts a new conversation.
+  if (reset !== undefined && !(switched?.ok && reset)) notifyBot(botName, state, reset ? 'new_done' : 'new_failed', io, { urgent: true })
+}
+
 /**
  * Which conversation the next session picks up. Once a bot has a pin file,
  * --continue is never used again: it takes whatever conversation is newest in the
- * project folder. It remains for a bot that has not been pinned yet.
+ * project folder, which may be the one the owner just left. It remains for a bot
+ * that has not been pinned yet.
  */
 export function chooseResume(i: {
   pinFileExists: boolean
   pin: SessionPin | null
   transcriptExists: boolean
   projectHasSessions: boolean
+  reset?: boolean  // The pin file is a reset marker
+  sameFolder?: boolean  // The pin's folder is the one this launch runs in (default: yes)
+  expired?: boolean  // The conversation is older than the bot's limit
+  namedProject?: boolean  // A project other than the default: its folder holds conversations of the owner's own, so never --continue
 }): ResumeMode {
-  if (i.pinFileExists) {
-    return i.pin && i.transcriptExists ? { kind: 'pinned', sessionId: i.pin.sessionId } : { kind: 'fresh' }
-  }
-  return { kind: i.projectHasSessions ? 'continue' : 'fresh' }
+  if (!i.pinFileExists) return { kind: i.projectHasSessions && !i.namedProject ? 'continue' : 'fresh' }
+  if (i.reset) return { kind: 'fresh', why: 'reset' }
+  if (!i.pin || !i.transcriptExists) return { kind: 'fresh' }
+  if (i.sameFolder === false) return { kind: 'fresh', why: 'folder' }
+  if (i.expired) return { kind: 'fresh', why: 'expired' }
+  return { kind: 'pinned', sessionId: i.pin.sessionId }
 }
 
 /** The DM that woke a bot. */
@@ -1412,6 +1937,7 @@ export interface SpawnWrapperOptions {
   resume: ResumeMode
   settingsPath?: string
   wake?: boolean
+  createProject?: boolean  // Make the folder if it is missing (default). Never for a named project.
 }
 
 /**
@@ -1449,7 +1975,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
   // to a temp name and renamed so the lock monitor never reads a half-written file.
   const lock = sq(o.lockPath)
   lines.push(
-    `mkdir -p '${sq(o.project)}'`,
+    ...(o.createProject === false ? [] : [`mkdir -p '${sq(o.project)}'`]),
     `cd '${sq(o.project)}' || { echo '[sentinel] project dir unavailable, aborting' >&2; exit 1; }`,
     // The umask stays in the subshell, so claude's own files do not get it.
     `( umask 077; echo $$ > '${lock}.tmp' ) && mv '${lock}.tmp' '${lock}'`,
@@ -1513,7 +2039,7 @@ export function resolveClaudeBin(): string {
  * (Re)write a file only the owner can read, in one step. A `mode` option alone
  * only applies to new files.
  */
-function writePrivateFile(path: string, content: string, mode = 0o600) {
+function writePrivateFile(path: string, content: string | Buffer, mode = 0o600) {
   const temp = `${path}.tmp-${process.pid}`
   rmSync(temp, { force: true })
   writeFileSync(temp, content, { mode })
@@ -1525,7 +2051,7 @@ function writePrivateFile(path: string, content: string, mode = 0o600) {
  * Set up run/<bot>/ for a new session: drop what the last one left and write the
  * settings file. session.json, the pin, stays.
  */
-function prepareRunDir(botName: string, config: BotConfig) {
+function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?: string) {
   const runDir = runDirFor(botName)
   ensurePrivateDir(RUN_DIR)
   ensurePrivateDir(runDir)
@@ -1536,7 +2062,31 @@ function prepareRunDir(botName: string, config: BotConfig) {
   }
 
   const settingsPath = join(runDir, 'settings.json')
-  const settings = buildBotSettings({ sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel })
+  const plugins = validPlugins(config.plugins)
+  if (!plugins && config.plugins !== undefined && config.plugins !== null) {
+    log(`[${botName}] plugins: must be a list of names — not limiting plugins`)
+  }
+  const installedPlugins = plugins ? readInstalledPluginIds(installedPluginsPath) : null
+  if (plugins && !installedPlugins) log(`[${botName}] plugins: installed_plugins.json cannot be read — not limiting plugins`)
+  if (plugins && installedPlugins) {
+    for (const entry of resolvePlugins(plugins, installedPlugins).unmatched) log(`[${botName}] plugins: ${JSON.stringify(entry)} is not installed`)
+  }
+  // The names the hook and the approval script know: default, then what is configured.
+  const { projects, problems } = parseProjects(config.projects)
+  for (const problem of problems) log(`[${botName}] ${problem}`)
+  // A project whose folder is missing is not offered: the model would promise a switch that cannot happen.
+  const configured: string[] = []
+  for (const [name, folder] of Object.entries(projects)) {
+    if (isDirectory(folder)) configured.push(name)
+    else log(`[${botName}] project ${name}: its folder does not exist — not offered to the session`)
+  }
+  const listed = ['default', ...configured]
+  writePrivateFile(join(runDir, 'projects.txt'), listed.join('\n') + '\n')
+  if (switchDirUsable(botName)) ensurePrivateDir(join(runDir, 'switch'))
+  const settings = buildBotSettings({
+    sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
+    projectNames: configured.length ? listed : [],  // The hook prints a switch command for each name only when the bot has projects
+  })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
 }
@@ -1551,20 +2101,37 @@ export async function spawnSession(
   botName: string,
   config: BotConfig,
   wake?: WakeMessage,
+  options: { installedPluginsPath?: string } = {},  // Where to read the installed plugins from (tests)
 ): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
-  const project = config.project || poolConfig.default_project
   const permissionMode = normalizePermissionMode(config.permission_mode)
   if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
     log(`[${botName}] Unrecognised permission_mode ${JSON.stringify(config.permission_mode)} — using "manual"`)
   }
 
   try {
-    const { runDir, settingsPath } = prepareRunDir(botName, config)
+    // Requests a session left behind come first, whatever the files say: a switch
+    // decides the launch folder and a reset decides the conversation. If a reset
+    // cannot be done the launch is still fresh: the owner asked.
+    const honoured = honourRequests(botName, config)
+    const newFailed = honoured.reset === false
+    const current = settleProject(botName, config)
+    const project = current.folder
+    // A named project's folder holds the owner's own work: it is never created.
+    if (current.named && !isDirectory(project)) {
+      log(`[${botName}] Not launching in project ${current.name}: its folder does not exist`)
+      return null
+    }
+
+    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
-        : resume.kind === 'continue' ? '--continue (no pin yet)' : 'fresh'
-      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}`)
+        : resume.kind === 'continue' ? '--continue (no pin yet)'
+        : resume.why === 'reset' ? 'fresh (new conversation requested)'
+        : resume.why === 'folder' ? 'fresh (saved conversation belongs to another folder)'
+        : resume.why === 'expired' ? `fresh (conversation older than ${config.new_conversation_after_hours} h)`
+        : 'fresh'
+      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}${current.named ? ` · project ${current.name}` : ''}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
       // Written for every launch: the hook of a failed one may have consumed it.
@@ -1581,18 +2148,32 @@ export async function spawnSession(
         resume,
         settingsPath,
         wake: !!wake,
+        createProject: !current.named,
       }), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
 
     // See "Session resume detection" above for why --continue is conditional.
     const pin = readSessionPin(runDir)
-    const resume = chooseResume({
+    const resume = newFailed ? { kind: 'fresh', why: 'reset' } as ResumeMode : chooseResume({
       pinFileExists: existsSync(join(runDir, 'session.json')),
       pin,
       transcriptExists: !!pin && existsSync(pin.transcriptPath),
       projectHasSessions: hasResumableSession(project),
+      reset: isResetMarker(runDir),
+      sameFolder: sameFolder(pin?.cwd, project, current.named),
+      expired: !!pin && conversationExpired(mtimeOf(pin.transcriptPath) ?? Date.now(), config.new_conversation_after_hours),
+      namedProject: current.named,
     })
+    // The pin itself is not resumable now. Moving it aside is what makes the
+    // next launch fresh too, if this one dies before its session starts.
+    if (resume.kind === 'fresh' && resume.why === 'expired') {
+      try {
+        resetConversation(botName)
+      } catch (err: any) {
+        log(`[${botName}] Could not set the expired conversation aside: ${err.message}`)
+      }
+    }
 
     let launched = resume
     let pid = await launch(launched)
@@ -1626,10 +2207,26 @@ export function isOwnerDm(data: any, ownerId: string): boolean {
 }
 
 // ── Bot management ─────────────────────────────────────────────────────────────
+/** The idle presence: the folder name of the default project, the name of a named one. Read when applied, so a switch shows. */
+export function idleActivityFor(botName: string, config: BotConfig): string {
+  const where = resolveProject(botName, config)
+  const label = where.named ? where.name : where.folder.split('/').filter(Boolean).pop() || where.folder
+  return `Idle — ${label} — DM to start`
+}
+
+/** After a switch while idle, the presence follows. */
+function refreshIdlePresence(botName: string, state: BotState) {
+  if (state.status !== 'idle') return
+  try {
+    state.client?.user?.setPresence({
+      status: 'idle',
+      activities: [{ name: idleActivityFor(botName, state.config), type: ActivityType.Watching }],
+    })
+  } catch {}
+}
+
 function createClient(botName: string, config: BotConfig): Client {
-  const project = config.project || poolConfig.default_project
-  const projectName = project.split('/').pop() || project
-  const idleActivity = `Idle — ${projectName} — DM to start`
+  const idleActivity = idleActivityFor(botName, config)
 
   const client = new Client({
     intents: [
@@ -1648,7 +2245,7 @@ function createClient(botName: string, config: BotConfig): Client {
     if (bots.get(botName)?.status !== 'idle') return
     client.user?.setPresence({
       status: 'idle',
-      activities: [{ name: idleActivity, type: ActivityType.Watching }],
+      activities: [{ name: idleActivityFor(botName, bots.get(botName)?.config ?? config), type: ActivityType.Watching }],
     })
   }
 
@@ -1722,19 +2319,106 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
   return undefined
 }
 
+/**
+ * Commands an owner can send a bot that is asleep. A command is its first word,
+ * in any case, alone or followed by whitespace and more; `/newer` is not one.
+ * Anything else, other /words too, wakes the bot.
+ */
+const IDLE_COMMANDS = { '/new': 'new', '/sleep': 'sleep', '/project': 'project', '/projects': 'project' } as const
+
+export function parseIdleCommand(content: string): { name: 'new' | 'sleep' | 'project'; rest: string } | null {
+  const match = content.trim().match(/^(\/\S+)(?:\s+([\s\S]*))?$/)
+  const name = match && (IDLE_COMMANDS as Record<string, 'new' | 'sleep' | 'project'>)[match[1].toLowerCase()]
+  return name ? { name, rest: (match![2] ?? '').trim() } : null
+}
+
+/** resetConversation for an owner's command; false (and a log line) when the disk refuses. */
+function startNewConversation(botName: string): boolean {
+  try {
+    resetConversation(botName)
+    return true
+  } catch (err: any) {
+    log(`[${botName}] Could not start a new conversation: ${err.message}`)
+    return false
+  }
+}
+
+/** The owner's own text, as it may appear in a message or a log: at most 32 characters, letters, digits, - and _ only. */
+export function cleanProjectText(text: string): string {
+  return text.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '') || '?'
+}
+
+/** What the next message does about the conversation of the bot's current project, by the rule the launch uses. */
+export function nextConversationText(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string): string {
+  const now = resolveProject(botName, config, sentinelDir)
+  const state = conversationState(runDirFor(botName, sentinelDir), {
+    folder: now.folder, hours: config.new_conversation_after_hours, named: now.named,
+  })
+  const continues = state === 'pinned' || (state === 'none' && !now.named && hasResumableSession(now.folder, claudeDir))
+  return continues ? 'Your next message continues its conversation there.' : 'Your next message starts a new conversation there.'
+}
+
+const projectNames = (projects: Record<string, string>) => ['default', ...Object.keys(projects)]
+
+const SWITCH_FAILED_REASONS = {
+  folder: 'its folder does not exist',
+  files: 'its saved conversation files could not be updated',
+  unknown: 'it is not a configured project',
+} as const
+
 /** The owner DMed an idle bot: start its session and hand it the message. */
 export async function handleWake(botName: string, state: BotState, data: any, io: WakeIO, now = Date.now()) {
   if (state.status !== 'idle') return
 
   // Best-effort: a reply that fails changes nothing else.
-  const answer = async (key: string) => {
+  const answer = async (key: string, vars: Record<string, string> = {}) => {
     try {
       // state.config, not the config the client was created with: bots.json
       // may have been reloaded since.
-      await io.reply(data, renderMessage(key, { label: state.config.label }))
+      await io.reply(data, renderMessage(key, { label: state.config.label, ...vars }))
     } catch (err: any) {
       log(`[${botName}] Could not answer a DM: ${err.message}`)
     }
+  }
+
+  // These start no session, so they neither start the wake cooldown nor wait for it.
+  const command = parseIdleCommand(data.content ?? '')
+  if (command?.name === 'sleep') return answer('already_idle')
+  if (command?.name === 'new' && !command.rest) {
+    const reset = startNewConversation(botName)
+    publishStatus()
+    return answer(reset ? 'new_done' : 'new_failed')
+  }
+
+  // "/project": a list, a refusal or a switch answer at once; "/project <name> text" is a wake in that project.
+  let switchTo: string | null = null
+  let wakeText = command?.rest ?? ''
+  if (command?.name === 'project') {
+    const where = settleProject(botName, state.config)
+    const names = projectNames(where.projects).join(', ')
+    const [, wanted = '', after = ''] = command.rest.match(/^(\S*)\s*([\s\S]*)$/) ?? []
+    if (!wanted) {
+      return answer(Object.keys(where.projects).length ? 'project_list' : 'project_none', { project: where.name, path: where.folder, names })
+    }
+    const target = projectNames(where.projects).find(n => n === wanted.toLowerCase())
+    if (!target) return answer('project_unknown', { name: cleanProjectText(wanted), names })
+    if (after) {
+      switchTo = target
+      wakeText = after
+    } else {
+      const moved = switchProject(botName, target, state.config)
+      publishStatus()
+      refreshIdlePresence(botName, state)
+      if (!moved.ok) return answer('project_failed', { project: target, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
+      const here = resolveProject(botName, state.config)
+      return answer('project_switched', { project: here.name, path: here.folder, conversation: nextConversationText(botName, state.config) })
+    }
+  }
+
+  // A named project whose folder is gone is never launched, and that starts no cooldown.
+  if (!switchTo) {
+    const here = resolveProject(botName, state.config)
+    if (here.named && !isDirectory(here.folder)) return answer('project_missing', { project: here.name, path: here.folder })
   }
 
   if (state.lastWakeAt !== undefined && now - state.lastWakeAt < SPAWN_COOLDOWN_MS) {
@@ -1743,6 +2427,15 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     await answer('wake_cooldown')
     return
   }
+
+  // "/new text" is a wake with `text` on a new conversation. If the conversation
+  // cannot be replaced the owner is told, and nothing else happens: no wake, no cooldown.
+  if (command?.name === 'new' && !startNewConversation(botName)) return answer('new_failed')
+  if (switchTo) {
+    const moved = switchProject(botName, switchTo, state.config)
+    publishStatus()
+    if (!moved.ok) return answer('project_failed', { project: switchTo, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
+  }
   state.lastWakeAt = now
   state.cooldownAnswered = false
 
@@ -1750,7 +2443,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   publishStatus()
 
   try {
-    const wake = wakeFromPayload(data)
+    const wake = wakeFromPayload(command ? { ...data, content: wakeText } : data)
     await answer('wake_ack')
     log(`[${botName}] DM from ${wake.author} — spawning session`)
 
@@ -1817,6 +2510,7 @@ export function adoptSession(botName: string, state: BotState) {
 export interface ConnectDeps {
   createClient: (botName: string, config: BotConfig) => Client
   isRegistered: (botName: string, state: BotState) => boolean
+  notify?: (message: string, viaBot: BotConfig) => Promise<void>  // For what is found on connecting
 }
 
 const connectDeps: ConnectDeps = {
@@ -1837,6 +2531,17 @@ export async function connectBot(botName: string, state: BotState, deps: Connect
     log(`[${botName}] Active session detected — staying disconnected`)
     adoptSession(botName, state)
     return
+  }
+
+  // The configuration may have changed while the daemon was down.
+  const settled = settleProject(botName, state.config)
+  if (settled.removed) {
+    notifyBot(botName, state, 'project_removed', { notify: deps.notify ?? notifyOwner }, { urgent: true, vars: { project: settled.removed } })
+  }
+
+  // A /new or /project request left by a session that is gone: honoured now, never dropped.
+  if (anyRequestExists(botName)) {
+    announceHonoured(botName, state, honourRequests(botName, state.config), { notify: deps.notify ?? notifyOwner })
   }
 
   state.status = 'connecting'
@@ -1942,7 +2647,7 @@ function notifyBot(
   state: BotState,
   key: string,
   io: Pick<MonitorIO, 'notify'>,
-  { urgent = false, type = '' } = {},
+  { urgent = false, type = '', vars = {} }: { urgent?: boolean; type?: string; vars?: Record<string, string> } = {},
 ) {
   const now = Date.now()
   // The keys shared between failure types are throttled per type.
@@ -1954,9 +2659,10 @@ function notifyBot(
   const message = renderMessage(key, {
     label: state.config.label,
     bot: botName,
-    project: state.config.project || poolConfig.default_project,
+    project: resolveProject(botName, state.config).folder,
     model: state.config.model || "Claude Code's default",
     type,
+    ...vars,
   })
   io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
 }
@@ -2019,6 +2725,22 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   const during = (name: string) => {
     const at = mtimeOf(join(runDir, name))
     return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined
+  }
+
+  // A request for the project the bot is already in changes nothing: dropped, the session stays.
+  // So does one that cannot succeed: ending the session first would only lose it.
+  let switchRequested = false
+  const dropped: NonNullable<TickInput['dropped']> = []
+  const { name: asked, unknown } = pendingSwitch(botName, state.config)
+  for (const name of unknown) dropped.push({ name, why: 'unknown' })
+  if (asked) {
+    const target = asked === 'default' ? null : parseProjects(state.config.projects).projects[asked]
+    if (asked === readCurrentProject(botName)) clearSwitchRequests(botName)
+    else if (target && !isDirectory(target)) {
+      clearSwitchRequests(botName)
+      log(`[${botName}] Dropped a request to switch to ${asked}: its folder does not exist`)
+      dropped.push({ name: asked, why: 'folder' })
+    } else switchRequested = true
   }
 
   const readyAt = during('ready')
@@ -2088,6 +2810,10 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     stoppedAt,
     transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
+    // Any `new` file counts, whatever its age: a request is never lost.
+    newRequested: newRequestExists(botName),
+    switchRequested,
+    ...(dropped.length ? { dropped } : {}),
     failure,
     failureHandledAt: state.failureHandledAt ?? 0,
   }
@@ -2123,10 +2849,14 @@ async function reclaimBot(
   io: MonitorIO,
   notify?: string,
   failure?: { type: string; wakePending: boolean },  // Recorded, and not yet reported
+  newConversation = false,  // The session ended for /new
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
+  const honoured = honourRequests(botName, state.config, newConversation)
+  // The configuration may have changed during the session: an idle bot is always settled.
+  const settled = settleProject(botName, state.config)
   resetSessionState(state)
   state.status = 'idle'
   if (!io.isRegistered(botName, state)) return
@@ -2137,6 +2867,9 @@ async function reclaimBot(
   }
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
+  // Said once the bot is back: the next message is the first of a new conversation, or of another project.
+  announceHonoured(botName, state, honoured, io)
+  if (settled.removed) notifyBot(botName, state, 'project_removed', io, { urgent: true, vars: { project: settled.removed } })
 
   // Bounded retry: if reclaim keeps firing without ever transitioning to a
   // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
@@ -2200,6 +2933,18 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
     const input = gatherTick(botName, state, sighting)
+    for (const drop of input.dropped ?? []) {
+      const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
+      if (drop.why === 'folder') {
+        notifyBot(botName, state, 'project_failed', io, { urgent: true, vars: { project: drop.name, reason: SWITCH_FAILED_REASONS.folder, current: readCurrentProject(botName) } })
+      } else {
+        notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(drop.name), names } })
+      }
+    }
+    // A /new or /project request with no session to carry it: the bot is idle, so honour it.
+    if (state.status === 'idle' && !input.sessionActive && anyRequestExists(botName)) {
+      announceHonoured(botName, state, honourRequests(botName, state.config), io)
+    }
     const { transition, kill, notify } = decideTick(input)
 
     if (transition === 'handoff') {
@@ -2214,7 +2959,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       const { failure } = input
       const unreported = failure && failure.at > input.failureHandledAt && state.noticeSent?.failureAt !== failure.at
       if (unreported) state.failureHandledAt = failure.at
-      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined)
+      const newConversation = input.newRequested || !!state.newPending
+      await reclaimBot(botName, state, io, notify, unreported ? { type: failure.type, wakePending: hadWake } : undefined, newConversation)
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
@@ -2258,7 +3004,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || kill === 'switch' || notify) state.pendingWake = undefined
+        if (kill === 'new') state.newPending = true
         state.screenMisses = 0
         state.limitPrompt = undefined
         // Without its screen the PID may be anyone's by now: never signal it.
@@ -2348,6 +3095,72 @@ export function usableBots(entries: Record<string, unknown>): { bots: Record<str
   return { bots, problems }
 }
 
+/** What applying a registry does to the bots that are running. Tests replace it. */
+export interface RegistryIO {
+  stopMonitor: (state: BotState) => void
+  disconnect: (botName: string, state: BotState) => Promise<void>
+  connectAndMonitor: (botName: string, state: BotState) => Promise<void>
+  removed?: (botName: string, state: BotState, project: string) => void  // An idle bot was moved back to default
+}
+
+const registryIO: RegistryIO = {
+  stopMonitor: stopLockMonitor,
+  disconnect: disconnectBot,
+  connectAndMonitor: (botName, state) => connectAndMonitor(botName, state),
+  removed: (botName, state, project) => notifyBot(botName, state, 'project_removed', { notify: notifyOwner }, { urgent: true, vars: { project } }),
+}
+
+/**
+ * Bring the running bots in line with a registry: drop the ones that are gone,
+ * connect the new ones, and give the rest their new settings. A bot that keeps
+ * its token keeps its connection and takes the new config, which is what its
+ * next launch reads.
+ */
+export async function applyRegistry(
+  registry: Record<string, BotConfig>,
+  running: Map<string, BotState>,
+  io: RegistryIO = registryIO,
+) {
+  for (const [name, state] of running) {
+    if (!(name in registry)) {
+      log(`[${name}] Removed from registry — disconnecting`)
+      io.stopMonitor(state)
+      await io.disconnect(name, state)
+      running.delete(name)
+    }
+  }
+
+  for (const [name, config] of Object.entries(registry)) {
+    const existing = running.get(name)
+    if (!existing) {
+      const state = newBotState(config)
+      running.set(name, state)
+      await io.connectAndMonitor(name, state)
+    } else if (existing.config.token !== config.token) {
+      // Settled before the first await: nothing can look at the bot in between.
+      existing.config = config
+      settleIdle(name, existing, io)
+      log(`[${name}] Token changed — reconnecting`)
+      io.stopMonitor(existing)
+      await io.disconnect(name, existing)
+      await io.connectAndMonitor(name, existing)
+    } else {
+      existing.config = config
+      settleIdle(name, existing, io)
+    }
+  }
+}
+
+/**
+ * A project taken out of the configuration: the bot goes back to its own, unless a
+ * session is running or starting, whose files these are. Said once to the owner.
+ */
+function settleIdle(botName: string, state: BotState, io: Pick<RegistryIO, 'removed'>) {
+  if (state.status === 'active' || state.status === 'spawning') return
+  const settled = settleProject(botName, state.config)
+  if (settled.removed) io.removed?.(botName, state, settled.removed)
+}
+
 async function syncBots() {
   const loaded = loadBots()
   if (!loaded) {
@@ -2360,6 +3173,9 @@ async function syncBots() {
   // built from it.
   const { bots: registry, problems } = usableBots(loaded.bots)
   for (const problem of problems) log(problem)
+  for (const [name, bot] of Object.entries(registry)) {
+    for (const problem of parseProjects(bot.projects).problems) log(`[${name}] ${problem}`)
+  }
   poolConfig = config
   if (poolConfig.owner_id_malformed) log('owner_id must be a quoted string in bots.json — DMs are ignored until it is')
   else if (!poolConfig.owner_id) log('owner_id is not set in bots.json — DMs are ignored until it is')
@@ -2369,38 +3185,8 @@ async function syncBots() {
   try {
     if (statSync(BOTS_FILE).mode & 0o077) chmodSync(BOTS_FILE, 0o600)
   } catch {}
-  const registryNames = new Set(Object.keys(registry))
-
-  for (const [name, state] of bots) {
-    if (!registryNames.has(name)) {
-      log(`[${name}] Removed from registry — disconnecting`)
-      stopLockMonitor(state)
-      await disconnectBot(name, state)
-      bots.delete(name)
-    }
-  }
-
   provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id)
-
-  for (const [name, config] of Object.entries(registry)) {
-    const existing = bots.get(name)
-
-    if (existing) {
-      if (existing.config.token !== config.token) {
-        log(`[${name}] Token changed — reconnecting`)
-        stopLockMonitor(existing)
-        await disconnectBot(name, existing)
-        existing.config = config
-        await connectAndMonitor(name, existing)
-      } else {
-        existing.config = config
-      }
-    } else {
-      const state = newBotState(config)
-      bots.set(name, state)
-      await connectAndMonitor(name, state)
-    }
-  }
+  await applyRegistry(registry, bots)
   publishStatus()
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "discord-sentinel",
   "description": "Run Claude Code sessions from Discord DMs: a daemon keeps your bots online and starts a session when you message one, with per-bot project, personality and permission mode",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": {
     "name": "Javier Vallejo"
   },

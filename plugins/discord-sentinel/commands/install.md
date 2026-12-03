@@ -1,6 +1,6 @@
 ---
 name: install
-description: Set up the Discord Sentinel daemon and its service, and optionally install the remember plugin for bot memory
+description: Set up the Discord Sentinel daemon and its service, and install the remember plugin for bot memory
 ---
 
 # Discord Sentinel — Setup Wizard
@@ -23,28 +23,29 @@ If any are missing, tell the user how to install them and stop.
 
 Check if the discord channel plugin is installed:
 ```bash
-claude plugins list 2>/dev/null | grep -q 'discord@claude-plugins-official' && echo "installed" || echo "missing"
+claude plugin list 2>/dev/null | grep -q 'discord@claude-plugins-official' && echo "installed" || echo "missing"
 ```
 
 If NOT installed, install it — **this plugin is required** for bots to send and receive Discord messages:
 ```bash
-claude plugins install discord@claude-plugins-official
+claude plugin install discord@claude-plugins-official
 ```
 
 The install script (Step 3) will also do this automatically, but surfacing it here makes the dependency explicit.
 
-### Remember plugin (optional)
+### Remember plugin (required)
 
 Check if the remember plugin is installed:
 ```bash
-ls ~/.claude/plugins/cache/*/remember 2>/dev/null
+claude plugin list 2>/dev/null | grep -q 'remember@claude-plugins-official' && echo "installed" || echo "missing"
 ```
 
-If NOT installed, ask the user:
-> "The **remember** plugin gives your bots persistent memory across sessions — they'll accumulate context and remember past conversations. Want me to install it? (Recommended)"
+If it is missing, say in one sentence what it does (it lets a bot keep what matters between conversations and become more personal over time), then install it:
+```bash
+claude plugin install remember@claude-plugins-official
+```
 
-If yes: `claude plugins install remember@claude-plugins-official`
-If no: proceed without it. Bots will still get personality but won't accumulate memory.
+It is required, so do not ask whether to install it. If the user refuses, continue, and tell them that `/doctor` reports the missing plugin as a failure and that bots keep no memory without it.
 
 ## Step 3: Install the daemon
 

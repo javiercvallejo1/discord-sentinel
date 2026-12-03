@@ -78,29 +78,80 @@ input_string() {
 TOOL_NAME=$(input_string '.tool_name') || block "the hook input is not valid"
 [ -n "$TOOL_NAME" ] || block "the hook input is not valid"
 
-# ── The bot's own sleep command ─────────────────────────────────────────────
-# bot-hook.sh tells the model to run exactly one command to go to sleep. Its path
-# and bot name may contain a keyword below, so that exact string is exempt.
+# ── The bot's own control commands ──────────────────────────────────────────
+# bot-hook.sh tells the model to run exactly one command to go to sleep and one to
+# start a new conversation. Their paths and the bot name may contain a keyword
+# below, so those exact strings are exempt. Never a pattern.
 
 # $1 as one single-quoted shell word. Keep identical to bot-hook.sh.
 shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# True only if $1, without surrounding whitespace, is this bot's sleep command.
-is_own_sleep_command() {
+# True when $2 is a line of the file $1, a name that is allowed to become a command,
+# and the file is one this script can trust to say so. The daemon writes the file,
+# but its content is treated as hostile: only an ordinary readable file, of a size
+# that holds no cut name and with no NUL byte, and only an exact whole line.
+is_listed_project() {
+  local LC_ALL=C
+  local list="$1" name="$2" bytes
+  local re='^[a-z0-9][a-z0-9_-]{0,31}$'
+  [[ "$name" =~ $re ]] || return 1
+  [ -f "$list" ] && [ -r "$list" ] || return 1
+  bytes="$(wc -c <"$list" 2>/dev/null)" || return 1
+  [ "$((bytes))" -le 65536 ] || return 1
+  [ "$(tr -d '\0' <"$list" 2>/dev/null | wc -c)" -eq "$((bytes))" ] || return 1
+  grep -qxF -- "$name" "$list" 2>/dev/null
+}
+
+# True only if $1, without surrounding whitespace, is one of this bot's control
+# commands: touch '<sentinel dir>/run/<bot>/sleep' or '.../new', or
+# '.../switch/<name>' for a project the bot lists in run/<bot>/projects.txt.
+is_own_control_command() {
   local LC_ALL=C
   local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
-  local dir expected command="$1"
+  local dir expected word command="$1"
   [[ "$bot" =~ $name_re ]] || return 1
   dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
   [ -n "$dir" ] || return 1
+  # Trimming a very long string is slow, and it cannot be one of these anyway.
+  # sleep is the longest of the words.
   expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
-  # Trimming a very long string is slow, and it cannot be this command anyway.
   [ ${#command} -le $((${#expected} + 256)) ] || return 1
-  command="${command#"${command%%[![:space:]]*}"}"
-  command="${command%"${command##*[![:space:]]}"}"
-  [ "$command" = "$expected" ]
+  # Only what the shell skips: space, tab and newline. \r, \f and \v are part of a
+  # word for bash, so a command that has one is a different command.
+  while :; do
+    case "$command" in
+      ' '* | $'\t'* | $'\n'*) command="${command#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$command" in
+      *' ' | *$'\t' | *$'\n') command="${command%?}" ;;
+      *) break ;;
+    esac
+  done
+  for word in sleep new; do
+    expected="touch $(shell_quote "${dir}/run/${bot}/${word}")"
+    if [ "$command" = "$expected" ]; then
+      return 0
+    fi
+  done
+
+  # The command has to be the prefix a switch command has for this bot, then a
+  # name, then the closing quote: cut that apart, and rebuild it to compare.
+  local probe prefix name
+  probe="touch $(shell_quote "${dir}/run/${bot}/switch/x")"
+  prefix="${probe%"x'"}"
+  case "$command" in
+    "$prefix"*"'") ;;
+    *) return 1 ;;
+  esac
+  name="${command#"$prefix"}"
+  name="${name%"'"}"
+  is_listed_project "${dir}/run/${bot}/projects.txt" "$name" || return 1
+  [ "$command" = "${prefix}${name}'" ]
 }
 
 # ── Define which tools need approval ────────────────────────────────────────
@@ -116,7 +167,7 @@ FILE=""
 case "$TOOL_NAME" in
   Bash)
     CMD=$(input_string '.tool_input.command') || block "the Bash command could not be read"
-    if is_own_sleep_command "$CMD"; then
+    if is_own_control_command "$CMD"; then
       allow
     fi
     shopt -s nocasematch

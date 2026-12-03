@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] - 2026-12-03
+
+Updating from 2.0 needs nothing in `bots.json`: `/update`, and every key below is optional.
+
+### Added
+
+- **`/new`**, sent to a bot, starts a new conversation. A sleeping bot answers at once and stays asleep; `/new some text` starts the new conversation with that text. An awake bot replies with a line, ends the session, and tells you when its next message will start a new conversation (with extra text it asks you to send the text again). Only the command does this, not a request in words. The previous conversation is kept on disk and the bot's memory files are untouched.
+- **`/project`** (or `/projects`), sent to a bot, lists its projects and switches between them; see `projects` below. `/project docs` switches (a sleeping bot at once, an awake one by ending its session and telling you when it is back); `/project docs some text` switches and wakes the bot in that project with that text.
+- **`/sleep`** sent to a bot that is already asleep is answered ("already asleep") instead of starting a session just to end it.
+- **`projects`** per bot: more project folders the bot can switch between, one at a time, each with its own conversation. A project's first conversation always starts new and never picks up conversations you had in that folder yourself. `default` is the bot's own `project`.
+- **`new_conversation_after_hours`** per bot (a number; text such as `"8"` is ignored): a wake starts a new conversation when the saved one was last written more than that many hours ago. A long-lived conversation grows with every wake, and this keeps it from doing so for ever.
+- **`plugins`** per bot: the plugins a bot's sessions keep, besides the Discord channel plugin and `remember`, which are always kept. Absent keeps every plugin, as in 2.0; `[]` keeps only those two. A plugin left out does not load in that bot's sessions, so its hooks do not run there. Matching is exact and case sensitive. `remember` stores memory per folder, and git worktrees of one repository share that repository's memory. So each project of a bot has its own memory unless two projects are worktrees of the same repository, and bots that share a folder (or worktrees of one repository) share one.
+- `/configure` sets `plugins` (offering the installed plugins), `new_conversation_after_hours` and `projects`. `/bots` shows each bot's current project, conversation state (whether the next message resumes the saved conversation or starts a new one) and kept plugins. `/doctor` checks `plugins`, `projects`, `new_conversation_after_hours` and `memory` (the `remember` plugin), and warns about entries that are not valid, match nothing or whose folder is missing.
+
+### Changed
+
+- `remember` is required: it is what lets a bot keep what matters between conversations. `/install` installs it, `/doctor` fails without it (or with it turned off), and a `plugins` list cannot drop it.
+- A saved conversation is resumed only if it was made in the folder the bot works in. After you change a bot's `project`, its next message starts a new conversation, and the old one stays on disk. Conversations saved by 2.0 carry no folder and keep resuming.
+- Nothing fails silently. If a new conversation cannot be started, the bot says so. If a switch of project cannot be done, the bot says so and stays where it was; an awake bot keeps its session. If the folder of the project a bot works in is gone, a message to the sleeping bot is answered with a notice and the bot stays asleep. If that project is removed from `projects`, the bot goes back to its main folder and says so; its conversation there is kept, and you get back to it by adding the project again and sending `/project <name>`.
+- A `/new` or `/project` request made in a session is never lost, even if the daemon restarts before it is carried out.
+- A project whose folder does not exist is not offered to an awake bot until the folder exists at its next session.
+- `/doctor` reads the marker left by `/new` as healthy: a new conversation starts on the next message.
+
 ## [2.0.0] - 2026-12-01
 
 Upgrading from 1.x? Read [Upgrading from 1.x](README.md#upgrading-from-1x).

@@ -12,6 +12,8 @@ function frontmatter(markdown: string): string {
   return markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
 }
 
+const { renderMessage } = await import('./sentinel/sentinel.ts')
+
 describe('plugin manifests', () => {
   test('no command uses the ignored allowed_tools key', () => {
     const files = readdirSync(COMMANDS_DIR).filter(f => f.endsWith('.md'))
@@ -92,6 +94,7 @@ describe('plugin manifests', () => {
     const keys = [
       'token', 'label', 'project', 'model', 'effort', 'permission_mode',
       'idle_timeout_minutes', 'timeout_hours', 'approval_channel', 'auto_recover_rate_limit',
+      'plugins', 'new_conversation_after_hours', 'projects',
     ]
     expect(keys.filter(key => !readme.includes(`\`${key}\``))).toEqual([])
   })
@@ -100,6 +103,196 @@ describe('plugin manifests', () => {
     const { version } = readJson(join(PLUGIN_ROOT, 'package.json'))
     const changelog = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8')
     expect(changelog.split('\n').some(line => line.startsWith(`## [${version}]`))).toBe(true)
+  })
+
+  test('the newest CHANGELOG.md entry is the current version', () => {
+    const { version } = readJson(join(PLUGIN_ROOT, 'package.json'))
+    const changelog = readFileSync(join(REPO_ROOT, 'CHANGELOG.md'), 'utf8')
+    const first = changelog.split('\n').find(line => line.startsWith('## ['))
+    expect(first?.startsWith(`## [${version}]`)).toBe(true)
+  })
+
+  test('the README documents the commands you can send a bot', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
+    expect(section).toBeDefined()
+    expect(['/sleep', '/new', '/project'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
+  })
+
+  test('the README has a section on limiting a bot\'s plugins', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const section = readme.split(/^## /m).find(s => s.startsWith('Limiting a bot\'s plugins'))
+    expect(section).toBeDefined()
+    for (const needle of ['remember', 'Discord', '[]']) expect(section).toContain(needle)
+  })
+
+  // `remember` is required: what gives a bot its memory between conversations.
+  describe('the remember plugin is documented as required', () => {
+    const text = (path: string) => readFileSync(join(PLUGIN_ROOT, path), 'utf8')
+    const id = 'remember@claude-plugins-official'
+
+    test('/install installs it instead of asking', () => {
+      const install = text('commands/install.md')
+      expect(install).toContain(`claude plugin install ${id}`)
+      expect(install).not.toMatch(/optional/i)
+      expect(install).not.toContain('Want me to install it')
+    })
+
+    test('/configure never offers it as a choice', () => {
+      expect(text('commands/configure.md')).toMatch(/Discord channel plugin and `remember` are always kept/)
+    })
+
+    test('/doctor describes the memory check and no longer the not-kept note', () => {
+      const doctor = text('commands/doctor.md')
+      expect(doctor).toMatch(/^\| `memory` \|/m)
+      expect(doctor).not.toContain('not kept')
+      expect(doctor).not.toContain('left out')
+    })
+
+    test('both READMEs list it as required, and the plugins section explains per-folder memory', () => {
+      const root = text('../../README.md')
+      expect(root).not.toContain('Leaving out `remember`')
+      expect(root).toContain('| `[]` | Only the Discord channel plugin and `remember`. |')
+      expect(root).toContain('context7')
+      expect(root).not.toContain('["remember"')
+      expect(text('README.md')).toContain('remember')
+    })
+
+    // doctor.md follows the doctor script: the commands and the wording it quotes come from it.
+    describe('doctor.md matches doctor.sh', () => {
+      const script = text('scripts/doctor.sh')
+      const row = (id: string) => text('commands/doctor.md').split('\n').find(line => line.startsWith(`| \`${id}\` |`)) ?? ''
+
+      test('the memory row has the three levels, both fix commands and the settings file', () => {
+        const messages = [...script.matchAll(/report (PASS|WARN|FAIL) memory "([^"]*)"/g)].map(m => ({ level: m[1], text: m[2] }))
+        expect(messages.map(m => m.level).sort()).toEqual(['FAIL', 'FAIL', 'PASS', 'WARN'])
+        const memory = row('memory')
+        expect(memory).not.toBe('')
+        for (const level of ['PASS', 'WARN', 'FAIL']) expect(memory).toContain(`\`${level}\``)
+        const commands = messages.flatMap(m => m.text.match(/claude plugin (?:install|enable) \S+/g) ?? [])
+        expect(commands.length).toBe(2)
+        for (const command of commands) expect(memory).toContain(`\`${command}\``)
+        expect(memory).toContain('~/.claude/settings.json')
+      })
+
+      test('the plugins row uses the wording the script prints', () => {
+        const plugins = row('plugins')
+        for (const fragment of ['not a list of names', 'cannot be read', 'matches no installed plugin', 'keeps']) {
+          expect(script).toContain(fragment)
+        }
+        for (const fragment of ['not a list of names', 'cannot be read', 'keeps', 'matches no installed plugin']) {
+          expect(plugins).toContain(fragment)
+        }
+      })
+
+      test('neither the script nor the docs say memory capture is off', () => {
+        expect(script).not.toContain('memory capture is off')
+        expect(text('commands/doctor.md')).not.toContain('memory capture is off')
+        expect(text('../../README.md')).not.toContain('memory capture is off')
+      })
+    })
+
+    test('/update installs it when the doctor reports the memory failure', () => {
+      const update = text('commands/update.md')
+      expect(update).toMatch(/`memory`[^\n]*FAIL|FAIL[^\n]*`memory`/)
+      expect(update).toContain(`claude plugin install ${id}`)
+      expect(update).toContain('Remember plugin')
+      expect(update).not.toMatch(/block/i)
+    })
+
+    test('the README upgrade notes mention the memory failure and the install command', () => {
+      const root = text('../../README.md')
+      const section = root.split(/^## /m).find(s => s.startsWith('Upgrading from 2.0'))
+      expect(section).toBeDefined()
+      for (const needle of ['memory', `claude plugin install ${id}`]) expect(section).toContain(needle)
+    })
+
+    test('the docs spell the install command one way', () => {
+      const files = ['../../README.md', 'README.md', '../../CHANGELOG.md', ...readdirSync(COMMANDS_DIR).map(f => `commands/${f}`)]
+      expect(files.filter(f => /claude plugins (install|list)/.test(text(f)))).toEqual([])
+    })
+
+    // remember stores memory per folder, except that git worktrees of a repository share it.
+    test('the per-folder memory sentence names the worktree exception', () => {
+      for (const path of ['../../README.md', '../../CHANGELOG.md']) {
+        const doc = text(path)
+        expect(doc).toContain('`remember` stores memory per folder')
+        expect(doc).toContain("git worktrees of one repository share that repository's memory")
+        expect(doc).toContain('unless two projects are worktrees of the same repository')
+        expect(doc).not.toContain('Memory is stored per folder, so each project of a bot has its own')
+      }
+    })
+
+    test('the changelog says it is required', () => {
+      const changelog = text('../../CHANGELOG.md').split('## [2.0.0]')[0]
+      expect(changelog).toMatch(/`remember`[^\n]*required|required[^\n]*`remember`/)
+      expect(changelog).not.toContain('Leaving out `remember`')
+      expect(changelog).not.toContain('`[]` keeps only Discord')
+    })
+  })
+
+  test('/configure offers the plugins and the conversation setting, from doctor --status', () => {
+    const configure = readFileSync(join(COMMANDS_DIR, 'configure.md'), 'utf8')
+    for (const needle of ['plugins', 'new_conversation_after_hours', 'installed_plugins', 'projects', 'current_project']) {
+      expect(configure).toContain(needle)
+    }
+  })
+
+  test('/bots shows the conversation state and the kept plugins', () => {
+    const bots = readFileSync(join(COMMANDS_DIR, 'bots.md'), 'utf8')
+    for (const needle of ['conversation', 'plugins', 'current_project']) expect(bots).toContain(needle)
+  })
+
+  // The plugin list comes from `doctor --status`; only /update reads that file, for installPath.
+  // The replies are quoted from the daemon, so that a change there shows up here.
+  test('the README quotes the /new and /sleep replies as the daemon sends them', async () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    for (const key of ['new_done', 'already_idle', 'new_failed']) {
+      expect(readme).toContain(renderMessage(key, { label: 'Agent 1' }))
+    }
+  })
+
+  test('/doctor lists the plugins, conversation and projects checks', () => {
+    const doctor = readFileSync(join(COMMANDS_DIR, 'doctor.md'), 'utf8')
+    for (const id of ['plugins', 'conversation', 'projects']) expect(doctor).toMatch(new RegExp(`^\\| \`${id}\` \\|`, 'm'))
+  })
+
+  test('the README has a section on several projects for one bot', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const section = readme.split(/^## /m).find(s => s.startsWith('One bot, several projects'))
+    expect(section).toBeDefined()
+    for (const needle of ['projects', '/project', 'default', 'one bot per project']) expect(section).toContain(needle)
+  })
+
+  test('the README quotes the /project replies as the daemon sends them', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const base = { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs', current: 'default' }
+    const replies = [
+      renderMessage('project_switched', { ...base, conversation: 'Your next message continues its conversation there.' }),
+      renderMessage('project_switched', { ...base, conversation: 'Your next message starts a new conversation there.' }),
+      renderMessage('project_list', { ...base, names: 'default, docs, api' }),
+      renderMessage('project_unknown', { ...base, name: 'docz', names: 'default, docs, api' }),
+      renderMessage('project_none', { ...base, path: '/home/me/code/app' }),
+      renderMessage('project_failed', { ...base, reason: 'its folder does not exist' }),
+    ]
+    expect(replies.filter(reply => !readme.includes(reply))).toEqual([])
+  })
+
+  test('the README quotes the project_removed reply as the daemon sends it', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    expect(readme).toContain(renderMessage('project_removed', { label: 'Agent 1', project: 'docs' }))
+  })
+
+  test('the README quotes the project_missing reply as the daemon sends it', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const reply = renderMessage('project_missing', { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs' })
+    expect(readme).toContain(reply)
+  })
+
+  test('/configure and /bots never read the plugins file', () => {
+    for (const name of ['configure.md', 'bots.md']) {
+      expect(readFileSync(join(COMMANDS_DIR, name), 'utf8')).not.toContain('installed_plugins.json')
+    }
   })
 
   test('plugin.json and package.json carry the same version', () => {

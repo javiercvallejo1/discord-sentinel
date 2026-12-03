@@ -2066,7 +2066,8 @@ function replyLines(r: ReplyContext | 'unavailable'): string[] {
     `in reply to: message ${r.messageId} from ${r.author}${r.fromBot ? ' (you, this bot)' : ''} sent ${r.ts}`,
     ...(r.attachmentCount > 0 ? [`replied-to attachments: ${r.attachmentCount} (use download_attachment with this chat_id and that message id)`] : []),
     'replied-to message:',
-    content || '(no text)',
+    // Quoted material: no line of it may pass for one of the lines around it.
+    ...(content || '(no text)').split('\n').map(line => `> ${line}`),
     '=== END OF REPLIED-TO MESSAGE ===',
   ]
 }

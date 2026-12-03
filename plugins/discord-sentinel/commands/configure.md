@@ -34,7 +34,7 @@ Ask what they want to change:
    - `effort`: passed to `claude --effort` (`low`, `medium`, `high`, `xhigh`, `max`); omit to inherit.
    - `permission_mode`: `bypass` (default) runs without permission prompts, while `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan` run in that Claude Code permission mode, with prompts sent to the owner's DM as Allow / Deny buttons by the Discord channel plugin (needs Claude Code 2.1.234 or later).
    - `idle_timeout_minutes`: ends the session after that many minutes with no activity, and the next DM resumes the same conversation; 0 or absent disables it.
-   - `plugins`: the plugins the bot's sessions keep, besides the Discord channel plugin; omit it for every plugin, `[]` for only Discord. See "Limit a bot's plugins" below.
+   - `plugins`: the plugins the bot's sessions keep, besides the Discord channel plugin and `remember`, which are always kept; omit it for every plugin, `[]` for only those two. See "Limit a bot's plugins" below.
    - `new_conversation_after_hours`: a number; a wake starts a new conversation when the saved one was last written more than that many hours ago; omit it to never do so (text such as "8" is ignored). A long-lived conversation grows with every wake, so this keeps costs down; the previous conversation stays on disk.
 
    `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project`, `approval_channel`, `plugins` and `new_conversation_after_hours`) apply from the bot's next session. No daemon restart is needed.
@@ -68,10 +68,10 @@ cd ~/.claude/discord-sentinel
 Use the `installed_plugins` array (sorted plugin ids) of the `doctor --status` output you already have, and never read the plugins file or `bots.json` yourself. Ask which of these the bot should have:
 
 - **Every plugin**: remove the `plugins` key (the "Remove a key" template).
-- **Only Discord**: set `plugins` to `[]`.
-- **A list**: show the installed ids and let the user pick. An entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Only pass entries made of letters, digits, `.`, `_`, `-` and `@` to the shell, each in single quotes; refuse anything else.
+- **Only the always-kept plugins**: set `plugins` to `[]`.
+- **A list**: show the installed ids and let the user pick; do not offer `discord@claude-plugins-official` or `remember@claude-plugins-official`, which are always kept. An entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Only pass entries made of letters, digits, `.`, `_`, `-` and `@` to the shell, each in single quotes; refuse anything else.
 
-Tell the user, before writing: the Discord channel plugin is always kept; plugins left out do not load in that bot's sessions, so their hooks stop running there (nothing is uninstalled and their own sessions are unaffected); and if `remember` is installed but left out, memory capture is off for that bot. It applies from the bot's next session. If `installed_plugins` is empty, the plugin list could not be read or nothing is installed: a `plugins` setting has no effect until it can (an entry that matches nothing is ignored, and `/doctor` warns about it).
+Tell the user, before writing: the Discord channel plugin and `remember` are always kept, whatever the list says; plugins left out do not load in that bot's sessions, so their hooks stop running there (nothing is uninstalled and their own sessions are unaffected). It applies from the bot's next session. If `installed_plugins` is empty, the plugin list could not be read or nothing is installed: a `plugins` setting has no effect until it can (an entry that matches nothing is ignored, and `/doctor` warns about it).
 
 For `new_conversation_after_hours`, ask for a number of hours above 0 (digits and at most one decimal point; pass it with `--argjson` as in the "Set a number" template), or remove the key to turn it off.
 

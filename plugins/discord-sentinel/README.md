@@ -7,7 +7,7 @@ claude plugin marketplace add javiercvallejo1/discord-sentinel
 claude plugin install discord-sentinel
 ```
 
-Then run `/install` and `/add-bot` inside Claude Code.
+Then run `/install` and `/add-bot` inside Claude Code. `/install` also installs the required `remember` plugin, which is what lets a bot keep what matters between conversations.
 
 > By default a bot runs with `--dangerously-skip-permissions`. Read "Permissions and security" in the full documentation before adding one.
 

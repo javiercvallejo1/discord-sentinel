@@ -62,7 +62,7 @@ Then, inside a Claude Code session:
 /install
 ```
 
-The wizard checks prerequisites, installs the daemon to `~/.claude/discord-sentinel/`, registers it as a service (launchd on macOS, a systemd user unit on Linux), installs the official Discord channel plugin, and asks for your Discord user ID and a default project folder. It also offers the [remember](https://github.com/Digital-Process-Tools/claude-remember) plugin, which gives bots memory across sessions.
+The wizard checks prerequisites, installs the daemon to `~/.claude/discord-sentinel/`, registers it as a service (launchd on macOS, a systemd user unit on Linux), installs the official Discord channel plugin, and asks for your Discord user ID and a default project folder. It also installs the required [remember](https://github.com/Digital-Process-Tools/claude-remember) plugin, which is what lets bots keep what matters between conversations; `/doctor` fails without it.
 
 To find your user ID: in Discord, enable **User Settings** > **Advanced** > **Developer Mode**, then right-click your own name and choose **Copy User ID**.
 
@@ -125,7 +125,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `timeout_hours` | number | `0` (off) | Ends the session this many hours after it started, busy or not. |
 | `approval_channel` | string | unset (off) | ID of your DM channel with the bot; turns on the [approval hook](#approval-hook). |
 | `auto_recover_rate_limit` | boolean | `true` | Ends a session stuck on the usage-limit prompt and tells you. See the limit below. |
-| `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin. `[]` keeps only Discord. A value that is not a list of text entries is ignored. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
+| `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin and `remember`. `[]` keeps only those two. A value that is not a list of text entries is ignored. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
 | `projects` | object (name to absolute folder) | absent | More project folders the bot can switch between with `/project`, each with its own conversation. Names are lowercase letters, digits, `-` and `_` (up to 32, starting with a letter or digit); `default` is reserved for the bot's own `project`. See [One bot, several projects](#one-bot-several-projects). |
 | `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago. Text such as `"8"` is ignored. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
 
@@ -177,16 +177,16 @@ By default a bot's session loads every plugin you have installed, with their hoo
 | `plugins` | Plugins the bot's sessions keep |
 |---|---|
 | absent | Every plugin, as before. |
-| `[]` | Only the Discord channel plugin. |
-| `["remember"]` | Discord, and every installed plugin named `remember`. |
-| `["remember@claude-plugins-official"]` | Discord, and exactly that plugin. |
+| `[]` | Only the Discord channel plugin and `remember`. |
+| `["context7"]` | Discord, `remember`, and every installed plugin named `context7`. |
+| `["context7@claude-plugins-official"]` | Discord, `remember`, and exactly that plugin. |
 
-Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Matching is exact and case sensitive. The Discord channel plugin is always kept, whatever the list says. An entry that matches no installed plugin is ignored, and `/doctor` warns about it. If `plugins` is not a list whose entries are all text, the whole setting is ignored and the bot is not limited: the daemon logs it and `/doctor` warns. A plugin you install later is left out of that bot until you add it to the list.
+Each entry is a full id (`name@marketplace`) or a bare `name`, which matches every installed plugin with that name. Matching is exact and case sensitive. The Discord channel plugin and `remember` are always kept, whatever the list says: exactly `discord@claude-plugins-official` and `remember@claude-plugins-official`, so a plugin named `remember` from another marketplace is kept only when the list names it. An entry that matches no installed plugin is ignored, and `/doctor` warns about it. If `plugins` is not a list whose entries are all text, the whole setting is ignored and the bot is not limited: the daemon logs it and `/doctor` warns. A plugin you install later is left out of that bot until you add it to the list.
 
 What to know before you use it:
 
 - Plugins left out do not load in that bot's sessions, so **their hooks stop running there**. Nothing is uninstalled, and your own sessions are not affected.
-- **Leaving out `remember` turns off memory capture for that bot.** If the bot should keep its memory, keep the plugin in the list.
+- Discord and `remember` are always kept. Memory is stored per folder, so each project of a bot has its own memory, and bots that share a folder share one.
 - The change applies from the bot's next session, and `/configure` lists the installed plugins to choose from.
 - If the list of installed plugins cannot be read, the bot is not limited at all; the daemon logs it and `/doctor` warns.
 

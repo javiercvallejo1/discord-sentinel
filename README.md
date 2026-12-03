@@ -183,10 +183,10 @@ The previous conversation is kept on disk and the bot's memory files are untouch
 Use Discord's **Reply** on any earlier message in the DM, and the bot sees the message you replied to along with yours. It works whether the bot is asleep or awake, and however old that message is. The bot gets who wrote it, when, its text and how many attachments it had:
 
 ```
-in reply to: message <id> from <author> sent <time>
-replied-to attachments: <n> (use download_attachment with ... that message id)
+in reply to: message <messageId> from <author> sent <ts>
+replied-to attachments: <n> (use download_attachment with this chat_id and that message id)
 replied-to message:
-<text>
+<content>
 === END OF REPLIED-TO MESSAGE ===
 ```
 
@@ -195,7 +195,7 @@ replied-to message:
 - A message without text shows as `(no text)`, and text longer than 4000 characters is cut there.
 - If the message was deleted, the bot is told that you replied to an earlier message that is no longer available.
 
-For a sleeping bot this comes with the DM that wakes it. In a running session a hook asks Discord for the message, with the bot's own token. If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`.
+For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`.
 
 ## Limiting a bot's plugins
 

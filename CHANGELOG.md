@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [2.2.0] - Unreleased
 
-Updating from 2.1 needs nothing in `bots.json`: `/update`. Both features apply from a bot's next session; a session already running does not have them.
+Updating from 2.1 needs nothing in `bots.json`: `/update`.
 
 ### Added
 

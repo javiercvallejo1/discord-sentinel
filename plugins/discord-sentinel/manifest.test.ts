@@ -151,7 +151,6 @@ describe('plugin manifests', () => {
 
     test('both READMEs list it as required, and the plugins section explains per-folder memory', () => {
       const root = text('../../README.md')
-      expect(root).toMatch(/memory is stored per folder/i)
       expect(root).not.toContain('Leaving out `remember`')
       expect(root).toContain('| `[]` | Only the Discord channel plugin and `remember`. |')
       expect(root).toContain('context7')
@@ -211,6 +210,17 @@ describe('plugin manifests', () => {
     test('the docs spell the install command one way', () => {
       const files = ['../../README.md', 'README.md', '../../CHANGELOG.md', ...readdirSync(COMMANDS_DIR).map(f => `commands/${f}`)]
       expect(files.filter(f => /claude plugins (install|list)/.test(text(f)))).toEqual([])
+    })
+
+    // remember stores memory per folder, except that git worktrees of a repository share it.
+    test('the per-folder memory sentence names the worktree exception', () => {
+      for (const path of ['../../README.md', '../../CHANGELOG.md']) {
+        const doc = text(path)
+        expect(doc).toContain('`remember` stores memory per folder')
+        expect(doc).toContain("git worktrees of one repository share that repository's memory")
+        expect(doc).toContain('unless two projects are worktrees of the same repository')
+        expect(doc).not.toContain('Memory is stored per folder, so each project of a bot has its own')
+      }
     })
 
     test('the changelog says it is required', () => {

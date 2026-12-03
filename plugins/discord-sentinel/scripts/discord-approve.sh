@@ -79,8 +79,8 @@ TOOL_NAME=$(input_string '.tool_name') || block "the hook input is not valid"
 [ -n "$TOOL_NAME" ] || block "the hook input is not valid"
 
 # ── The bot's own control commands ──────────────────────────────────────────
-# bot-hook.sh tells the model to run exactly one command to go to sleep and one to
-# start a new conversation. Their paths and the bot name may contain a keyword
+# bot-hook.sh tells the model to run exactly one command to go to sleep, one to
+# start a new conversation and one to continue another. Their paths and the bot name may contain a keyword
 # below, so those exact strings are exempt. Never a pattern.
 
 # $1 as one single-quoted shell word. Keep identical to bot-hook.sh.
@@ -105,7 +105,7 @@ is_listed_project() {
 }
 
 # True only if $1, without surrounding whitespace, is one of this bot's control
-# commands: touch '<sentinel dir>/run/<bot>/sleep' or '.../new', or
+# commands: touch '<sentinel dir>/run/<bot>/sleep', '.../new' or '.../continue', or
 # '.../switch/<name>' for a project the bot lists in run/<bot>/projects.txt.
 is_own_control_command() {
   local LC_ALL=C
@@ -115,7 +115,7 @@ is_own_control_command() {
   dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
   [ -n "$dir" ] || return 1
   # Trimming a very long string is slow, and it cannot be one of these anyway.
-  # sleep is the longest of the words.
+  # The margin below covers the other words.
   expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
   [ ${#command} -le $((${#expected} + 256)) ] || return 1
   # Only what the shell skips: space, tab and newline. \r, \f and \v are part of a
@@ -132,7 +132,7 @@ is_own_control_command() {
       *) break ;;
     esac
   done
-  for word in sleep new; do
+  for word in sleep new continue; do
     expected="touch $(shell_quote "${dir}/run/${bot}/${word}")"
     if [ "$command" = "$expected" ]; then
       return 0

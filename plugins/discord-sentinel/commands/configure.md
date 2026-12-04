@@ -18,7 +18,7 @@ Before asking anything, run exactly this:
 ```
 If the file does not exist, the install is older than 2.0 or absent: point to `/update` or `/install` and stop. If `config` is null, stop: if the command reported that `bots.json` is not valid JSON, point to `/doctor`; otherwise the sentinel is not set up, so point to `/install`.
 
-Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins`, `new_conversation_after_hours`, `projects`, `current_project`, `conversation` and `personality`. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass`, `project` is `config.default_project`, `plugins` means every plugin and `new_conversation_after_hours` means never. `conversation` says what the next message does: `pinned` (the saved conversation will be resumed), `new-on-next-message` (a saved-conversation file exists but will not be resumed: `/new` was sent, it is gone or unusable, it is from another folder, or, with the daemon running, it is expired) or `none` (no saved conversation yet); a `plugins` that is not a list of text, or a `new_conversation_after_hours` that is not a number, shows as `null` and is ignored; if `installed_plugins` is missing from the output, the install is older than 2.1 and ignores `plugins` and `new_conversation_after_hours`: point to `/update` and do not write them. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
+Show `config` (`owner_id`, `default_project`) and, for each entry in `bots`, its `label`, `project`, `model`, `effort`, `permission_mode`, `approval_channel`, `idle_timeout_minutes`, `timeout_hours`, `auto_recover_rate_limit`, `plugins`, `new_conversation_after_hours`, `projects`, `current_project`, `conversation` and `personality`. `--status` may not list `session_messages`: if it is missing, run `~/.claude/discord-sentinel/doctor` and read the bot's `sessions` line, which says whether messages from other sessions are delivered, refused, or neither is set. Settings are shown as written in `bots.json`; `null` means unset, so `permission_mode` is `bypass`, `project` is `config.default_project`, `plugins` means every plugin and `new_conversation_after_hours` means never. `conversation` says what the next message does: `pinned` (the saved conversation will be resumed), `new-on-next-message` (a saved-conversation file exists but will not be resumed: `/new` was sent, it is gone or unusable, it is from another folder, or, with the daemon running, it is expired) or `none` (no saved conversation yet); a `plugins` that is not a list of text, or a `new_conversation_after_hours` that is not a number, shows as `null` and is ignored; if `installed_plugins` is missing from the output, the install is older than 2.1 and ignores `plugins` and `new_conversation_after_hours`: point to `/update` and do not write them. The exception is `owner_id`, which is also `null` when the file holds something other than a quoted string (a number, boolean, array or object); `~/.claude/discord-sentinel/doctor` says which. An empty or `null` `owner_id` means every DM is ignored.
 
 ## Choose what to change
 
@@ -36,8 +36,9 @@ Ask what they want to change:
    - `idle_timeout_minutes`: ends the session after that many minutes with no activity, and the next DM resumes the same conversation; 0 or absent disables it.
    - `plugins`: the plugins the bot's sessions keep, besides the Discord channel plugin and `remember`, which are always kept; omit it for every plugin, `[]` for only those two. See "Limit a bot's plugins" below.
    - `new_conversation_after_hours`: a number; a wake starts a new conversation when the saved one was last written more than that many hours ago; omit it to never do so (text such as "8" is ignored). A conversation chosen with `/continue` is picked up however old it is. A long-lived conversation grows with every wake, so this keeps costs down; the previous conversation stays on disk.
+   - `session_messages`: `accept` or `refuse`, for messages from the user's other Claude Code sessions. See "Messages from other sessions" below.
 
-   `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project`, `approval_channel`, `plugins` and `new_conversation_after_hours`) apply from the bot's next session. No daemon restart is needed.
+   `idle_timeout_minutes` applies to a running session as soon as the file is saved, as do `timeout_hours` and `auto_recover_rate_limit`; `model`, `effort` and `permission_mode` (like `project`, `approval_channel`, `plugins`, `new_conversation_after_hours` and `session_messages`) apply from the bot's next session. No daemon restart is needed.
 7. **Projects** — add, change or remove the extra project folders of a bot (`projects`); see "Edit a bot's projects" below
 8. **Bot token** — replace a token that was reset in the Discord Developer Portal: follow "Replace a bot token" below
 
@@ -74,6 +75,21 @@ Use the `installed_plugins` array (sorted plugin ids) of the `doctor --status` o
 Tell the user, before writing: the Discord channel plugin and `remember` are always kept, whatever the list says; plugins left out do not load in that bot's sessions, so their hooks stop running there (nothing is uninstalled and their own sessions are unaffected). It applies from the bot's next session. If `installed_plugins` is empty, the plugin list could not be read or nothing is installed: a `plugins` setting has no effect until it can (an entry that matches nothing is ignored, and `/doctor` warns about it).
 
 For `new_conversation_after_hours`, ask for a number of hours above 0 (digits and at most one decimal point; pass it with `--argjson` as in the "Set a number" template), or remove the key to turn it off.
+
+## Messages from other sessions
+
+Explain the choices before writing, and let the user choose:
+
+- `accept`: messages from their other sessions are delivered to the bot, from any permission mode. The bot treats them as another session's, not as the user's.
+- `refuse`: the bot does not act on them, and the sender is told.
+- Not set (remove the key): Claude Code's own default applies, and a message from a session in another permission mode waits in a dialog on the bot's hidden screen and expires.
+
+Write only the exact word `accept` or `refuse` (any other value is ignored):
+```bash
+cd ~/.claude/discord-sentinel
+( umask 077; jq --arg name "<name>" --arg value "<accept or refuse>" '.[$name].session_messages = $value' bots.json > bots.json.tmp ) && mv bots.json.tmp bots.json
+```
+It applies from the bot's next session. To confirm, run `~/.claude/discord-sentinel/doctor` and show the bot's `sessions` line.
 
 ## Edit a bot's projects
 

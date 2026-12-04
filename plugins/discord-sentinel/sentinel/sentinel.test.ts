@@ -3608,6 +3608,20 @@ describe('runPluginSync', () => {
     await expectSettled()
   })
 
+  // 2.3 is the first version whose manifest grows.
+  test('deploys a file that is new in the source\'s manifest', async () => {
+    deploy('1.2.4')
+    fakePlugin(source, '2.0.0')
+    writeFileSync(join(source, 'scripts', 'test-extra.sh'), 'extra 2.0.0\n')
+    appendFileSync(join(source, 'sentinel', 'runtime-files.txt'), 'scripts/test-extra.sh\ttest-extra\t755\n')
+    expect(existsSync(join(dest, 'test-extra'))).toBe(false)
+    await sync()
+    expect(read('test-extra')).toBe('extra 2.0.0\n')
+    expect(statSync(join(dest, 'test-extra')).mode & 0o777).toBe(0o755)
+    expect(read('runtime-files.txt')).toContain('test-extra')
+    expect(restarts).toBe(1)
+  })
+
   test('checks the new daemon beside the old one before anything replaces it', async () => {
     deploy('1.2.4')
     fakePlugin(source, '2.0.0')

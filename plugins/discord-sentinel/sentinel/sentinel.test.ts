@@ -466,7 +466,7 @@ describe('v23 what a note wake hands over', () => {
 
   test('has the contract notices', () => {
     expect(MESSAGES.note_wake).toBe('🔔 **{label}** is waking up for {what}.')
-    expect(MESSAGES.note_wake_lost).toBe('⚠️ **{label}** could not start for {what}. Nothing is lost: it will try again.')
+    expect(MESSAGES.note_wake_lost).toBe('⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.')
     expect(MESSAGES.note_given_up).toBe('⚠️ **{label}** could not be started for a note after 3 tries. The note was set aside as {name} in its notes folder.')
     expect(MESSAGES.notes_held).toBe('⚠️ **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.')
     expect(MESSAGES.notes_list).toBe('**{label}** has {n} pending:')
@@ -530,6 +530,13 @@ describe('v23 decideTick for a due note', () => {
     expect(tick({ ...due, switchRequested: true })).toEqual({ kill: 'switch' })
     expect(tick({ ...due, screen: 'trust-prompt' }).kill).toBe('trust-prompt')
     expect(tick({ ...due, failure: { type: 'server_error', at: t0 + minute } })).toEqual({ notify: 'failure_server_error' in MESSAGES ? 'failure_server_error' : 'failure_other' })
+  })
+
+  test('leaves a session whose last turn failed', () => {
+    const failed = { failure: { type: 'server_error', at: due.stoppedAt }, failureHandledAt: due.stoppedAt }
+    expect(tick({ ...due, ...failed, turnEndedAt: due.stoppedAt })).toEqual({})
+    expect(tick({ ...due, ...failed })).toEqual({})
+    expect(tick({ ...due, ...failed, turnEndedAt: due.stoppedAt + 1 })).toEqual({ kill: 'note' })
   })
 
   test('comes before the timeout and the idle timeout', () => {
@@ -661,6 +668,15 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
   const due = (n: number, extra: Partial<Note> = {}) => putNote(run(), noteOf(n, { due: 1000 + n, ...extra }))
   const msg = (key: string, vars: Record<string, string> = {}) => renderMessage(key, { label: 'W', ...vars })
   const ready = () => writeFileSync(join(run(), 'ready'), '')
+  const turnEnds = () => writeFileSync(join(run(), 'turn-ended'), '')
+  /** As the StopFailure hook leaves it: the two files with one time. */
+  const turnFails = () => {
+    writeFileSync(join(run(), 'failure.json'), '{"error_type":"server_error"}')
+    turnEnds()
+    const at = new Date()
+    utimesSync(join(run(), 'failure.json'), at, at)
+    utimesSync(join(run(), 'turn-ended'), at, at)
+  }
   const die = () => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL') } catch {} } rmSync(lock(), { force: true }) }
   /** As if the last note wake had started more than a minute ago. */
   const spaced = () => { state.noteWakes = (state.noteWakes ?? []).map(at => at - 61_000) }
@@ -770,7 +786,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     expect([spawned.length, lookups.length, sent.length]).toEqual([0, 0, 0])
   })
 
-  test('hands over the ten soonest, and deletes them only once the session is ready', async () => {
+  test('hands over the ten soonest, and deletes them only once a turn has ended cleanly', async () => {
     knowChannel()
     for (let n = 12; n >= 1; n--) due(n)
     await tick()
@@ -779,7 +795,9 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     await tick()
     expect(left()).toHaveLength(12)
     ready()
-    writeFileSync(join(run(), 'turn-ended'), '')  // one slow tick sees both
+    await tick()
+    expect(left()).toHaveLength(12)
+    turnEnds()
     await tick()
     expect(left()).toEqual([noteId(11), noteId(12)])
   })
@@ -814,16 +832,126 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     expect([state.status, left().length, state.noteAttempts!.get(noteId(1))]).toEqual(['idle', 1, 1])
   })
 
-  test('says nothing is coming back for a session that was ready: its notes were delivered', async () => {
+  const lostMsg = () => msg('note_wake_lost', { what: 'a note left on this computer' })
+  /** A note wake whose session is up and ready, with nothing said yet. */
+  const delivering = async () => {
     knowChannel()
     due(1)
     await tick()
     ready()
     await tick()
+    sent = []
+  }
+  const attempts = () => state.noteAttempts?.get(noteId(1))
+
+  test('counts a session that was ready and dies before a turn ends', async () => {
+    await delivering()
+    die()
+    await tick()
+    expect([sent, left().length, attempts(), state.status]).toEqual([[lostMsg()], 1, 1, 'idle'])
+  })
+
+  test('does not take a note in delivery as due', async () => {
+    await delivering()
+    writeFileSync(join(run(), 'stopped-at'), '')
+    const transcript = join(dir, 't.jsonl')
+    writeFileSync(transcript, '{}\n')
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+    const ago = new Date(Date.now() - 120_000)
+    utimesSync(transcript, ago, ago)
+    utimesSync(join(run(), 'stopped-at'), ago, ago)
+    state.sessionStartedAt = Date.now() - 600_000
+    state.noteWakes = []
+    since.mark()
+    await tick()
+    expect(since.read()).not.toContain('Ending session')
+    expect([spawned.length, left().length]).toEqual([1, 1])
+  })
+
+  test('keeps the notes through a failed turn, and says nothing more than the failure notice', async () => {
+    await delivering()
+    turnFails()
+    await tick()
+    expect(left()).toHaveLength(1)
+    expect(sent).toEqual([msg('failure_other', { type: 'server_error' })])
     die()
     sent = []
     await tick()
-    expect([sent, left(), state.status]).toEqual([[], [], 'idle'])
+    expect([sent, left().length, attempts()]).toEqual([[], 1, 1])
+  })
+
+  test('deletes them when a clean turn follows a failed one', async () => {
+    await delivering()
+    turnFails()
+    const earlier = new Date(Date.now() - 500)
+    utimesSync(join(run(), 'failure.json'), earlier, earlier)
+    utimesSync(join(run(), 'turn-ended'), earlier, earlier)
+    await tick()
+    expect(left()).toHaveLength(1)
+    turnEnds()
+    await tick()
+    expect(left()).toEqual([])
+    die()
+    sent = []
+    await tick()
+    expect([sent, attempts()]).toEqual([[], undefined])
+  })
+
+  test('lets a failure found only at the death report it', async () => {
+    await delivering()
+    turnFails()
+    die()
+    await tick()
+    expect([sent, left().length, attempts()]).toEqual([[msg('failure_exited', { type: 'server_error' })], 1, 1])
+  })
+
+  test('leaves the trust prompt to report the end it caused', async () => {
+    knowChannel()
+    due(1)
+    await tick()
+    sent = []
+    const prompted = { ...io, captureScreen: () => 'Quick safety check\nYes, I trust this folder' }
+    for (let i = 0; i < 6; i++) await monitorTick(name, state, prompted)
+    expect(sent).toEqual([msg('trust_prompt', { project: join(dir, 'project') })])
+    expect([left().length, attempts()]).toEqual([1, 1])
+  })
+
+  test('does not report twice an end whose notice went out while the kill had to wait', async () => {
+    await delivering()
+    writeFileSync(join(run(), 'failure.json'), '{"error_type":"authentication_failed"}')
+    await monitorTick(name, state, { ...io, listScreenIds: () => null })
+    expect(sent).toHaveLength(1)
+    die()
+    sent = []
+    await tick()
+    expect(sent.filter(m => m === lostMsg())).toEqual([])
+    expect([left().length, attempts()]).toEqual([1, 1])
+  })
+
+  test('says so when the owner ends the session before a turn is over', async () => {
+    await delivering()
+    writeFileSync(join(run(), 'sleep'), '')
+    await tick()
+    await tick()
+    expect([sent, left().length, attempts()]).toEqual([[lostMsg()], 1, 1])
+  })
+
+  test('has them pending again after a daemon restart, for an adopted session once it is idle', async () => {
+    await delivering()
+    state = newBotState(state.config)  // the new daemon remembers nothing
+    adoptSession(name, state)
+    state.sessionStartedAt = Date.now() - 600_000
+    const transcript = join(dir, 't.jsonl')
+    writeFileSync(transcript, '{}\n')
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+    const ago = new Date(Date.now() - 120_000)
+    utimesSync(transcript, ago, ago)
+    writeFileSync(join(run(), 'stopped-at'), '')
+    utimesSync(join(run(), 'stopped-at'), ago, ago)
+    since.mark()
+    await tick()
+    expect(since.read()).toContain(`[${name}] Ending session: note`)
+    expect(left()).toHaveLength(1)
   })
 
   test('launches a failed pinned resume once more with the same notes, as one attempt', async () => {

@@ -134,7 +134,8 @@ export interface BotState {
   readyAt?: number  // When the session first reported in
   notReadyNotified?: boolean
   pendingWake?: Wake  // What woke it, kept until a turn ends, for at most WAKE_PENDING_MS
-  noteLaunch?: NotesWake  // The notes this launch carried, until it is ready and they are deleted
+  noteLaunch?: NotesWake  // The notes in delivery: carried by this launch, until a turn of it ends cleanly
+  endReported?: boolean  // A notice has said what is wrong with this session: its end needs no other about notes
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
   skippedKills?: number  // Kills in a row put off because screens could not be listed
@@ -168,6 +169,7 @@ function resetSessionState(state: BotState) {
   state.notReadyNotified = false
   state.pendingWake = undefined
   state.noteLaunch = undefined
+  state.endReported = undefined
   state.screenMisses = 0
   state.tickCount = 0
   state.skippedKills = 0
@@ -309,7 +311,7 @@ export const MESSAGES: Record<string, string> = {
   reconcile_failed: '⚠️ Discord Sentinel could not reinstall its dependencies. Run /doctor.',
   sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
   note_wake: '🔔 **{label}** is waking up for {what}.',
-  note_wake_lost: '⚠️ **{label}** could not start for {what}. Nothing is lost: it will try again.',
+  note_wake_lost: '⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.',
   note_given_up: '⚠️ **{label}** could not be started for a note after 3 tries. The note was set aside as {name} in its notes folder.',
   notes_held: '⚠️ **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.',
   notes_list: '**{label}** has {n} pending:',
@@ -616,9 +618,10 @@ export function decideTick(i: TickInput): TickDecision {
   }
 
   const { sessionStartedAt: started, stoppedAt } = i
-  // Only a session with nothing in flight: it is ended, and woken again with the note.
+  // Only a session with nothing in flight, and whose last turn did not fail: it is
+  // ended, and woken again with the note.
   if (
-    i.noteDue && stoppedAt !== undefined && i.transcriptMtime !== undefined &&
+    i.noteDue && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined &&
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= NOTE_IDLE_GRACE_MS
   ) return { kill: 'note' }
@@ -1543,7 +1546,7 @@ function noteGate(starts: number[], now: number): 'open' | 'too-soon' | 'limit' 
   return within(NOTE_WAKE_SPACING_MS) ? 'too-soon' : 'open'
 }
 
-/** The notes reached a session that is ready: they are done with. */
+/** A turn of the session that received them ended cleanly: they are done with. */
 function deleteDeliveredNotes(botName: string, state: BotState) {
   for (const { id } of state.noteLaunch?.notes ?? []) {
     state.noteAttempts?.delete(id)
@@ -3037,9 +3040,9 @@ export async function handleWake(botName: string, state: BotState, data: any, io
 }
 
 /**
- * A wake for notes came to nothing. Their files stay, so they are delivered
- * again, until a note has failed NOTE_ATTEMPTS times and is set aside.
- * `report`: say so, where a lost DM wake would be reported.
+ * A session ended, or never came up, before it dealt with the notes it was
+ * woken for. Their files stay, so they are delivered again, until a note has failed NOTE_ATTEMPTS times and is set aside.
+ * `report`: say so, unless another notice already reports this death.
  */
 function lostNoteWake(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, wake: NotesWake, report = true) {
   state.noteAttempts ??= new Map()
@@ -3433,13 +3436,15 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     rmSync(join(runDir, REJECTED_PIN), { force: true })  // The fresh conversation took over
     log(`[${botName}] Session ready`)
   }
-  // Before anything below forgets what woke it.
-  if (state.readyAt !== undefined && state.noteLaunch) deleteDeliveredNotes(botName, state)
 
   const stoppedAt = during('stopped-at')
   const failedAt = during('failure.json')
   const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
   const turnEndedAt = during('turn-ended')
+  // Not at ready: a session can die with its notes not dealt with.
+  if (state.status === 'active' && state.noteLaunch && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
+    deleteDeliveredNotes(botName, state)
+  }
   // The first finished turn answers the waking DM. A session found dead after a
   // failed turn has answered nothing. A DM also stops counting as unanswered
   // after a while, or it would hold back restarts for good.
@@ -3538,14 +3543,11 @@ async function reclaimBot(
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
-  // Notes still carried here never reached a ready session.
+  // Notes still in delivery: no turn of this session ended cleanly.
   const lostNotes = state.noteLaunch
-  const lost = notify === 'wake_lost'
-  // A note wake is never reported as a lost DM. Once ready, its notes count as delivered.
-  if (lost && (lostNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) {
-    notify = undefined
-    if (!lostNotes) log(`[${botName}] The session ended before it finished a turn for its notes`)
-  }
+  const reportNotes = !state.endReported && !failure
+  // A note wake is never reported as a lost DM.
+  if (notify === 'wake_lost' && (lostNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) notify = undefined
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   const honoured = honourRequests(botName, state.config, ended, io.claudeDir)
   // The configuration may have changed during the session: an idle bot is always settled.
@@ -3558,7 +3560,7 @@ async function reclaimBot(
     // Not failureKey: those messages speak of a session that is still there.
     notifyBot(botName, state, 'failure_exited', io, { urgent, type: failure.type })
   }
-  if (lostNotes) lostNoteWake(botName, state, io, lostNotes, lost)
+  if (lostNotes) lostNoteWake(botName, state, io, lostNotes, reportNotes)
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
   // Said once the bot is back: the next message is the first of a new conversation, or of another project.
@@ -3681,6 +3683,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
           // the death of this session is no news and its DM is answered.
           if (notify && !alreadySent) {
             state.noticeSent = { key: notify, failureAt: failed?.at }
+            state.endReported = true
             state.expectReady = false
             state.pendingWake = undefined
             notifyBot(botName, state, notify, io, { urgent: true, type: failed?.type })
@@ -3697,6 +3700,8 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
           return
         }
       }
+      // Every notice from here but "not ready yet" says why a session cannot go on.
+      if (notify && notify !== 'not_ready') state.endReported = true
       if (failed) state.failureHandledAt = failed.at
       if (notify === 'not_ready') state.notReadyNotified = true
       if (kill) {

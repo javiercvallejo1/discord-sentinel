@@ -384,7 +384,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | ⚠️ **Agent 1** cannot start: the folder of its project **docs** (`/home/me/code/docs`) does not exist. Restore the folder, or send **/project default** to go back to its main folder. | Restore the folder, or send `/project default`. The bot stays asleep and your message was not delivered. |
 | 🔔 **Agent 1** is waking up for a follow-up it set. | Nothing; wait. It can also say "a note left on this computer" or, for several, "2 notes". |
 | ⚠️ **Agent 1** did not get through a follow-up it set. Nothing is lost: it will try again. | Nothing at first: the session did not start, or stopped before finishing. If it repeats, run `/doctor`. |
-| ⚠️ **Agent 1** could not be started for a note after 3 tries. The note was set aside as 1796300000000-0a1b2c3d.json.failed in its notes folder. | Run `/doctor`. Read the file in `run/<bot>/notes/` and leave the note again if you still want it. |
+| ⚠️ **Agent 1** did not get through a note in 3 tries. The note was set aside as 1796300000000-0a1b2c3d.json.failed in its notes folder. | Run `/doctor`. Read the file in `run/<bot>/notes/` and leave the note again if you still want it. |
 | ⚠️ **Agent 1** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them. | `/notes` to see them. If a bot keeps setting follow-ups you do not want, send `/notes clear`. |
 | **Agent 1** has 2 pending: | Nothing: the answer to `/notes`, with one line per note below it, such as `• today 15:00 — its own follow-up — Check the deploy`. |
 | **Agent 1** has no notes pending. | Nothing: the answer to `/notes` or `/notes clear` when there are none. |

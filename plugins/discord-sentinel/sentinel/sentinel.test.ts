@@ -2052,9 +2052,10 @@ describe.skipIf(!hasScreen)('launchInScreen', () => {
     expect(alive(pid!)).toBe(true)
     expect(readFileSync(join(dir, `${name}.lock`), 'utf8').trim()).toBe(String(pid))
     expect(statSync(join(dir, `${name}.lock`)).mode & 0o777).toBe(0o600)
-    // The wrapper's own PID became the launched program through exec.
+    // The wrapper's own PID became the launched program through exec. A new
+    // conversation is named after the bot.
     expect(spawnSync('ps', ['-o', 'command=', '-p', String(pid)]).stdout.toString())
-      .toContain(`${fakeClaude} --channels`)
+      .toContain(`${fakeClaude} --name bot-agent-1 --channels`)
   })
 
   // Its own wrapper: the process named in the lock is gone before the lock is

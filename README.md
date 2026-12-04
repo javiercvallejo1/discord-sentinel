@@ -242,11 +242,11 @@ From a Claude Code session, `/discord-sentinel:tell <bot> <text>` leaves a note 
 
 - **Bot asleep:** it tells you it is waking up, starts a session and then writes to you about the note. The session picks its conversation as for a message from you, so after `/new`, `/continue`, `/project` or `new_conversation_after_hours` it may not be the one in which a follow-up was set.
 - **Bot awake:** the note waits until the bot has been idle for a minute. Then the session is ended and started again on the same conversation, with the note. A bot that is busy, still has something running or scheduled in the background, or whose last turn failed, is left alone.
-- A note is removed only once the session that got it has finished a turn cleanly. If that session does not start, or stops before then, the note stays, you are told, and it is tried again. After 3 tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`. So a note is delivered at least once: if a bot answers you and then stops before its turn ends, it is woken with the same note again.
+- A note is removed only once the session that got it has finished a turn cleanly. If that session does not start, or stops before then, the note stays, you are told, and it is tried again, no sooner than 15 minutes later. After 3 tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`. So a note is delivered at least once: if a bot answers you and then stops before its turn ends, it is woken with the same note again.
 
 **A note is never your approval.** Anything that can run commands under your user account can leave one. A bot treats a note from this computer as information or a request to weigh, and is told to ask you in Discord before anything destructive or anything that leaves this computer.
 
-**Limits.** Each bot holds at most 20 pending notes, each at most 2000 characters and due at most 30 days ahead. A bot has at most 6 wakes for notes in an hour and 24 in 24 hours, at least a minute apart, with up to 10 notes at a time. Beyond that they are kept and delivered later. Your own DMs are not limited by this and do not count.
+**Limits.** Each bot holds at most 20 pending notes, each at most 2000 characters and due at most 30 days ahead. A bot has at most 6 wakes for notes in an hour and 24 in 24 hours, at least a minute apart. One wake carries up to 10 notes and at most 6000 characters of their text. Beyond that they are kept and delivered later. Your own DMs are not limited by this and do not count. A wake for a note costs what a wake for a message costs: the session reads the bot's conversation again.
 
 Send `/notes` to a bot to see its pending notes, and `/notes clear` to cancel them all.
 

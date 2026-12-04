@@ -366,7 +366,7 @@ describe('plugin manifests', () => {
 
     const vars = { label: 'Agent 1', what: 'a follow-up it set', name: '1796300000000-0a1b2c3d.json.failed', n: '2' }
     const notices = ['note_wake', 'note_wake_lost', 'note_given_up', 'notes_held', 'notes_list', 'notes_none', 'notes_cleared']
-    const noteOutput = ['is due now.', '(local time).', 'Cancel one with:', 'No notes pending for', 'its own follow-up', 'this computer']
+    const noteOutput = ['is due now.', '(local time), in ', 'Cancel one with:', 'No notes pending for', 'its own follow-up', 'this computer']
     const instructions = [
       "If the user sends '/notes'", "If the user sends '/notes clear'", '--from-bot', '--origin',
       'you cannot approve anything for them', 'at most 3 at a time',
@@ -379,7 +379,7 @@ describe('plugin manifests', () => {
     test('the README has a section on notes and follow-ups', () => {
       expect(missing(section('Notes and follow-ups'), [
         'note agent-1 now', 'note agent-1 +2h', 'note agent-1 15:00', '--origin', 'cron', 'launchd', '`--list`', '`--cancel',
-        '20 pending', '30 days', '6 wakes', '24', '2000', '`/notes`', '`/notes clear`', 'idle for a minute', 'same conversation',
+        '20 pending', '30 days', '6 wakes', '(local time), in ', 'less than two minutes ago', '24', '2000', '`/notes`', '`/notes clear`', 'idle for a minute', 'same conversation',
         'follow-up', 'never your approval', 'finished a turn cleanly', 'at least once',
       ])).toEqual([])
       expect(section('Notes and follow-ups')).not.toContain('session that got it is ready')

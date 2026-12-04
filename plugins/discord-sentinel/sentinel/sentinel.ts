@@ -133,7 +133,8 @@ export interface BotState {
   freshRetried?: boolean  // A fresh relaunch was already made for this wake
   readyAt?: number  // When the session first reported in
   notReadyNotified?: boolean
-  pendingWake?: WakeMessage  // The waking DM, kept until a turn ends, for at most WAKE_PENDING_MS
+  pendingWake?: Wake  // What woke it, kept until a turn ends, for at most WAKE_PENDING_MS
+  noteLaunch?: NotesWake  // The notes this launch carried, until it is ready and they are deleted
   screenMisses?: number  // Consecutive trustworthy screen listings without this session
   tickCount?: number  // Throttles the screen checks
   skippedKills?: number  // Kills in a row put off because screens could not be listed
@@ -143,6 +144,14 @@ export interface BotState {
   sessionId?: string  // From this session's pin, for status.json
   newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
   continuePending?: boolean  // The session was ended for /continue: the other conversation is pinned once it is gone
+  // About the bot's notes; these outlive a session.
+  dmChannel?: { id: string; owner: string }  // The owner's DM channel with this bot
+  dmLookup?: boolean  // A lookup of it is under way
+  dmLookupFailedAt?: number
+  dmLookupLoggedAt?: number
+  noteWakes?: number[]  // Starts of the note wakes of the last 24 hours
+  noteAttempts?: Map<string, number>  // Note id → wakes that carried it and never became ready
+  notesHeldAt?: number  // When the owner was last told that notes are held back
 }
 
 export function newBotState(config: BotConfig): BotState {
@@ -158,6 +167,7 @@ function resetSessionState(state: BotState) {
   state.readyAt = undefined
   state.notReadyNotified = false
   state.pendingWake = undefined
+  state.noteLaunch = undefined
   state.screenMisses = 0
   state.tickCount = 0
   state.skippedKills = 0
@@ -177,7 +187,7 @@ export function markLaunched(
   state: BotState,
   startedAt: number,
   resume: ResumeMode['kind'],
-  wake?: WakeMessage,
+  wake?: Wake,
   freshRetried = false,
 ) {
   resetSessionState(state)
@@ -187,6 +197,7 @@ export function markLaunched(
   state.launchedPinned = resume === 'pinned'
   state.freshRetried = freshRetried
   state.pendingWake = wake
+  state.noteLaunch = wake && isNotesWake(wake) ? wake : undefined
 }
 
 // ── State ──────────────────────────────────────────────────────────────────────
@@ -322,6 +333,21 @@ export function agoText(ms: number): string {
 }
 
 // ── Health notifications ───────────────────────────────────────────────────────
+const DISCORD_API = 'https://discord.com/api/v10'
+const DISCORD_TIMEOUT_MS = 10_000  // A note wake waits for its notice: no request may hang
+
+/** The id of a bot's DM channel with the owner; null when Discord gives none. */
+async function openDmChannel(token: string, ownerId: string): Promise<string | null> {
+  const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
+    method: 'POST',
+    headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ recipient_id: ownerId }),
+    signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS),
+  })
+  const dm = await res.json() as any
+  return typeof dm?.id === 'string' && dm.id ? dm.id : null
+}
+
 /**
  * Sends a DM to the owner via Discord. By default uses the first registered
  * bot's token; pass a specific config to send via a particular bot (so the DM
@@ -334,23 +360,15 @@ async function notifyOwner(message: string, viaBot?: BotConfig) {
   if (!token) return
 
   try {
-    const API = 'https://discord.com/api/v10'
-    const AUTH = `Bot ${token}`
-
-    // Open DM channel with owner
-    const dmRes = await fetch(`${API}/users/@me/channels`, {
-      method: 'POST',
-      headers: { Authorization: AUTH, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient_id: poolConfig.owner_id }),
-    })
-    const dm = await dmRes.json() as any
-    if (!dm.id) return
+    const channel = await openDmChannel(token, poolConfig.owner_id)
+    if (!channel) return
 
     // Send notification
-    await fetch(`${API}/channels/${dm.id}/messages`, {
+    await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
       method: 'POST',
-      headers: { Authorization: AUTH, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: message }),
+      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS),
     })
   } catch (err: any) {
     log(`Health notification failed: ${err.message}`)
@@ -1155,6 +1173,7 @@ export function provisionChannels(registry: Record<string, BotConfig>, owner: st
   let previousOwner = ''
   try { previousOwner = readFileSync(record, 'utf8').trim() } catch {}
   for (const [name, config] of entries) provisionChannel(name, config, owner, previousOwner)
+  forgetDmChannels(entries.map(([name]) => name), owner)
   if (owner !== null) writePrivateFile(record, `${owner}\n`)
 }
 
@@ -1490,6 +1509,114 @@ function clearNotes(botName: string): number {
     }
   }
   return removed
+}
+
+const loggedBadNotes = new Set<string>()
+
+/** The pending notes, saying once per start what in the directory is not one. */
+function pendingNotes(botName: string): Note[] {
+  const { notes, bad } = readNotes(botName)
+  for (const { name, why } of bad) {
+    const key = `${botName}/${name}`
+    if (loggedBadNotes.has(key)) continue
+    loggedBadNotes.add(key)
+    log(`[${botName}] Ignoring ${name} in notes: ${why}`)
+  }
+  return notes
+}
+
+const NOTES_PER_WAKE = 10
+const NOTE_ATTEMPTS = 3
+const NOTE_WAKE_SPACING_MS = 60_000
+const NOTE_WAKES_PER_HOUR = 6
+const NOTE_WAKES_PER_DAY = 24
+const HOUR_MS = 60 * 60_000
+
+/** Whether the limits allow a note wake now. Every wake reads the whole conversation again. */
+function noteGate(starts: number[], now: number): 'open' | 'too-soon' | 'limit' {
+  const within = (ms: number) => starts.filter(at => now - at < ms).length
+  if (within(HOUR_MS) >= NOTE_WAKES_PER_HOUR || within(DAY_MS) >= NOTE_WAKES_PER_DAY) return 'limit'
+  return within(NOTE_WAKE_SPACING_MS) ? 'too-soon' : 'open'
+}
+
+/** The notes reached a session that is ready: they are done with. */
+function deleteDeliveredNotes(botName: string, state: BotState) {
+  for (const { id } of state.noteLaunch?.notes ?? []) {
+    state.noteAttempts?.delete(id)
+    try {
+      rmSync(join(notesDirFor(botName), `${id}.json`), { force: true })
+    } catch (err: any) {
+      log(`[${botName}] Could not delete note ${id}: ${err.message}`)
+    }
+  }
+  state.noteLaunch = undefined
+}
+
+// ── The owner's DM channel ─────────────────────────────────────────────────────
+// A note wake has no incoming message to take it from. It is remembered in
+// run/<bot>/dm-channel, written on every DM wake, or else looked up.
+
+const DM_CHANNEL_RE = /^\d{17,20}$/
+const DM_LOOKUP_RETRY_MS = 60_000
+const DM_LOOKUP_LOG_MS = 10 * 60_000
+
+const dmChannelFile = (botName: string) => join(runDirFor(botName), 'dm-channel')
+
+function rememberDmChannel(botName: string, state: BotState, id: string, owner: string) {
+  state.dmChannel = { id, owner }
+  try {
+    ensurePrivateDir(RUN_DIR)
+    ensurePrivateDir(runDirFor(botName))
+    writePrivateFile(dmChannelFile(botName), `${id}\n`)
+  } catch (err: any) {
+    log(`[${botName}] Could not save the DM channel: ${err.message}`)
+  }
+}
+
+function knownDmChannel(botName: string, state: BotState, owner: string): string | undefined {
+  if (state.dmChannel?.owner === owner) return state.dmChannel.id
+  try {
+    const id = readFileSync(dmChannelFile(botName), 'utf8').split('\n')[0]
+    if (!DM_CHANNEL_RE.test(id)) return undefined
+    state.dmChannel = { id, owner }
+    return id
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The saved channels are the previous owner's once the owner changes. Called
+ * before .owner is rewritten.
+ */
+export function forgetDmChannels(botNames: string[], owner: string | null) {
+  if (owner === null) return
+  let previous = ''
+  try { previous = readFileSync(join(SENTINEL_DIR, '.owner'), 'utf8').trim() } catch {}
+  if (previous === owner) return
+  for (const name of botNames) rmSync(dmChannelFile(name), { force: true })
+}
+
+/** Starts a lookup and returns: it never wakes anything, a later tick does. */
+function lookUpDmChannel(botName: string, state: BotState, io: Pick<MonitorIO, 'openDm' | 'ownerId'>, owner: string) {
+  if (!io.openDm || state.dmLookup || Date.now() - (state.dmLookupFailedAt ?? 0) < DM_LOOKUP_RETRY_MS) return
+  state.dmLookup = true
+  const { token } = state.config
+  const failed = (why: string) => {
+    state.dmLookupFailedAt = Date.now()
+    if (Date.now() - (state.dmLookupLoggedAt ?? 0) < DM_LOOKUP_LOG_MS) return
+    state.dmLookupLoggedAt = Date.now()
+    log(`[${botName}] Could not look up the owner's DM channel, so notes wait: ${why}`)
+  }
+  io.openDm(state.config, owner)
+    .then(id => {
+      // An answer for an owner or a token that has since changed is of no use.
+      if (state.config.token !== token || io.ownerId?.() !== owner) return
+      if (id && DM_CHANNEL_RE.test(id)) rememberDmChannel(botName, state, id, owner)
+      else failed('Discord returned no channel')
+    })
+    .catch(err => failed(err.message))
+    .finally(() => { state.dmLookup = false })
 }
 
 /** The turn failures a session reports through its StopFailure hook. */
@@ -2460,7 +2587,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
 }
 
 /**
- * Start a session for a bot, handing it the DM that woke it. Resumes the bot's
+ * Start a session for a bot, handing it the DM or the notes that woke it. Resumes the bot's
  * pinned conversation when it can, and starts fresh if that launch does not come
  * up. Returns the session's PID and how it was launched, or null when none is
  * running.
@@ -2468,7 +2595,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
 export async function spawnSession(
   botName: string,
   config: BotConfig,
-  wake?: WakeMessage,
+  wake?: Wake,
   // Where to read the installed plugins and the saved conversations from (tests)
   options: { installedPluginsPath?: string; claudeDir?: string } = {},
 ): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
@@ -2504,7 +2631,7 @@ export async function spawnSession(
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
       // Written for every launch: the hook of a failed one may have consumed it.
-      if (wake) writePrivateFile(join(runDir, 'wake.txt'), buildWakeFile(wake))
+      if (wake) writePrivateFile(join(runDir, 'wake.txt'), isNotesWake(wake) ? buildNotesWakeFile(wake) : buildWakeFile(wake))
       ensurePrivateDir(LOCKS_DIR)
       writePrivateFile(wrapperScript, buildSpawnWrapper({
         botName,
@@ -2516,7 +2643,7 @@ export async function spawnSession(
         lockPath: getLockPath(botName),
         resume,
         settingsPath,
-        wake: !!wake,
+        wake: wake && isNotesWake(wake) ? 'notes' : !!wake,
         createProject: !current.named,
       }), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
@@ -2857,6 +2984,8 @@ export async function handleWake(botName: string, state: BotState, data: any, io
 
   state.status = 'spawning'
   publishStatus()
+  // Where a later note wake writes to. Nothing here may wait.
+  if (DM_CHANNEL_RE.test(data.channel_id)) rememberDmChannel(botName, state, data.channel_id, data.author.id)
 
   try {
     const wake = wakeFromPayload(command ? { ...data, content: wakeText } : data)
@@ -2897,6 +3026,111 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // it would belong to nobody.
   if (!io.isRegistered(botName, state)) return
   notifyBot(botName, state, 'wake_lost', io)
+  if (!state.client) {
+    log(`[${botName}] Spawn failed — reclaiming gateway`)
+    await io.connect(botName, state)
+  }
+}
+
+/**
+ * A wake for notes came to nothing. Their files stay, so they are delivered
+ * again, until a note has failed NOTE_ATTEMPTS times and is set aside.
+ * `report`: say so, where a lost DM wake would be reported.
+ */
+function lostNoteWake(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, wake: NotesWake, report = true) {
+  state.noteAttempts ??= new Map()
+  let kept = 0
+  const setAside: string[] = []
+  for (const { id } of wake.notes) {
+    const path = join(notesDirFor(botName), `${id}.json`)
+    if (!existsSync(path)) {  // Cancelled meanwhile
+      state.noteAttempts.delete(id)
+      continue
+    }
+    const attempts = (state.noteAttempts.get(id) ?? 0) + 1
+    state.noteAttempts.set(id, attempts)
+    if (attempts >= NOTE_ATTEMPTS) {
+      try {
+        renameSync(path, `${path}.failed`)
+        state.noteAttempts.delete(id)
+        setAside.push(`${id}.json.failed`)
+        continue
+      } catch (err: any) {
+        log(`[${botName}] Could not set note ${id} aside: ${err.message}`)
+      }
+    }
+    kept++
+  }
+  // "It will try again" only when something is left to try.
+  if (report && kept) notifyBot(botName, state, 'note_wake_lost', io, { urgent: true, vars: { what: noteWhat(wake.notes) } })
+  for (const name of setAside) notifyBot(botName, state, 'note_given_up', io, { urgent: true, vars: { name } })
+}
+
+/**
+ * The notes this bot could be woken with now. Undefined when none is due, a
+ * limit holds them back, or the channel to write to is not yet known.
+ */
+function noteWakeNow(botName: string, state: BotState, io: MonitorIO): NotesWake | undefined {
+  const now = Date.now()
+  const carried = new Set(state.noteLaunch?.notes.map(n => n.id))
+  const due = pendingNotes(botName).filter(n => n.due <= now && !carried.has(n.id))
+  const owner = io.ownerId?.()
+  if (!due.length || !owner || !io.spawn || !io.disconnect || !io.isRegistered(botName, state)) return
+  const gate = noteGate(state.noteWakes ?? [], now)
+  if (gate === 'limit' && now - (state.notesHeldAt ?? 0) >= HOUR_MS) {
+    state.notesHeldAt = now
+    notifyBot(botName, state, 'notes_held', io, { urgent: true })
+  }
+  if (gate !== 'open') return
+  const chatId = knownDmChannel(botName, state, owner)
+  if (!chatId) {
+    lookUpDmChannel(botName, state, io, owner)
+    return
+  }
+  return { kind: 'notes', chatId, notes: due.slice(0, NOTES_PER_WAKE) }
+}
+
+/**
+ * Start a session for notes, as a DM does. From the caller's look at the bot to
+ * 'spawning' nothing waits: a DM finds the bot idle, or this wake, never both.
+ */
+async function wakeForNotes(botName: string, state: BotState, io: MonitorIO, wake: NotesWake) {
+  const now = Date.now()
+  state.status = 'spawning'
+  state.noteWakes = [...(state.noteWakes ?? []).filter(at => now - at < DAY_MS), now]
+  publishStatus()
+
+  try {
+    try {
+      await io.notify(renderMessage('note_wake', { label: state.config.label, what: noteWhat(wake.notes) }), state.config)
+    } catch (err: any) {
+      log(`[${botName}] Notification failed: ${err.message}`)
+    }
+    log(`[${botName}] ${wake.notes.length} note(s) due — spawning session`)
+
+    // Before the launch, as for a DM: see handleWake.
+    await io.disconnect!(botName, state)
+    state.status = 'spawning'
+
+    if (io.isRegistered(botName, state)) {
+      const startedAt = Date.now()
+      const launched = await io.spawn!(botName, state.config, wake)
+      if (launched) {
+        if (!io.isRegistered(botName, state)) return endUnwantedSession(botName, state)
+        markLaunched(state, startedAt, launched.resume, wake)
+        state.sessionPid = launched.pid
+        publishStatus()
+        return
+      }
+    }
+  } catch (err: any) {
+    log(`[${botName}] Spawn error: ${err.message}`)
+  }
+
+  state.status = 'idle'  // First, or connectBot's guard returns at once
+  discardWakeFile(botName)
+  if (!io.isRegistered(botName, state)) return
+  lostNoteWake(botName, state, io, wake)
   if (!state.client) {
     log(`[${botName}] Spawn failed — reclaiming gateway`)
     await io.connect(botName, state)
@@ -3044,6 +3278,11 @@ export interface MonitorIO {
   connect: (botName: string, state: BotState) => Promise<void>
   isRegistered: (botName: string, state: BotState) => boolean  // False once removed from bots.json
   claudeDir?: string  // Where the saved conversations are (tests)
+  // For notes. Without all of ownerId, disconnect and spawn no note wakes a bot.
+  ownerId?: () => string
+  openDm?: (config: BotConfig, ownerId: string) => Promise<string | null>
+  disconnect?: (botName: string, state: BotState) => Promise<void>
+  spawn?: typeof spawnSession
 }
 
 const monitorIO: MonitorIO = {
@@ -3052,6 +3291,10 @@ const monitorIO: MonitorIO = {
   notify: notifyOwner,
   connect: connectBot,
   isRegistered: (botName, state) => bots.get(botName) === state,
+  ownerId: () => poolConfig.owner_id,
+  openDm: (config, ownerId) => openDmChannel(config.token, ownerId),
+  disconnect: disconnectBot,
+  spawn: spawnSession,
 }
 
 /**
@@ -3186,6 +3429,8 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     rmSync(join(runDir, REJECTED_PIN), { force: true })  // The fresh conversation took over
     log(`[${botName}] Session ready`)
   }
+  // Before anything below forgets what woke it.
+  if (state.readyAt !== undefined && state.noteLaunch) deleteDeliveredNotes(botName, state)
 
   const stoppedAt = during('stopped-at')
   const failedAt = during('failure.json')
@@ -3289,6 +3534,14 @@ async function reclaimBot(
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
+  // Notes still carried here never reached a ready session.
+  const lostNotes = state.noteLaunch
+  const lost = notify === 'wake_lost'
+  // A note wake is never reported as a lost DM. Once ready, its notes count as delivered.
+  if (lost && (lostNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) {
+    notify = undefined
+    if (!lostNotes) log(`[${botName}] The session ended before it finished a turn for its notes`)
+  }
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   const honoured = honourRequests(botName, state.config, ended, io.claudeDir)
   // The configuration may have changed during the session: an idle bot is always settled.
@@ -3301,6 +3554,7 @@ async function reclaimBot(
     // Not failureKey: those messages speak of a session that is still there.
     notifyBot(botName, state, 'failure_exited', io, { urgent, type: failure.type })
   }
+  if (lostNotes) lostNoteWake(botName, state, io, lostNotes, lost)
   if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
   // Said once the bot is back: the next message is the first of a new conversation, or of another project.
@@ -3324,12 +3578,12 @@ async function reclaimBot(
 
 /**
  * The pinned conversation could not be resumed: drop the pin and launch again
- * with the same waking DM. The gateway stays released.
+ * with the same waking DM or notes. The gateway stays released.
  */
 async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
   if (!io.isRegistered(botName, state)) return reclaimBot(botName, state, io)
   log(`[${botName}] Pinned session ended before it was ready — launching a fresh one`)
-  const wake = state.pendingWake
+  const wake = state.pendingWake ?? state.noteLaunch
   state.status = 'spawning'
   let launched: Awaited<ReturnType<typeof spawnSession>> = null
   let startedAt = 0
@@ -3342,7 +3596,7 @@ async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
     // The file has to be there: without it the next launch would use --continue.
     writePrivateFile(pinPath, '{}\n')
     startedAt = Date.now()
-    launched = await spawnSession(botName, state.config, wake)
+    launched = await (io.spawn ?? spawnSession)(botName, state.config, wake)
   } catch (err: any) {
     log(`[${botName}] Fresh launch failed: ${err.message}`)
   }
@@ -3383,7 +3637,12 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     if (state.status === 'idle' && !input.sessionActive && anyRequestExists(botName)) {
       announceHonoured(botName, state, honourRequests(botName, state.config, {}, io.claudeDir), io)
     }
+    const looking = (state.status === 'idle' && !input.sessionActive) || (state.status === 'active' && input.sessionActive)
+    const noteWake = looking ? noteWakeNow(botName, state, io) : undefined
+    input.noteDue = state.status === 'active' && !!noteWake
     const { transition, kill, notify } = decideTick(input)
+    // Asleep. Nothing has waited since the bot was seen idle.
+    if (noteWake && state.status === 'idle' && !transition) return await wakeForNotes(botName, state, io, noteWake)
 
     if (transition === 'handoff') {
       log(`[${botName}] Session started — handing off gateway`)
@@ -3442,7 +3701,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || notify) state.pendingWake = undefined
         if (kill === 'new') state.newPending = true
         if (kill === 'continue') state.continuePending = true
         state.screenMisses = 0
@@ -3578,6 +3837,9 @@ export async function applyRegistry(
     } else if (existing.config.token !== config.token) {
       // Settled before the first await: nothing can look at the bot in between.
       existing.config = config
+      // Another bot account has another channel with the owner.
+      existing.dmChannel = undefined
+      rmSync(dmChannelFile(name), { force: true })
       settleIdle(name, existing, io)
       log(`[${name}] Token changed — reconnecting`)
       io.stopMonitor(existing)

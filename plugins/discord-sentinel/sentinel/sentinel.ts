@@ -1299,6 +1299,7 @@ export interface LaunchOptions {
   permissionMode?: string | null  // As written in bots.json; normalised here
   settingsPath?: string
   wake?: boolean  // A DM woke the bot: start with WAKE_PROMPT
+  name?: string  // The session's name, for a new conversation only
 }
 
 export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
@@ -1321,6 +1322,9 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   const flags: string[] = []
   if (o.model) flags.push(`--model '${sq(o.model)}'`)
   if (o.effort) flags.push(`--effort '${sq(o.effort)}'`)
+  // A new conversation only: the name is stored in the conversation, and one
+  // being resumed may be the owner's own.
+  if (o.name && o.resume.kind === 'fresh') flags.push(`--name '${sq(o.name)}'`)
   flags.push('--channels plugin:discord@claude-plugins-official')
   const mode = normalizePermissionMode(o.permissionMode)
   flags.push(mode === 'bypass' ? '--dangerously-skip-permissions' : `--permission-mode '${mode}'`)
@@ -2153,6 +2157,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
       permissionMode: o.config.permission_mode,
       settingsPath: o.settingsPath,
       wake: o.wake,
+      name: `bot-${o.botName}`,
     }),
   )
   return lines.join('\n') + '\n'

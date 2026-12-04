@@ -285,7 +285,23 @@ describe('buildSpawnWrapper effort', () => {
       lockPath: '/tmp/agent-1.lock',
       resume: { kind: 'fresh' },
     })
-    expect(script).toContain("--model 'opus' --effort 'xhigh' --channels")
+    expect(script).toContain("--model 'opus' --effort 'xhigh' --name 'bot-agent-1' --channels")
+  })
+})
+
+// ── 2.3: the name of a bot's own conversations ───────────────────────────────
+describe('v23 name', () => {
+  const line = (resume: any) => buildSpawnWrapper(wrapperOptions({ resume, config: { token: 't', label: 'A', model: 'opus', effort: 'high' } }))
+    .trimEnd().split('\n').at(-1)!
+
+  test('names a new conversation bot-<name>, before the channel flags', () => {
+    expect(line({ kind: 'fresh' })).toContain("--model 'opus' --effort 'high' --name 'bot-agent-1' --channels ")
+    expect(line({ kind: 'fresh', why: 'reset' })).toContain("--name 'bot-agent-1' --channels ")
+  })
+
+  test('never names a conversation it resumes or continues', () => {
+    expect(line({ kind: 'continue' })).not.toContain('--name')
+    expect(line({ kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' })).not.toContain('--name')
   })
 })
 

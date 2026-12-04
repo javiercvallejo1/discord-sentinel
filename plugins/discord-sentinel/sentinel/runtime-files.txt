@@ -8,3 +8,4 @@ scripts/add-bot.sh	add-bot	755
 scripts/remove-bot.sh	remove-bot	755
 scripts/uninstall-daemon.sh	uninstall	755
 scripts/doctor.sh	doctor	755
+scripts/note.sh	note	755

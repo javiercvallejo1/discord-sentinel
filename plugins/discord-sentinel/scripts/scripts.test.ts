@@ -4031,9 +4031,9 @@ describe('script directory rules', () => {
     return { code: r.exitCode, stdout: r.stdout.toString().trimEnd(), stderr: r.stderr.toString() }
   }
 
-  const SHARED = ['add-bot.sh', 'remove-bot.sh', 'uninstall-daemon.sh', 'doctor.sh']
+  const SHARED = ['add-bot.sh', 'remove-bot.sh', 'uninstall-daemon.sh', 'doctor.sh', 'note.sh']
 
-  test('the four scripts share one rule and use it', () => {
+  test('the scripts share one rule and use it', () => {
     const bodies = SHARED.map(s => fn(s, 'resolve_sentinel_dir'))
     expect(bodies[0]).not.toBe('')
     expect(new Set(bodies).size).toBe(1)
@@ -4342,5 +4342,296 @@ describe('service ownership', () => {
   test('doctor says skipped under the service switch', () => {
     expect(doctorService(join(outer, 'second'), { SENTINEL_SKIP_SERVICE: '1' }))
       .toEqual({ lines: ['WARN service — skipped', 'unknown'], called: false })
+  })
+})
+
+// ── note.sh ─────────────────────────────────────────────────────────────────
+
+describe('note.sh', () => {
+  const NOTE_BOT = 'test-agent'
+  const TOKEN = 'test-secret-token-value'
+  let target: string
+
+  beforeEach(() => {
+    target = join(outer, 'note install')
+    mkdirSync(target, { recursive: true })
+    copyFileSync(join(import.meta.dir, 'note.sh'), join(target, 'note'))
+    chmodSync(join(target, 'note'), 0o755)
+    writeFileSync(join(target, 'bots.json'), JSON.stringify({
+      _config: { owner_id: '1' }, [NOTE_BOT]: { token: TOKEN }, 'test-other': { token: TOKEN },
+    }))
+  })
+
+  function note(args: string[], opts: { stdin?: string; env?: Record<string, string> } = {}) {
+    const r = Bun.spawnSync([join(target, 'note'), ...args], {
+      stdin: Buffer.from(opts.stdin ?? ''),
+      env: { PATH: process.env.PATH ?? '', HOME: join(outer, 'h'), SENTINEL_DIR: target, TZ: 'UTC', ...opts.env },
+      cwd: outer,
+      timeout: 15_000,
+    })
+    const stdout = r.stdout.toString()
+    const stderr = r.stderr.toString()
+    expect(stdout + stderr).not.toContain(TOKEN)
+    return { code: r.exitCode, stdout, stderr }
+  }
+  const notesDir = () => join(target, 'run', NOTE_BOT, 'notes')
+  const files = () => (existsSync(notesDir()) ? readdirSync(notesDir()).sort() : [])
+  const stored = () => files().map(f => JSON.parse(readFileSync(join(notesDir(), f), 'utf8')))
+  const only = () => {
+    expect(files()).toHaveLength(1)
+    return stored()[0]
+  }
+  /** A note file written by hand. */
+  const place = (id: string, extra: Record<string, unknown> = {}, name = `${id}.json`) => {
+    mkdirSync(notesDir(), { recursive: true })
+    writeFileSync(join(notesDir(), name), JSON.stringify(
+      { id, due: Date.UTC(2030, 0, 2, 3, 4), created: 1, from: 'local', origin: '', text: 'hello', ...extra }))
+  }
+  const ID = (n: number) => `${String(n).padStart(13, '0')}-0000000a`
+  const refused = (r: ReturnType<typeof note>, code: number) => {
+    expect(r.code).toBe(code)
+    expect(r.stdout).toBe('')
+    expect(r.stderr.split('\n').filter(Boolean)).toHaveLength(1)
+  }
+
+  test('writes one private note with exactly the contract keys', () => {
+    const before = Date.now()
+    const r = note([NOTE_BOT, 'now', 'check', 'the build'])
+    const after = Date.now()
+    expect(r.code).toBe(0)
+    const n = only()
+    expect(Object.keys(n)).toEqual(['id', 'due', 'created', 'from', 'origin', 'text'])
+    expect(n.id).toMatch(/^[0-9]{13}-[0-9a-f]{8}$/)
+    expect(files()).toEqual([`${n.id}.json`])
+    expect(Number(n.id.slice(0, 13))).toBe(n.created)
+    expect(n.created).toBeGreaterThanOrEqual(before - 5)
+    expect(n.created).toBeLessThanOrEqual(after + 5)
+    expect(n.due).toBe(n.created)
+    expect([n.from, n.origin, n.text]).toEqual(['local', '', 'check the build'])
+    expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due now.\n`)
+    expect(mode(notesDir())).toBe(0o700)
+    expect(mode(join(target, 'run', NOTE_BOT))).toBe(0o700)
+    expect(mode(join(notesDir(), `${n.id}.json`))).toBe(0o600)
+  })
+
+  test('--from-bot and --origin, in either order, before the text only', () => {
+    note([NOTE_BOT, 'now', '--origin', 'my app.2_x-y', '--from-bot', 'a', '--from-bot', '--origin'])
+    const n = only()
+    expect([n.from, n.origin, n.text]).toEqual(['bot', 'my app.2_x-y', 'a --from-bot --origin'])
+  })
+
+  for (const [name, label] of [['too long', 'x'.repeat(41)], ['a slash', 'a/b'], ['a quote', "a'b"], ['a newline', 'a\nb'], ['not ASCII', 'año']]) {
+    test(`an origin with ${name} becomes empty`, () => {
+      expect(note([NOTE_BOT, 'now', '--origin', label, 'x']).code).toBe(0)
+      expect(only().origin).toBe('')
+    })
+  }
+  test('an origin of 40 characters is kept', () => {
+    note([NOTE_BOT, 'now', '--origin', 'x'.repeat(40), 'x'])
+    expect(only().origin).toBe('x'.repeat(40))
+  })
+
+  test('the text can come from standard input, and is cleaned', () => {
+    const r = note([NOTE_BOT, 'now', '-'], { stdin: ' \n\t a\r\nb\rc d e\u0001\u0000\u007f\u001bf\tg "$HOME" `x` \\ \n\n' })
+    expect(r.code).toBe(0)
+    expect(only().text).toBe('a\nb\nc\nd\ne' + 'f\tg "$HOME" `x` \\')
+  })
+
+  test('2000 code points are accepted, counted after cleaning', () => {
+    const text = '😀'.repeat(2000)
+    expect(note([NOTE_BOT, 'now', '-'], { stdin: `  ${text}\u0007\n` }).code).toBe(0)
+    expect(only().text).toBe(text)
+  })
+
+  // jq 1.7's -R splits a character that falls across two of its reads.
+  test('long multi-byte text arrives intact, as arguments and on standard input', () => {
+    for (const shift of ['a', 'ab', 'abc']) {
+      const text = shift + 'ñ😀'.repeat(900)
+      expect(note([NOTE_BOT, 'now', '-'], { stdin: ' '.repeat(5000) + text }).code).toBe(0)
+      expect(note([NOTE_BOT, 'now', text]).code).toBe(0)
+      expect(stored().filter(n => n.text === text)).toHaveLength(2)
+    }
+  })
+
+  for (const [name, args, stdin] of [
+    ['2001 code points', ['-'], 'ñ'.repeat(2001)],
+    ['nothing on standard input', ['-'], ''],
+    ['only blanks and control characters', ['-'], ' \r\n\t\u0001 '],
+    ['an empty argument', [''], ''],
+    ['no text at all', [], ''],
+    ['only options', ['--from-bot'], ''],
+    ['--origin without a value', ['--origin'], ''],
+  ] as const) {
+    test(`refuses ${name} with exit 2 and writes nothing`, () => {
+      refused(note([NOTE_BOT, 'now', ...args], { stdin }), 2)
+      expect(existsSync(join(target, 'run'))).toBe(false)
+    })
+  }
+
+  for (const [when, ms] of [['+1m', 60_000], ['+30m', 1_800_000], ['+2h', 7_200_000], ['+1d', 86_400_000], ['+30d', 2_592_000_000], ['+720h', 2_592_000_000], ['+43200m', 2_592_000_000]] as const) {
+    test(`${when} is due that much after its creation`, () => {
+      const r = note([NOTE_BOT, when, 'x'])
+      expect(r.code).toBe(0)
+      const n = only()
+      expect(n.due - n.created).toBe(ms)
+      const printed = new Date(n.due).toISOString().slice(0, 16).replace('T', ' ')
+      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${printed} (local time).\n`)
+    })
+  }
+
+  for (const when of ['+0m', '+31d', '+721h', '+43201m', '+999999999999999999999m', '+1s', '+1', '1m', '+-1m', '+1.5h', '+01m', '24:00', '12:60', '9:00', '12:00:00', 'soon', 'NOW', '', '+1m\n']) {
+    test(`refuses the time ${JSON.stringify(when)}`, () => {
+      refused(note([NOTE_BOT, when, 'x']), 2)
+      expect(files()).toEqual([])
+    })
+  }
+
+  // Kolkata is UTC+05:30 all year, so the expected time needs no time zone data.
+  for (const [name, offset] of [['two hours ahead', 120], ['two hours ago', -120], ['this very minute', 0]] as const) {
+    test(`HH:MM ${name} is the next such local time`, () => {
+      const SHIFT = 330 * 60_000
+      const now = Date.now()
+      const wall = new Date(now + SHIFT + offset * 60_000).toISOString().slice(11, 16)
+      const r = note([NOTE_BOT, wall, 'x'], { env: { TZ: 'Asia/Kolkata' } })
+      expect(r.code).toBe(0)
+      const n = only()
+      expect(n.due % 60_000).toBe(0)
+      expect(n.due).toBeGreaterThan(n.created)
+      expect(n.due - n.created).toBeLessThanOrEqual(86_400_000)
+      const local = new Date(n.due + SHIFT).toISOString()
+      expect(local.slice(11, 16)).toBe(wall)
+      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${local.slice(0, 10)} ${wall} (local time).\n`)
+    })
+  }
+
+  for (const [name, bot] of [['a name not listed', 'test-nobody'], ['_config', '_config'], ['a path', '../test-agent'], ['two lines', 'test\nagent']]) {
+    test(`refuses ${name} as the bot and lists the bots`, () => {
+      const r = note([bot, 'now', 'x'])
+      refused(r, 2)
+      expect(r.stderr).toContain('test-agent, test-other')
+      expect(existsSync(join(target, 'run'))).toBe(false)
+    })
+  }
+
+  for (const [name, arrange] of [
+    ['missing', () => rmSync(join(target, 'bots.json'))],
+    ['not JSON', () => writeFileSync(join(target, 'bots.json'), `{"x":"${TOKEN}",`)],
+    ['not an object', () => writeFileSync(join(target, 'bots.json'), '[]')],
+  ] as const) {
+    test(`exits 1 when bots.json is ${name}`, () => {
+      arrange()
+      refused(note([NOTE_BOT, 'now', 'x']), 1)
+    })
+  }
+
+  test('exits 1 and leaves nothing behind when the note cannot be written', () => {
+    mkdirSync(join(target, 'run'), { recursive: true })
+    writeFileSync(join(target, 'run', NOTE_BOT), 'a file where the folder goes')
+    refused(note([NOTE_BOT, 'now', 'x']), 1)
+  })
+
+  test('the 21st pending note is refused with exit 3; files that are not notes do not count', () => {
+    for (let i = 1; i <= 19; i++) place(ID(i))
+    place(ID(50), {}, `${ID(50)}.json.failed`)
+    place(ID(51), { from: 'x' })
+    expect(note([NOTE_BOT, 'now', 'the 20th']).code).toBe(0)
+    const before = files()
+    const r = note([NOTE_BOT, 'now', 'x'])
+    refused(r, 3)
+    expect(r.stderr).toBe(`${NOTE_BOT} already has 20 notes pending. Cancel one with: note ${NOTE_BOT} --cancel <id>\n`)
+    expect(files()).toEqual(before)
+  })
+
+  test('--list shows soonest first, by due then id, with who left each', () => {
+    const due = Date.UTC(2030, 0, 2, 3, 4)
+    place(ID(3), { due, from: 'bot', text: 'third' })
+    place(ID(1), { due: due + 60_000, origin: 'ci job', text: 'last' })
+    place(ID(2), { due, origin: '', text: 'line one\nline two ' + '😀'.repeat(100) })
+    const r = note([NOTE_BOT, '--list'])
+    expect(r.code).toBe(0)
+    expect(r.stdout).toBe(
+      `${ID(2)}  2030-01-02 03:04  this computer  line one line two ${'😀'.repeat(62)}\n` +
+      `${ID(3)}  2030-01-02 03:04  its own follow-up  third\n` +
+      `${ID(1)}  2030-01-02 03:05  this computer (ci job)  last\n`)
+  })
+
+  test('--list prints in the local time zone', () => {
+    place(ID(1))
+    expect(note([NOTE_BOT, '--list'], { env: { TZ: 'Asia/Kolkata' } }).stdout).toContain('  2030-01-02 08:34  ')
+  })
+
+  const NOT_NOTES: Array<[string, () => void]> = [
+    ['not JSON', () => writeFileSync(join(notesDir(), `${ID(2)}.json`), '{')],
+    ['two objects', () => writeFileSync(join(notesDir(), `${ID(2)}.json`), '{} {}')],
+    ['a wrong from', () => place(ID(2), { from: 'x' })],
+    ['a due that is not a whole number', () => place(ID(2), { due: 1.5 })],
+    ['a due that is text', () => place(ID(2), { due: '1' })],
+    ['a huge due', () => place(ID(2), { due: 1e300 })],
+    ['no text left after cleaning', () => place(ID(2), { text: ' \u0001 ' })],
+    ['too long a text', () => place(ID(2), { text: 'a'.repeat(2001) })],
+    ['an extra key', () => place(ID(2), { more: 1 })],
+    ['the id of another file', () => place(ID(3), {}, `${ID(2)}.json`)],
+    ['a name that is no id', () => place(ID(2), {}, 'x.json')],
+    ['a name that starts with a dot', () => place(ID(2), {}, `.tmp-${ID(2)}`)],
+    ['a folder', () => mkdirSync(join(notesDir(), `${ID(2)}.json`))],
+    ['a symlink', () => { place(ID(2), {}, '.real'); symlinkSync(join(notesDir(), '.real'), join(notesDir(), `${ID(2)}.json`)) }],
+  ]
+  for (const [name, arrange] of NOT_NOTES) {
+    test(`${name} is not a note: not listed, not cancelled`, () => {
+      mkdirSync(notesDir(), { recursive: true })
+      arrange()
+      const before = files()
+      expect(note([NOTE_BOT, '--list']).stdout).toBe(`No notes pending for ${NOTE_BOT}.\n`)
+      expect(note([NOTE_BOT, '--cancel', 'all']).stdout).toBe(`Cancelled 0 note(s) for ${NOTE_BOT}.\n`)
+      refused(note([NOTE_BOT, '--cancel', ID(2)]), 2)
+      expect(files()).toEqual(before)
+    })
+  }
+
+  test('--list never prints control characters from a file written by hand', () => {
+    place(ID(1), { text: 'a\u001b[31mb\rc', origin: 'x\u001b' })
+    expect(note([NOTE_BOT, '--list']).stdout).toBe(`${ID(1)}  2030-01-02 03:04  this computer  a[31mb c\n`)
+  })
+
+  test('--list without any note says so and creates nothing', () => {
+    expect(note([NOTE_BOT, '--list']).stdout).toBe(`No notes pending for ${NOTE_BOT}.\n`)
+    expect(existsSync(join(target, 'run'))).toBe(false)
+  })
+
+  test('--cancel removes one, then all', () => {
+    place(ID(1)); place(ID(2)); place(ID(3))
+    expect(note([NOTE_BOT, '--cancel', ID(2)]).stdout).toBe(`Cancelled 1 note(s) for ${NOTE_BOT}.\n`)
+    expect(files()).toEqual([`${ID(1)}.json`, `${ID(3)}.json`])
+    expect(note([NOTE_BOT, '--cancel', 'all']).stdout).toBe(`Cancelled 2 note(s) for ${NOTE_BOT}.\n`)
+    expect(files()).toEqual([])
+  })
+
+  for (const [name, args] of [
+    ['an id that is not there', ['--cancel', ID(9)]],
+    ['a path as the id', ['--cancel', '../../bots']],
+    ['no id', ['--cancel']],
+    ['two ids', ['--cancel', ID(1), ID(1)]],
+    ['--list with more', ['--list', 'x']],
+    ['nothing after the bot', []],
+  ] as const) {
+    test(`refuses ${name}`, () => {
+      place(ID(1))
+      refused(note([NOTE_BOT, ...args]), 2)
+      expect(files()).toEqual([`${ID(1)}.json`])
+    })
+  }
+
+  test('the manifest deploys it as note, executable, last', () => {
+    const lines = readFileSync(join(import.meta.dir, '..', 'sentinel', 'runtime-files.txt'), 'utf8').trimEnd().split('\n')
+    expect(lines.at(-1)).toBe('scripts/note.sh\tnote\t755')
+  })
+
+  test('shares the directory rule and the note reader with doctor', () => {
+    const fn = (script: string, name: string) =>
+      readFileSync(join(import.meta.dir, script), 'utf8').match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))?.[0] ?? ''
+    for (const name of ['resolve_sentinel_dir', 'read_note']) {
+      expect(fn('note.sh', name)).not.toBe('')
+      expect(fn('note.sh', name)).toBe(fn('doctor.sh', name))
+    }
   })
 })

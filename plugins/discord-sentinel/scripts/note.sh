@@ -8,8 +8,8 @@
 #   note <bot> --list
 #   note <bot> --cancel <id>|all
 #
-# <when>: now, +<N>m, +<N>h, +<N>d (up to 30 days ahead), H:MM or HH:MM (local time,
-# the next such time).
+# <when>: now, +<N>m, +<N>h, +<N>d (up to 30 days ahead), H:MM or HH:MM (local time:
+# today when still ahead, now when it passed less than 2 minutes ago, else tomorrow).
 #
 # One file per note, run/<bot>/notes/<id>.json. Needs jq; no network, and the
 # daemon does not have to be running.
@@ -150,6 +150,18 @@ cancel_notes() {
   printf 'Cancelled %s note(s) for %s.\n' "$count" "$BOT"
 }
 
+# How far away $1 milliseconds is, in whole units, never less than a minute.
+time_span() {
+  local minutes=$(($1 / 60000))
+  if [ "$minutes" -lt 60 ]; then
+    printf '%d min' "$((minutes > 0 ? minutes : 1))"
+  elif [ "$minutes" -lt 1440 ]; then
+    printf '%d h %d min' "$((minutes / 60))" "$((minutes % 60))"
+  else
+    printf '%d d %d h' "$((minutes / 1440))" "$((minutes % 1440 / 60))"
+  fi
+}
+
 # The epoch milliseconds at which a note created at $2 with <when> $1 is due.
 due_time() {
   local LC_ALL=C
@@ -167,13 +179,16 @@ due_time() {
     [ "$ahead" -le "$MAX_AHEAD_MS" ] || return 1
     printf '%s' "$((created + ahead))"
   elif [[ "$when" =~ $clock ]]; then
-    # The first coming minute that reads so on this computer's clock. Asking
-    # minute by minute needs no date arithmetic, which differs between systems,
-    # and holds across a change to or from summer time.
+    # The first minute that reads so on this computer's clock, of those that began
+    # less than 120 seconds ago or are still to come. One that has begun means now:
+    # the time was asked for just before it passed. Asking minute by minute needs
+    # no date arithmetic, which differs between systems, and holds across a change
+    # to or from summer time.
     [ ${#when} -eq 5 ] || when="0${when}"
     jq -n --arg at "$when" --argjson created "$created" '
-      ((($created / 60000 | floor) + 1) * 60) as $next
-      | first(range($next; $next + 259200; 60) | select(strflocaltime("%H:%M") == $at)) * 1000'
+      (((($created - 120000) / 60000 | floor) + 1) * 60) as $from
+      | first(range($from; $from + 259200; 60) | select(strflocaltime("%H:%M") == $at)) * 1000
+      | if . < $created then $created else . end'
   else
     return 1
   fi
@@ -198,7 +213,12 @@ add_note() {
     esac
   done
 
-  created="$(jq -n 'now * 1000 | floor')"
+  # The tests set the clock here (epoch milliseconds); nothing else does.
+  if [[ "${SENTINEL_NOTE_TEST_NOW_MS:-}" =~ ^[1-9][0-9]{12}$ ]]; then
+    created="$SENTINEL_NOTE_TEST_NOW_MS"
+  else
+    created="$(jq -n 'now * 1000 | floor')"
+  fi
   due="$(due_time "$when" "$created")" ||
     fail 2 "note: bad time '${when}': use now, +<N>m, +<N>h, +<N>d (at most 30 days), H:MM or HH:MM"
 
@@ -241,11 +261,12 @@ add_note() {
     fail 1 "note: could not write the note in ${NOTES_DIR}"
   fi
 
-  if [ "$when" = "now" ]; then
+  if [ "$due" -le "$created" ]; then
     printf 'Note %s for %s is due now.\n' "$id" "$BOT"
   else
-    printf 'Note %s for %s is due %s (local time).\n' "$id" "$BOT" \
-      "$(jq -nr --argjson due "$due" '$due / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M")')"
+    printf 'Note %s for %s is due %s (local time), in %s.\n' "$id" "$BOT" \
+      "$(jq -nr --argjson due "$due" '$due / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M")')" \
+      "$(time_span "$((due - created))")"
   fi
 }
 

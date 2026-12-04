@@ -94,7 +94,7 @@ function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; cu
 function noteInstructions(sentinelDir: string, bot = BOT): string[] {
   const note = `'${sentinelDir}/note' '${bot}'`
   return [
-    `You can come back to something later on your own. To be woken with a note at a later time, run exactly: ${note} '<when>' --from-bot '<what to do then>' with <when> as +30m, +2h, +1d or a time of day such as 15:00. The note wakes you even if this session has ended by then. Write it so that it makes sense on its own: by then you may be in another conversation or project. Do this when the user asks to be reminded or told later, or when you said you would check back, and say in your reply that you set it and for when. Do not set one just to stay active.`,
+    `You can come back to something later on your own. To be woken with a note at a later time, run exactly: ${note} '<when>' --from-bot '<what to do then>' with <when> as +30m, +2h or +1d counted from now, or a time of day such as 15:00 only when the user named a clock time. The command answers with the time it understood: check it. The note wakes you even if this session has ended by then. Write it so that it makes sense on its own: by then you may be in another conversation or project. Do this when the user asks to be reminded or told later, or when you said you would check back, and say in your reply that you set it and for when. Do not set one just to stay active.`,
     `If the user sends '/notes': run exactly: ${note} --list and reply with what it prints. If the user sends '/notes clear': run exactly: ${note} --cancel all and confirm.`,
     'Other Claude Code sessions of the same owner may be running on this computer. If you have the ListAgents and SendMessage tools, use them when the user asks about their sessions, asks you to pass something on, or asks you to keep several of them working toward one goal.',
     "ListAgents shows each session's name and whether it is busy or idle, and the name you are listed under yourself. SendMessage with a session's name reaches it; add notify_when_idle to hear when it finishes.",
@@ -4474,14 +4474,14 @@ describe('note.sh', () => {
     })
   }
 
-  for (const [when, ms] of [['+1m', 60_000], ['+30m', 1_800_000], ['+2h', 7_200_000], ['+1d', 86_400_000], ['+30d', 2_592_000_000], ['+720h', 2_592_000_000], ['+43200m', 2_592_000_000]] as const) {
+  for (const [when, ms, span] of [['+1m', 60_000, '1 min'], ['+30m', 1_800_000, '30 min'], ['+2h', 7_200_000, '2 h 0 min'], ['+1d', 86_400_000, '1 d 0 h'], ['+30d', 2_592_000_000, '30 d 0 h'], ['+720h', 2_592_000_000, '30 d 0 h'], ['+43200m', 2_592_000_000, '30 d 0 h']] as const) {
     test(`${when} is due that much after its creation`, () => {
       const r = note([NOTE_BOT, when, 'x'])
       expect(r.code).toBe(0)
       const n = only()
       expect(n.due - n.created).toBe(ms)
       const printed = new Date(n.due).toISOString().slice(0, 16).replace('T', ' ')
-      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${printed} (local time).\n`)
+      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${printed} (local time), in ${span}.\n`)
     })
   }
 
@@ -4492,28 +4492,71 @@ describe('note.sh', () => {
     })
   }
 
-  for (const [written, read] of [['9:00', '09:00'], ['0:05', '00:05'], ['09:00', '09:00'], ['19:59', '19:59']]) {
-    test(`the time of day ${written} is read as ${read}`, () => {
-      expect(note([NOTE_BOT, written, 'x']).code).toBe(0)
-      expect(new Date(only().due).toISOString().slice(11, 16)).toBe(read)
+  // The clock is given to note, so that nothing here depends on when the tests run.
+  const noteAt = (now: string, when: string, TZ = 'UTC') =>
+    note([NOTE_BOT, when, 'x'], { env: { TZ, SENTINEL_NOTE_TEST_NOW_MS: String(Date.parse(now)) } })
+  const expectDue = (r: ReturnType<typeof note>, now: string, due: string, printed: string) => {
+    expect(r.code).toBe(0)
+    const n = only()
+    expect(n.created).toBe(Date.parse(now))
+    expect(new Date(n.due).toISOString()).toBe(new Date(due).toISOString())
+    expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${printed}.\n`)
+  }
+
+  for (const [name, now, when, due, printed] of [
+    ['one minute ahead', '2027-01-05T22:50:00Z', '22:51', '2027-01-05T22:51:00Z', '2027-01-05 22:51 (local time), in 1 min'],
+    ['seconds ahead', '2027-01-05T22:50:59.500Z', '22:51', '2027-01-05T22:51:00Z', '2027-01-05 22:51 (local time), in 1 min'],
+    ['hours ahead, counted in whole minutes', '2027-01-05T13:00:05Z', '15:00', '2027-01-05T15:00:00Z', '2027-01-05 15:00 (local time), in 1 h 59 min'],
+    ['written with one digit', '2027-01-05T08:00:00Z', '9:00', '2027-01-05T09:00:00Z', '2027-01-05 09:00 (local time), in 1 h 0 min'],
+    ['just after midnight, asked just before', '2027-01-05T23:59:30Z', '0:00', '2027-01-06T00:00:00Z', '2027-01-06 00:00 (local time), in 1 min'],
+    ['120 seconds past, so tomorrow', '2027-01-05T22:53:00Z', '22:51', '2027-01-06T22:51:00Z', '2027-01-06 22:51 (local time), in 23 h 58 min'],
+    ['121 seconds past, so tomorrow', '2027-01-05T22:53:01Z', '22:51', '2027-01-06T22:51:00Z', '2027-01-06 22:51 (local time), in 23 h 57 min'],
+  ] as const) {
+    test(`the time of day ${name}`, () => {
+      expectDue(noteAt(now, when), now, due, printed)
     })
   }
 
-  // Kolkata is UTC+05:30 all year, so the expected time needs no time zone data.
-  for (const [name, offset] of [['two hours ahead', 120], ['two hours ago', -120], ['this very minute', 0]] as const) {
-    test(`HH:MM ${name} is the next such local time`, () => {
-      const SHIFT = 330 * 60_000
-      const now = Date.now()
-      const wall = new Date(now + SHIFT + offset * 60_000).toISOString().slice(11, 16)
-      const r = note([NOTE_BOT, wall, 'x'], { env: { TZ: 'Asia/Kolkata' } })
+  for (const [name, now, when] of [
+    ['this very instant', '2027-01-05T22:51:00Z', '22:51'],
+    ['a few seconds past', '2027-01-05T22:51:03Z', '22:51'],
+    ['119 seconds past', '2027-01-05T22:52:59Z', '22:51'],
+    ['just before midnight, asked just after', '2027-01-06T00:00:30Z', '23:59'],
+  ] as const) {
+    test(`the time of day ${name} is due now`, () => {
+      const r = noteAt(now, when)
       expect(r.code).toBe(0)
       const n = only()
-      expect(n.due % 60_000).toBe(0)
-      expect(n.due).toBeGreaterThan(n.created)
-      expect(n.due - n.created).toBeLessThanOrEqual(86_400_000)
-      const local = new Date(n.due + SHIFT).toISOString()
-      expect(local.slice(11, 16)).toBe(wall)
-      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${local.slice(0, 10)} ${wall} (local time).\n`)
+      expect([n.created, n.due]).toEqual([Date.parse(now), Date.parse(now)])
+      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due now.\n`)
+    })
+  }
+
+  // Kolkata is UTC+05:30 all year.
+  test('the time of day is read on the local clock', () => {
+    const now = '2027-01-05T10:00:00Z'
+    expectDue(noteAt(now, '16:00', 'Asia/Kolkata'), now, '2027-01-05T10:30:00Z', '2027-01-05 16:00 (local time), in 30 min')
+  })
+
+  // In New York the clock goes from 02:00 to 03:00 on 2027-03-14.
+  for (const [name, now, when] of [
+    ['still to be skipped', '2027-03-14T06:00:00Z', '02:30'],
+    ['skipped a moment ago', '2027-03-14T07:00:30Z', '02:59'],
+  ] as const) {
+    test(`a time of day ${name} by summer time is due the day after`, () => {
+      expect(noteAt(now, when, 'America/New_York').code).toBe(0)
+      expect(new Date(only().due).toISOString()).toBe(`2027-03-15T0${Number(when.slice(0, 2)) + 4}:${when.slice(3)}:00.000Z`)
+    })
+  }
+
+  for (const [when, span] of [
+    ['+59m', '59 min'], ['+60m', '1 h 0 min'], ['+135m', '2 h 15 min'], ['+1439m', '23 h 59 min'],
+    ['+1440m', '1 d 0 h'], ['+1499m', '1 d 0 h'], ['+25h', '1 d 1 h'],
+  ] as const) {
+    test(`the answer to ${when} says in ${span}`, () => {
+      const r = noteAt('2027-01-05T00:00:00Z', when)
+      expect(r.code).toBe(0)
+      expect(r.stdout).toEndWith(`(local time), in ${span}.\n`)
     })
   }
 

@@ -1412,8 +1412,10 @@ function cleanNoteText(text: string): string {
   return text.replace(/\r\n|[\r\u2028\u2029]/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim()
 }
 
-// A whole number of milliseconds that a Date can hold.
-const isNoteTime = (value: unknown) => Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 8.64e15
+// The rules here and in the scripts' reading of a note (note.sh, doctor.sh) are the same.
+const NOTE_TIME_MAX = 253_402_300_799_999  // The last millisecond of the year 9999
+const NOTE_SET_ASIDE_RE = /^[0-9]{13}-[0-9a-f]{8}\.json\.failed$/
+const isNoteTime = (value: unknown) => Number.isInteger(value) && (value as number) >= 0 && (value as number) <= NOTE_TIME_MAX
 
 /** The note in a file, or why it is not one. */
 function readNoteFile(path: string, id: string): Note | string {
@@ -1434,7 +1436,8 @@ function readNoteFile(path: string, id: string): Note | string {
   const text = cleanNoteText(raw.text)
   if (!text) return 'its text is empty'
   if (Array.from(text).length > NOTE_TEXT_MAX) return 'its text is too long'
-  const origin = typeof raw.origin === 'string' && NOTE_ORIGIN_RE.test(raw.origin) ? raw.origin : ''
+  if (typeof raw.origin !== 'string') return 'its origin is not text'
+  const origin = NOTE_ORIGIN_RE.test(raw.origin) ? raw.origin : ''
   return { id, due: raw.due, created: raw.created, from: raw.from, origin, text }
 }
 
@@ -1446,10 +1449,10 @@ export function readNotes(botName: string, sentinelDir = SENTINEL_DIR): { notes:
   let names: string[]
   try { names = readdirSync(dir) } catch { return { notes, bad } }
   for (const name of names.sort()) {
-    if (name.startsWith('.')) continue  // A note being written
+    // A note being written, or one set aside after failed wakes.
+    if (name.startsWith('.') || NOTE_SET_ASIDE_RE.test(name)) continue
     const id = name.match(NOTE_FILE_RE)?.[1]
-    const read = id ? readNoteFile(join(dir, name), id)
-      : name.endsWith('.json.failed') ? 'set aside after failed wakes' : 'not a note file name'
+    const read = id ? readNoteFile(join(dir, name), id) : 'not a note file name'
     if (typeof read === 'string') bad.push({ name, why: read })
     else notes.push(read)
   }

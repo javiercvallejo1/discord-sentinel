@@ -379,10 +379,24 @@ describe('v23 readNotes', () => {
     expect(readNotes('test-n', root).bad.map(b => b.name)).toEqual([`${noteId(2)}.json`])
   })
 
+  // The same limits as the scripts' reading of a note.
+  test('takes the edges of the contract as notes', () => {
+    const last = 253_402_300_799_999
+    putNote(dir(), noteOf(1, { due: 0, created: 0 }))
+    putNote(dir(), noteOf(2, { due: last, created: 0 }))  // more than 30 days ahead
+    const full = JSON.stringify(noteOf(3, { due: 1 }))
+    writeFileSync(join(dir(), 'notes', `${noteId(3)}.json`), full.padEnd(65_536, ' '))
+    writeFileSync(join(dir(), 'notes', `${noteId(4)}.json`), JSON.stringify(noteOf(4)).padEnd(65_537, ' '))
+    const { notes, bad } = readNotes('test-n', root)
+    expect(notes.map(n => n.id)).toEqual([noteId(1), noteId(3), noteId(2)])
+    expect(bad.map(b => b.name)).toEqual([`${noteId(4)}.json`])
+  })
+
   test('reports what is not a note, ignores what is being written, and removes nothing', () => {
     const wrong: Array<object & { id: string }> = [
       noteOf(1, { text: ' \u0001 ' }), noteOf(2, { from: 'someone' as any }), noteOf(3, { due: 1.5 }),
-      noteOf(4, { created: '1' as any }), { ...noteOf(5), extra: 1 }, noteOf(6, { due: 1e20 }),
+      noteOf(4, { created: '1' as any }), { ...noteOf(5), extra: 1 }, noteOf(6, { due: 253_402_300_800_000 }),
+      noteOf(16, { origin: 7 as any }), noteOf(17, { created: -1 }),
     ]
     for (const note of wrong) putNote(dir(), note)
     const { text: _, ...short } = noteOf(7)
@@ -397,7 +411,7 @@ describe('v23 readNotes', () => {
     const before = readdirSync(join(dir(), 'notes')).sort()
     const { notes, bad } = readNotes('test-n', root)
     expect(notes).toEqual([])
-    expect(bad.map(b => b.name).sort()).toEqual(before.filter(n => !n.startsWith('.')))
+    expect(bad.map(b => b.name).sort()).toEqual(before.filter(n => !n.startsWith('.') && n !== `${noteId(10)}.json.failed`))
     for (const { why } of bad) expect(why).toBeTruthy()
     expect(readdirSync(join(dir(), 'notes')).sort()).toEqual(before)
   })

@@ -81,7 +81,8 @@ TOOL_NAME=$(input_string '.tool_name') || block "the hook input is not valid"
 # ── The bot's own control commands ──────────────────────────────────────────
 # bot-hook.sh tells the model to run exactly one command to go to sleep, one to
 # start a new conversation and one to continue another. Their paths and the bot name may contain a keyword
-# below, so those exact strings are exempt. Never a pattern.
+# below, so those exact strings are exempt. Never a pattern. The same holds for
+# the note commands, where only the time and the quoted text vary.
 
 # $1 as one single-quoted shell word. Keep identical to bot-hook.sh.
 shell_quote() {
@@ -104,6 +105,77 @@ is_listed_project() {
   grep -qxF -- "$name" "$list" 2>/dev/null
 }
 
+# Set TRIMMED to $1 without surrounding whitespace. Only what the shell skips:
+# space, tab and newline. \r, \f and \v are part of a word for bash, so a command
+# that has one is a different command.
+trim_blanks() {
+  TRIMMED="$1"
+  while :; do
+    case "$TRIMMED" in
+      ' '* | $'\t'* | $'\n'*) TRIMMED="${TRIMMED#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$TRIMMED" in
+      *' ' | *$'\t' | *$'\n') TRIMMED="${TRIMMED%?}" ;;
+      *) break ;;
+    esac
+  done
+}
+
+# True when $1 is a <when> that note takes: now, +<N>m|h|d up to 30 days, HH:MM.
+is_note_time() {
+  local LC_ALL=C
+  local relative='^\+([1-9][0-9]{0,4})([mhd])$'
+  local clock='^([01][0-9]|2[0-3]):[0-5][0-9]$'
+  local limit
+  if [ "$1" = "now" ] || [[ "$1" =~ $clock ]]; then
+    return 0
+  fi
+  [[ "$1" =~ $relative ]] || return 1
+  case "${BASH_REMATCH[2]}" in
+    m) limit=43200 ;;
+    h) limit=720 ;;
+    d) limit=30 ;;
+  esac
+  [ "${BASH_REMATCH[1]}" -le "$limit" ]
+}
+
+# True only if $1, without surrounding whitespace, is one of the three note
+# commands bot-hook.sh tells this bot about: list, cancel all, or a follow-up
+# whose time and text are each one single-quoted word. The whole string is
+# accounted for: the text cannot end its quotes, and nothing may follow it.
+is_own_note_command() {
+  local LC_ALL=C
+  local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+  local dir prefix rest when text q="'"
+  [[ "$bot" =~ $name_re ]] || return 1
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
+  [ -n "$dir" ] || return 1
+  prefix="$(shell_quote "${dir}/note") $(shell_quote "$bot") "
+  # 2000 characters of text are at most 8000 bytes; anything longer is refused by
+  # note anyway, and trimming a very long string is slow.
+  [ ${#1} -le $((${#prefix} + 9000)) ] || return 1
+  trim_blanks "$1"
+  case "$TRIMMED" in
+    "$prefix"*) rest="${TRIMMED#"$prefix"}" ;;
+    *) return 1 ;;
+  esac
+  if [ "$rest" = "--list" ] || [ "$rest" = "--cancel all" ]; then
+    return 0
+  fi
+  local re="^${q}([^${q}]*)${q} --from-bot ${q}([^${q}]+)${q}\$"
+  [[ "$rest" =~ $re ]] || return 1
+  when="${BASH_REMATCH[1]}"
+  text="${BASH_REMATCH[2]}"
+  case "$text" in
+    *\\* | *'`'* | *'$'*) return 1 ;;
+  esac
+  [[ "$text" =~ [[:cntrl:]] ]] && return 1
+  is_note_time "$when"
+}
+
 # True only if $1, without surrounding whitespace, is one of this bot's control
 # commands: touch '<sentinel dir>/run/<bot>/sleep', '.../new' or '.../continue', or
 # '.../switch/<name>' for a project the bot lists in run/<bot>/projects.txt.
@@ -118,20 +190,8 @@ is_own_control_command() {
   # The margin below covers the other words.
   expected="touch $(shell_quote "${dir}/run/${bot}/sleep")"
   [ ${#command} -le $((${#expected} + 256)) ] || return 1
-  # Only what the shell skips: space, tab and newline. \r, \f and \v are part of a
-  # word for bash, so a command that has one is a different command.
-  while :; do
-    case "$command" in
-      ' '* | $'\t'* | $'\n'*) command="${command#?}" ;;
-      *) break ;;
-    esac
-  done
-  while :; do
-    case "$command" in
-      *' ' | *$'\t' | *$'\n') command="${command%?}" ;;
-      *) break ;;
-    esac
-  done
+  trim_blanks "$command"
+  command="$TRIMMED"
   for word in sleep new continue; do
     expected="touch $(shell_quote "${dir}/run/${bot}/${word}")"
     if [ "$command" = "$expected" ]; then
@@ -167,7 +227,7 @@ FILE=""
 case "$TOOL_NAME" in
   Bash)
     CMD=$(input_string '.tool_input.command') || block "the Bash command could not be read"
-    if is_own_control_command "$CMD"; then
+    if is_own_control_command "$CMD" || is_own_note_command "$CMD"; then
       allow
     fi
     shopt -s nocasematch

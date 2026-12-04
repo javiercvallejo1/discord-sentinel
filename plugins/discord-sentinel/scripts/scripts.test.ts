@@ -2243,7 +2243,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
-      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'memory', 'conversation', 'relay', 'logs']) {
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'memory', 'conversation', 'notes', 'relay', 'logs']) {
         expect([id, r.find('PASS', id).length]).toEqual([id, 1])
       }
       expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
@@ -2455,7 +2455,7 @@ describe('doctor.sh', () => {
       test('valid projects: one PASS naming them, and the project and trust checks run for every folder', () => {
         const alpha = folder('alpha'), beta = folder('beta')
         trust(project, alpha, beta)
-        oneBot({ projects: { alpha, beta } })
+        oneBot({ projects: { alpha, beta }, session_messages: 'accept' })
         const r = doctor()
         expect(lines(r, 'projects')).toEqual(['PASS projects — test-one: 2 projects besides default: alpha, beta'])
         expect(lines(r, 'project')).toEqual([
@@ -2575,6 +2575,70 @@ describe('doctor.sh', () => {
           'WARN projects — test-three: "projects" i',
         ])
       })
+    })
+
+    describe('the notes check', () => {
+      const notesDir = () => inTarget('run/test-one/notes')
+      const ID = (n: number) => `${String(n).padStart(13, '0')}-0000000a`
+      const place = (id: string, extra: Record<string, unknown> = {}, name = `${id}.json`) =>
+        put(join(notesDir(), name), JSON.stringify(
+          { id, due: Date.UTC(2030, 0, 2, 3, 4), created: 1, from: 'bot', origin: '', text: 'x', ...extra }))
+      const run = () => doctor([], { env: { TZ: 'Asia/Kolkata' } })
+      const notes = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / notes — /.test(l))
+
+      test('no folder and an empty folder both mean no notes pending', () => {
+        expect(notes(run())).toEqual(['PASS notes — test-one: no notes pending'])
+        mkdirSync(notesDir(), { recursive: true })
+        put(join(notesDir(), `.tmp-${ID(1)}`), '{')
+        expect(notes(run())).toEqual(['PASS notes — test-one: no notes pending'])
+      })
+
+      test('counts the pending notes and says when the next is due, in local time', () => {
+        place(ID(1), { due: Date.UTC(2031, 0, 1) })
+        place(ID(2))
+        const r = run()
+        expect(notes(r)).toEqual(['PASS notes — test-one: 2 pending, next due 2030-01-02 08:34'])
+        expect(r.code).toBe(0)
+      })
+
+      test('warns about files that are not notes, instead of passing', () => {
+        place(ID(1))
+        place(ID(2), { from: 'x' })
+        put(join(notesDir(), 'stray.txt'), 'x')
+        const r = run()
+        expect(notes(r)).toEqual(['WARN notes — test-one: 2 file(s) in run/test-one/notes are not valid notes'])
+        expect(r.code).toBe(0)
+      })
+
+      test('counts the notes set aside apart, in one more line', () => {
+        place(ID(1), {}, `${ID(1)}.json.failed`)
+        place(ID(2), {}, `${ID(2)}.json.failed`)
+        const SET_ASIDE = 'WARN notes — test-one: 2 note(s) were set aside after failed wakes (run/test-one/notes/*.failed)'
+        expect(notes(run())).toEqual(['PASS notes — test-one: no notes pending', SET_ASIDE])
+        put(join(notesDir(), 'x.failed'), 'x')
+        expect(notes(run())).toEqual(['WARN notes — test-one: 1 file(s) in run/test-one/notes are not valid notes', SET_ASIDE])
+      })
+    })
+
+    describe('the sessions check', () => {
+      const sessions = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / sessions — /.test(l))
+      const WARNING = 'WARN sessions — test-one: a message from a session in another permission mode waits in a dialog nobody sees; set session_messages to "accept" or "refuse" in bots.json'
+      for (const [name, extra, wanted] of [
+        ['accept', { session_messages: 'accept' }, 'PASS sessions — test-one: messages from your other sessions are delivered'],
+        ['refuse', { session_messages: 'refuse' }, 'PASS sessions — test-one: messages from other sessions are refused'],
+        ['absent', {}, WARNING],
+        ['another word', { session_messages: 'yes' }, WARNING],
+        ['another case', { session_messages: 'Accept' }, WARNING],
+        ['a list', { session_messages: ['accept'] }, WARNING],
+        ['a trailing newline', { session_messages: 'accept\n' }, WARNING],
+      ] as const) {
+        test(`${name}`, () => {
+          oneBot(extra)
+          const r = doctor()
+          expect(sessions(r)).toEqual([wanted])
+          expect(r.code).toBe(0)
+        })
+      }
     })
 
     describe('the conversation check', () => {

@@ -1,6 +1,6 @@
 # Discord Sentinel
 
-Run Claude Code sessions from Discord DMs. A background daemon keeps your bots online; a DM to an idle bot starts a Claude Code session in that bot's project, and the session answers you. No Claude process runs until your DM arrives.
+Run Claude Code sessions from Discord DMs. A background daemon keeps your bots online; a DM to an idle bot starts a Claude Code session in that bot's project, and the session answers you. No Claude process runs until your DM arrives or a note for the bot is due. Scripts, your other sessions and the bots themselves can leave such notes, and a bot can work with your other Claude Code sessions.
 
 ```bash
 claude plugin marketplace add javiercvallejo1/discord-sentinel

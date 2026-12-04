@@ -12,7 +12,7 @@ function frontmatter(markdown: string): string {
   return markdown.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
 }
 
-const { renderMessage } = await import('./sentinel/sentinel.ts')
+const { MESSAGES, renderMessage } = await import('./sentinel/sentinel.ts')
 
 describe('plugin manifests', () => {
   test('no command uses the ignored allowed_tools key', () => {
@@ -116,7 +116,7 @@ describe('plugin manifests', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
     expect(section).toBeDefined()
-    expect(['/sleep', '/new', '/project'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
+    expect(['/sleep', '/new', '/continue', '/project'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
   })
 
   test('the README has a section on limiting a bot\'s plugins', () => {
@@ -250,6 +250,67 @@ describe('plugin manifests', () => {
     for (const key of ['new_done', 'already_idle', 'new_failed']) {
       expect(readme).toContain(renderMessage(key, { label: 'Agent 1' }))
     }
+  })
+
+  test('the README quotes the /continue notices as the daemon sends them', () => {
+    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    const vars = { label: 'Agent 1', when: '2 hours ago', path: '/home/me/code/app' }
+    for (const key of ['continue_done', 'continue_none', 'continue_failed']) {
+      // renderMessage gives back the key of a message that does not exist.
+      expect(MESSAGES[key]).toBeDefined()
+      expect(readme).toContain(renderMessage(key, vars))
+    }
+  })
+
+  describe('the pin wording for /continue', () => {
+    const wording = 'the next message picks up a conversation chosen with /continue'
+
+    test('doctor.md has it in the pin row', () => {
+      const row = readFileSync(join(COMMANDS_DIR, 'doctor.md'), 'utf8').split('\n').find(line => line.startsWith('| `pin` |'))
+      expect(row).toContain(wording)
+    })
+
+    test('doctor.sh prints it', () => {
+      const script = readFileSync(join(PLUGIN_ROOT, 'scripts', 'doctor.sh'), 'utf8')
+      expect(script).toContain(`report PASS pin "\${bot}: ${wording}"`)
+    })
+  })
+
+  describe('reply context', () => {
+    const shared = [
+      'in reply to: ', 'replied-to attachments: ', 'use download_attachment with', 'replied-to message:',
+      '=== END OF REPLIED-TO MESSAGE ===', '(you, this bot)', '(no text)',
+      'an earlier message that is no longer available',
+    ]
+    const missing = (path: string, needles: string[]) => {
+      const source = readFileSync(join(PLUGIN_ROOT, path), 'utf8')
+      return needles.filter(needle => !source.includes(needle))
+    }
+
+    test('the README has a section showing what the bot receives', () => {
+      const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+      const section = readme.split(/^## /m).find(s => s.startsWith('Replying to an earlier message'))
+      expect(section).toBeDefined()
+      const needles = [
+        ...shared.filter(needle => needle !== 'an earlier message that is no longer available'),
+        'no longer available', '4000', 'asleep or awake', 'reply=lookup-failed',
+        '\n> <first line of the message>\n> <second line>\n', '`> (no text)`',
+      ]
+      expect(needles.filter(needle => !section!.includes(needle))).toEqual([])
+    })
+
+    test('the daemon writes those lines', () => {
+      expect(missing('sentinel/sentinel.ts', shared)).toEqual([])
+    })
+
+    test('the prompt hook prints those lines and logs a failed lookup', () => {
+      // The hook builds its "no longer available" sentence from two parts, so each part is pinned.
+      const needles = [
+        ...shared.filter(needle => needle !== 'an earlier message that is no longer available'),
+        'is a reply to an earlier message', ' that is no longer available.', 'reply=lookup-failed',
+      ]
+      expect(missing('scripts/bot-hook.sh', needles)).toEqual([])
+    })
   })
 
   test('/doctor lists the plugins, conversation and projects checks', () => {

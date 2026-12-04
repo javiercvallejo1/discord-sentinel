@@ -681,7 +681,12 @@ check_pin() {
   fi
   transcript="$(jq -r '.transcript_path | strings' "$file" 2>/dev/null)"
   if [ -n "$transcript" ] && [ -f "$transcript" ]; then
-    report PASS pin "${bot}: saved conversation found"
+    # Written by the daemon for /continue; the session that starts rewrites it.
+    if jq -e '.source == "continue"' "$file" >/dev/null 2>&1; then
+      report PASS pin "${bot}: the next message picks up a conversation chosen with /continue"
+    else
+      report PASS pin "${bot}: saved conversation found"
+    fi
   else
     report WARN pin "${bot}: the saved conversation's transcript is missing; the next session starts a fresh conversation"
   fi

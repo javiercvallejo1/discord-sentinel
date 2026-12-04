@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.3.0] - Unreleased
+
+Updating from 2.2 needs nothing in `bots.json`: `/update`. All of it applies from a bot's next session: a session already running when the daemon updates keeps its old settings and instructions until it ends.
+
+### Added
+
+- **Notes.** Anything on this computer can leave a note for a bot with the new `note` command (`~/.claude/discord-sentinel/note`), due now or later. A due note wakes a sleeping bot, which tells you about it in Discord. A note stays until a session has finished a turn with it, so it is delivered at least once. An awake bot gets it once it has been idle for a minute: its session ends and starts again on the same conversation. At most 20 notes pending per bot, at most 30 days ahead, and at most 6 wakes for notes an hour and 24 a day. `/tell <bot> <text>` leaves a note from a Claude Code session.
+- **Follow-ups.** Ask a bot to remind you or to report back later, and it leaves a follow-up note for itself.
+- **`/notes`**, sent to a bot, lists its pending notes; `/notes clear` cancels them.
+- **A fixed session name.** A conversation a bot starts is listed as `bot-<name>`, so your other sessions can reach it while it is awake. A conversation it joined or already had keeps its name.
+- **`session_messages`** per bot (`"accept"` or `"refuse"`): what happens to messages from your other sessions. Without it, a message from a session in another permission mode waits in a dialog nobody sees, and expires.
+- Bots are told how to work with your other sessions: a bot speaks there as a colleague, not as you.
+- `/doctor` reports each bot's notes and its `session_messages` setting.
+
 ## [2.2.0] - 2026-12-03
 
 Updating from 2.1 needs nothing in `bots.json`: `/update`. Both features apply from a bot's next session: the daemon writes a session's settings and instructions when it starts it, so a session already running when the daemon updates keeps the old ones until it ends.

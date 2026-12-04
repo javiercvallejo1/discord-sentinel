@@ -94,7 +94,7 @@ describe('plugin manifests', () => {
     const keys = [
       'token', 'label', 'project', 'model', 'effort', 'permission_mode',
       'idle_timeout_minutes', 'timeout_hours', 'approval_channel', 'auto_recover_rate_limit',
-      'plugins', 'new_conversation_after_hours', 'projects',
+      'plugins', 'new_conversation_after_hours', 'projects', 'session_messages',
     ]
     expect(keys.filter(key => !readme.includes(`\`${key}\``))).toEqual([])
   })
@@ -116,7 +116,7 @@ describe('plugin manifests', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
     expect(section).toBeDefined()
-    expect(['/sleep', '/new', '/continue', '/project'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
+    expect(['/sleep', '/new', '/continue', '/project', '/notes', '/notes clear'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
   })
 
   test('the README has a section on limiting a bot\'s plugins', () => {
@@ -354,6 +354,115 @@ describe('plugin manifests', () => {
     for (const name of ['configure.md', 'bots.md']) {
       expect(readFileSync(join(COMMANDS_DIR, name), 'utf8')).not.toContain('installed_plugins.json')
     }
+  })
+
+  // 2.3. The docs half of each pin passes on its own; the half that reads the code is separate.
+  describe('notes and other sessions', () => {
+    const read = (path: string) => readFileSync(join(PLUGIN_ROOT, path), 'utf8')
+    const readme = () => read('../../README.md')
+    const section = (title: string) => readme().split(/^## /m).find(s => s.startsWith(title)) ?? ''
+    const missing = (text: string, needles: string[]) => needles.filter(needle => !text.includes(needle))
+    const row = (path: string, id: string) => read(path).split('\n').find(line => line.startsWith(`| \`${id}\` |`)) ?? ''
+
+    const vars = { label: 'Agent 1', what: 'a follow-up it set', name: '1796300000000-0a1b2c3d.json.failed', n: '2' }
+    const notices = ['note_wake', 'note_wake_lost', 'note_given_up', 'notes_held', 'notes_list', 'notes_none', 'notes_cleared']
+    const noteOutput = ['is due now.', '(local time).', 'Cancel one with:', 'No notes pending for', 'its own follow-up', 'this computer']
+    const instructions = [
+      "If the user sends '/notes'", "If the user sends '/notes clear'", '--from-bot', '--origin',
+      'you cannot approve anything for them', 'at most 3 at a time',
+    ]
+    const doctorLines = {
+      notes: ['no notes pending', 'pending, next due', 'are not valid notes', 'were set aside after failed wakes'],
+      sessions: ['messages from your other sessions are delivered', 'messages from other sessions are refused', 'waits in a dialog nobody sees'],
+    }
+
+    test('the README has a section on notes and follow-ups', () => {
+      expect(missing(section('Notes and follow-ups'), [
+        'note agent-1 now', 'note agent-1 +2h', 'note agent-1 15:00', '--origin', 'cron', 'launchd', '`--list`', '`--cancel',
+        '20 pending', '30 days', '6 wakes', '24', '2000', '`/notes`', '`/notes clear`', 'idle for a minute', 'same conversation',
+        'follow-up', 'never your approval', 'finished a turn cleanly', 'at least once',
+      ])).toEqual([])
+      expect(section('Notes and follow-ups')).not.toContain('session that got it is ready')
+    })
+
+    test('the README has a section on working with your other sessions', () => {
+      const text = section('Working with your other sessions')
+      expect(missing(text, [
+        '`bot-agent-1`', '`session_messages`', '`"accept"`', '`"refuse"`', 'dialog', 'hidden screen', 'expires',
+        "another session's, not as yours", 'cannot approve',
+      ])).toEqual([])
+    })
+
+    test('the README lists /tell and links both new sections', () => {
+      expect(readme()).toContain('/discord-sentinel:tell <bot> <text>')
+      expect(missing(readme(), ['](#notes-and-follow-ups)', '](#working-with-your-other-sessions)'])).toEqual([])
+    })
+
+    test('/tell runs the deployed note with the text on standard input', () => {
+      const tell = read('commands/tell.md')
+      expect(missing(tell, ['SENTINEL_DIR', '.claude/discord-sentinel', '"$D/note"', 'now', '--origin', ' - < ', '/update'])).toEqual([])
+      expect(tell).not.toContain('CLAUDE_PLUGIN_ROOT')
+      expect(tell).not.toContain('<<')
+    })
+
+    test('doctor.md has the notes and sessions rows', () => {
+      for (const [id, needles] of Object.entries(doctorLines)) {
+        expect(missing(row('commands/doctor.md', id), needles)).toEqual([])
+      }
+    })
+
+    test('/bots and /configure cover notes and session_messages', () => {
+      expect(missing(read('commands/bots.md'), ['`notes` line', 'no notes pending', 'pending, next due'])).toEqual([])
+      expect(missing(read('commands/configure.md'), ['session_messages', '`accept`', '`refuse`', '`sessions`'])).toEqual([])
+    })
+
+    test('the changelog entry names what is new', () => {
+      const entry = read('../../CHANGELOG.md').split('## [2.2.0]')[0]
+      expect(missing(entry, [
+        '## [2.3.0]', '### Added', '`note`', 'follow-up', '`/notes`', '`bot-<name>`', '`session_messages`',
+        "next session", 'nothing in `bots.json`',
+      ])).toEqual([])
+    })
+
+    // 2.3: passes once the daemon/scripts lane is merged
+    test('the README quotes the note notices as the daemon sends them', () => {
+      for (const key of notices) {
+        // renderMessage gives back the key of a message that does not exist.
+        expect(MESSAGES[key]).toBeDefined()
+        expect(readme()).toContain(renderMessage(key, vars))
+      }
+    })
+
+    // 2.3: passes once the daemon/scripts lane is merged
+    test('the daemon has what the docs describe', () => {
+      expect(missing(read('sentinel/sentinel.ts'), [
+        "'/notes': 'notes'", 'session_messages', 'crossSessionInbound', '--name', 'its own follow-up', 'this computer',
+      ])).toEqual([])
+    })
+
+    // 2.3: passes once the daemon/scripts lane is merged
+    test('note.sh prints what the docs quote', () => {
+      expect(missing(read('scripts/note.sh'), [...noteOutput, '--list', '--cancel', '--from-bot', '--origin'])).toEqual([])
+    })
+
+    // 2.3: passes once the daemon/scripts lane is merged
+    test('note is deployed with the runtime files', () => {
+      expect(read('sentinel/runtime-files.txt').split('\n')).toContain('scripts/note.sh\tnote\t755')
+    })
+
+    // 2.3: passes once the daemon/scripts lane is merged
+    test('the session instructions say what the docs say', () => {
+      expect(missing(read('scripts/bot-hook.sh'), instructions)).toEqual([])
+    })
+
+    // 2.3: passes once the daemon/scripts lane is merged
+    test('doctor.sh prints the notes and sessions lines', () => {
+      const script = read('scripts/doctor.sh')
+      for (const [id, needles] of Object.entries(doctorLines)) {
+        expect(script).toMatch(new RegExp(`report (PASS|WARN) ${id} "`))
+        expect(missing(script, needles)).toEqual([])
+      }
+    })
   })
 
   test('plugin.json and package.json carry the same version', () => {

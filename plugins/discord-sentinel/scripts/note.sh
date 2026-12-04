@@ -8,7 +8,7 @@
 #   note <bot> --list
 #   note <bot> --cancel <id>|all
 #
-# <when>: now, +<N>m, +<N>h, +<N>d (up to 30 days ahead) or HH:MM (local time,
+# <when>: now, +<N>m, +<N>h, +<N>d (up to 30 days ahead), H:MM or HH:MM (local time,
 # the next such time).
 #
 # One file per note, run/<bot>/notes/<id>.json. Needs jq; no network, and the
@@ -155,7 +155,7 @@ due_time() {
   local LC_ALL=C
   local when="$1" created="$2" ahead
   local relative='^\+([1-9][0-9]{0,4})([mhd])$'
-  local clock='^([01][0-9]|2[0-3]):[0-5][0-9]$'
+  local clock='^([01]?[0-9]|2[0-3]):[0-5][0-9]$'
   if [ "$when" = "now" ]; then
     printf '%s' "$created"
   elif [[ "$when" =~ $relative ]]; then
@@ -170,6 +170,7 @@ due_time() {
     # The first coming minute that reads so on this computer's clock. Asking
     # minute by minute needs no date arithmetic, which differs between systems,
     # and holds across a change to or from summer time.
+    [ ${#when} -eq 5 ] || when="0${when}"
     jq -n --arg at "$when" --argjson created "$created" '
       ((($created / 60000 | floor) + 1) * 60) as $next
       | first(range($next; $next + 259200; 60) | select(strflocaltime("%H:%M") == $at)) * 1000'
@@ -199,7 +200,7 @@ add_note() {
 
   created="$(jq -n 'now * 1000 | floor')"
   due="$(due_time "$when" "$created")" ||
-    fail 2 "note: bad time '${when}': use now, +<N>m, +<N>h, +<N>d (at most 30 days) or HH:MM"
+    fail 2 "note: bad time '${when}': use now, +<N>m, +<N>h, +<N>d (at most 30 days), H:MM or HH:MM"
 
   [ $# -gt 0 ] || fail 2 "note: the text is empty"
   # Kept as a JSON string throughout, so that the shell never changes it. Read

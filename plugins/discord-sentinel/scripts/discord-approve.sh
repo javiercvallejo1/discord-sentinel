@@ -124,11 +124,11 @@ trim_blanks() {
   done
 }
 
-# True when $1 is a <when> that note takes: now, +<N>m|h|d up to 30 days, HH:MM.
+# True when $1 is a <when> that note takes: now, +<N>m|h|d up to 30 days, H:MM or HH:MM.
 is_note_time() {
   local LC_ALL=C
   local relative='^\+([1-9][0-9]{0,4})([mhd])$'
-  local clock='^([01][0-9]|2[0-3]):[0-5][0-9]$'
+  local clock='^([01]?[0-9]|2[0-3]):[0-5][0-9]$'
   local limit
   if [ "$1" = "now" ] || [[ "$1" =~ $clock ]]; then
     return 0

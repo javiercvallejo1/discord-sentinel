@@ -1829,6 +1829,8 @@ describe('discord-approve.sh', () => {
       ['a follow-up that holds keywords', () => set('git push --force; rm -rf x && reboot | "y" > z (año 😀) *')],
       ['a follow-up due now', () => set('force', 'now')],
       ['a follow-up at a time of day', () => set('force', '23:59')],
+      ['a follow-up at a one-digit hour', () => set('force', '9:00')],
+      ['a follow-up just after midnight', () => set('force', '0:05')],
       ['a follow-up in hours', () => set('force', '+2h')],
       ['a follow-up in 30 days', () => set('force', '+30d')],
       ['a long follow-up', () => set('force '.repeat(333))],
@@ -1869,6 +1871,9 @@ describe('discord-approve.sh', () => {
       ['a time too far ahead', () => set('x', '+31d')],
       ['a time with a command', () => set('x', '$(reboot)')],
       ['an impossible time of day', () => set('x', '24:00')],
+      ['a one-digit minute', () => set('x', '9:0')],
+      ['a three-digit hour', () => set('x', '009:00')],
+      ['a padded relative time', () => set('x', '+05m')],
       ['no --from-bot', () => `${note()} '+30m' 'x'`],
       ['--origin', () => `${note()} now --origin 'x' 'force'`],
       ['--origin after --from-bot', () => `${note()} 'now' --from-bot --origin 'x' 'force'`],
@@ -4480,10 +4485,17 @@ describe('note.sh', () => {
     })
   }
 
-  for (const when of ['+0m', '+31d', '+721h', '+43201m', '+999999999999999999999m', '+1s', '+1', '1m', '+-1m', '+1.5h', '+01m', '24:00', '12:60', '9:00', '12:00:00', 'soon', 'NOW', '', '+1m\n']) {
+  for (const when of ['+0m', '+31d', '+721h', '+43201m', '+999999999999999999999m', '+1s', '+1', '1m', '+-1m', '+1.5h', '+01m', '24:00', '12:60', '9:0', ':00', '009:00', '30:00', '12:00:00', 'soon', 'NOW', '', '+1m\n']) {
     test(`refuses the time ${JSON.stringify(when)}`, () => {
       refused(note([NOTE_BOT, when, 'x']), 2)
       expect(files()).toEqual([])
+    })
+  }
+
+  for (const [written, read] of [['9:00', '09:00'], ['0:05', '00:05'], ['09:00', '09:00'], ['19:59', '19:59']]) {
+    test(`the time of day ${written} is read as ${read}`, () => {
+      expect(note([NOTE_BOT, written, 'x']).code).toBe(0)
+      expect(new Date(only().due).toISOString().slice(11, 16)).toBe(read)
     })
   }
 

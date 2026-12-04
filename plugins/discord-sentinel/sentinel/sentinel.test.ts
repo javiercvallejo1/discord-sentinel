@@ -77,6 +77,7 @@ import {
   runDirFor,
   runPluginSync,
   selfCheckDaemon,
+  sessionMessagesProblem,
   spawnSession,
   startLockMonitor,
   type TickInput,
@@ -302,6 +303,32 @@ describe('v23 name', () => {
   test('never names a conversation it resumes or continues', () => {
     expect(line({ kind: 'continue' })).not.toContain('--name')
     expect(line({ kind: 'pinned', sessionId: '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9' })).not.toContain('--name')
+  })
+})
+
+// ── 2.3: messages from other sessions ────────────────────────────────────────
+describe('v23 session_messages', () => {
+  const settings = (sessionMessages: unknown) => buildBotSettings({ sentinelDir: '/s', botName: 'test-a', approval: false, sessionMessages }) as any
+
+  test('writes crossSessionInbound for accept and refuse, and nothing otherwise', () => {
+    expect(settings('accept').crossSessionInbound).toBe('accept')
+    expect(settings('refuse').crossSessionInbound).toBe('refuse')
+    for (const value of [undefined, null, 'Accept', 'yes', true, 1, ['accept']]) {
+      expect(settings(value)).not.toHaveProperty('crossSessionInbound')
+    }
+  })
+
+  test('says one thing about a value it ignores', () => {
+    expect(sessionMessagesProblem('test-a', 'always')).toBe('[test-a] session_messages must be "accept" or "refuse" — ignored')
+    for (const value of [undefined, null, 'accept', 'refuse']) expect(sessionMessagesProblem('test-a', value)).toBeNull()
+  })
+
+  test('is in status.json', () => {
+    const status = (session_messages?: string) => buildStatus({
+      version: '2.3.0', pid: 1, startedAt: 0, now: 0, defaultProject: '/p',
+      bots: new Map([['test-a', newBotState({ token: 't', label: 'A', ...(session_messages ? { session_messages } : {}) })]]),
+    }).bots['test-a'].session_messages
+    expect([status('accept'), status('refuse'), status(), status('nonsense')]).toEqual(['accept', 'refuse', 'default', 'default'])
   })
 })
 
@@ -3933,7 +3960,7 @@ describe('buildStatus', () => {
           label: 'Agent 1', status: 'idle', project: '/home/u/Documents',
           model: null, effort: null, permission_mode: 'bypass', session: null,
           plugins: null, new_conversation_after_hours: null, conversation: 'none',
-          projects: null, current_project: 'default',
+          projects: null, current_project: 'default', session_messages: 'default',
         },
       },
     })
@@ -4061,7 +4088,7 @@ describe('buildStatus', () => {
       label: 'A', status: 'active', project: '/p', model: 'opus', effort: 'high', permission_mode: 'manual',
       session: { pid: 456, started_at: '2026-12-01T10:00:00.000Z', session_id: UUID, ready: true },
       plugins: null, new_conversation_after_hours: null, conversation: 'none',
-      projects: null, current_project: 'default',
+      projects: null, current_project: 'default', session_messages: 'default',
     })
     expect(JSON.stringify(status)).not.toContain(token)
     expect(JSON.stringify(status)).not.toContain('wake-secret')

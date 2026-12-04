@@ -104,6 +104,7 @@ interface BotConfig {
   new_conversation_after_hours?: number  // A wake starts a new conversation when the saved one was last written more than this many hours ago. Omit for never.
   plugins?: string[]  // Plugins the bot's sessions keep besides Discord and remember: "name@marketplace" or a bare "name". Omit for no restriction; [] keeps only the Discord channel plugin and `remember`, which are always kept.
   projects?: Record<string, string>  // More project folders the bot can work in, one at a time: name to absolute folder. "default" is the bot's `project`.
+  session_messages?: string  // "accept" or "refuse" messages from other sessions. Omit for Claude Code's own default.
 }
 
 interface PoolConfig {
@@ -1022,6 +1023,7 @@ export interface StatusFile {
     plugins: string[] | null  // What the bot keeps besides Discord and remember, which are always kept; null for no restriction
     new_conversation_after_hours: number | null
     conversation: ConversationState
+    session_messages: 'accept' | 'refuse' | 'default'
     session: { pid: number; started_at: string; session_id: string | null; ready: boolean } | null
   }>
 }
@@ -1052,6 +1054,7 @@ export function buildStatus(i: {
       permission_mode: normalizePermissionMode(config.permission_mode),
       plugins: validPlugins(config.plugins),
       new_conversation_after_hours: conversationLimit(config.new_conversation_after_hours),
+      session_messages: sessionMessages(config.session_messages) ?? 'default',
       conversation: i.conversationOf?.(name) ?? conversationState(runDirFor(name), {
         folder: here.folder, hours: config.new_conversation_after_hours, named: here.named,
       }),
@@ -1354,6 +1357,17 @@ export function validPlugins(value: unknown): string[] | null {
   return Array.isArray(value) && value.every(entry => typeof entry === 'string') ? value : null
 }
 
+/** A bot's `session_messages` when it is one of the two values; null otherwise. */
+function sessionMessages(value: unknown): 'accept' | 'refuse' | null {
+  return value === 'accept' || value === 'refuse' ? value : null
+}
+
+/** The line to log about a `session_messages` that is set to something else. */
+export function sessionMessagesProblem(botName: string, value: unknown): string | null {
+  if (value === undefined || value === null || sessionMessages(value)) return null
+  return `[${botName}] session_messages must be "accept" or "refuse" — ignored`
+}
+
 /**
  * The plugins a bot session always keeps, by exact id: the one that carries the Discord
  * channel, and `remember`, which lets a bot keep what matters between conversations.
@@ -1398,10 +1412,12 @@ export function buildBotSettings(i: {
   plugins?: string[] | null  // The bot's own list; null or undefined for no restriction
   installedPlugins?: string[] | null  // What is installed; null when that is not known
   projectNames?: string[]  // The names a switch can be requested for (projects.txt); none when the bot has no projects
+  sessionMessages?: unknown  // The bot's `session_messages`, as written in bots.json
 }): {
   permissions: { allow: string[] }
   hooks: Record<string, unknown[]>
   enabledPlugins?: Record<string, false>
+  crossSessionInbound?: 'accept' | 'refuse'
 } {
   const script = (name: string) => `'${sq(join(i.sentinelDir, name))}'`
   const run = (command: string) => [{ type: 'command', command }]
@@ -1431,7 +1447,8 @@ export function buildBotSettings(i: {
     ...['sleep', 'new', 'continue'].map(name => `Bash(touch '${sq(join(runDir, name))}')`),
     ...(i.projectNames ?? []).map(name => `Bash(touch '${sq(join(runDir, 'switch', name))}')`),
   ]
-  const settings = { permissions: { allow }, hooks }
+  const inbound = sessionMessages(i.sessionMessages)
+  const settings = { permissions: { allow }, hooks, ...(inbound ? { crossSessionInbound: inbound } : {}) }
 
   // Only ever false: the file may switch a plugin off for this session, and
   // never on, which would override the owner's own choice elsewhere.
@@ -2257,6 +2274,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   const settings = buildBotSettings({
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
     projectNames: configured.length ? listed : [],  // The hook prints a switch command for each name only when the bot has projects
+    sessionMessages: config.session_messages,
   })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
@@ -3396,6 +3414,8 @@ async function syncBots() {
   for (const problem of problems) log(problem)
   for (const [name, bot] of Object.entries(registry)) {
     for (const problem of parseProjects(bot.projects).problems) log(`[${name}] ${problem}`)
+    const ignored = sessionMessagesProblem(name, bot.session_messages)
+    if (ignored) log(ignored)
   }
   poolConfig = config
   if (poolConfig.owner_id_malformed) log('owner_id must be a quoted string in bots.json — DMs are ignored until it is')

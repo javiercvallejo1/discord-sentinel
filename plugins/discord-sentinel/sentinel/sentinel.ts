@@ -151,6 +151,7 @@ export interface BotState {
   dmLookupFailedAt?: number
   dmLookupLoggedAt?: number
   noteWakes?: number[]  // Starts of the note wakes of the last 24 hours
+  noteRetryAt?: number  // After a note wake that did not get through: no other before this
   noteAttempts?: Map<string, number>  // Note id → wakes that carried it and never became ready
   notesHeldAt?: number  // When the owner was last told that notes are held back
 }
@@ -1537,6 +1538,9 @@ const NOTES_PER_WAKE = 10
 const NOTES_TEXT_PER_WAKE = 6000  // Code points; a single note is never longer
 const NOTE_ATTEMPTS = 3
 const NOTE_WAKE_SPACING_MS = 60_000
+// Longer after one that did not get through: a usage limit or a sign-in problem
+// must not set a note aside within minutes.
+const NOTE_RETRY_AFTER_MS = 900_000
 const NOTE_WAKES_PER_HOUR = 6
 const NOTE_WAKES_PER_DAY = 24
 const HOUR_MS = 60 * 60_000
@@ -1554,10 +1558,10 @@ function notesForOneWake(due: Note[]): Note[] {
 }
 
 /** Whether the limits allow a note wake now. Every wake reads the whole conversation again. */
-function noteGate(starts: number[], now: number): 'open' | 'too-soon' | 'limit' {
+function noteGate(starts: number[], now: number, retryAt = 0): 'open' | 'too-soon' | 'limit' {
   const within = (ms: number) => starts.filter(at => now - at < ms).length
   if (within(HOUR_MS) >= NOTE_WAKES_PER_HOUR || within(DAY_MS) >= NOTE_WAKES_PER_DAY) return 'limit'
-  return within(NOTE_WAKE_SPACING_MS) ? 'too-soon' : 'open'
+  return now < retryAt || within(NOTE_WAKE_SPACING_MS) ? 'too-soon' : 'open'
 }
 
 /** A turn of the session that received them ended cleanly: they are done with. */
@@ -1571,6 +1575,7 @@ function deleteDeliveredNotes(botName: string, state: BotState) {
     }
   }
   state.noteLaunch = undefined
+  state.noteRetryAt = undefined  // This one got through
 }
 
 // ── The owner's DM channel ─────────────────────────────────────────────────────
@@ -3070,6 +3075,7 @@ function lostNoteWake(botName: string, state: BotState, io: Pick<MonitorIO, 'not
     }
     const attempts = (state.noteAttempts.get(id) ?? 0) + 1
     state.noteAttempts.set(id, attempts)
+    state.noteRetryAt = Date.now() + NOTE_RETRY_AFTER_MS
     if (attempts >= NOTE_ATTEMPTS) {
       try {
         renameSync(path, `${path}.failed`)
@@ -3097,7 +3103,7 @@ function noteWakeNow(botName: string, state: BotState, io: MonitorIO): NotesWake
   const due = pendingNotes(botName).filter(n => n.due <= now && !carried.has(n.id))
   const owner = io.ownerId?.()
   if (!due.length || !owner || !io.spawn || !io.disconnect || !io.isRegistered(botName, state)) return
-  const gate = noteGate(state.noteWakes ?? [], now)
+  const gate = noteGate(state.noteWakes ?? [], now, state.noteRetryAt)
   if (gate === 'limit' && now - (state.notesHeldAt ?? 0) >= HOUR_MS) {
     state.notesHeldAt = now
     notifyBot(botName, state, 'notes_held', io, { urgent: true })

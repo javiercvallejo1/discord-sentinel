@@ -678,8 +678,13 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     utimesSync(join(run(), 'turn-ended'), at, at)
   }
   const die = () => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL') } catch {} } rmSync(lock(), { force: true }) }
-  /** As if the last note wake had started more than a minute ago. */
-  const spaced = () => { state.noteWakes = (state.noteWakes ?? []).map(at => at - 61_000) }
+  /** As if that much time had passed since the last note wake and its failure. */
+  const later = (ms: number) => {
+    state.noteWakes = (state.noteWakes ?? []).map(at => at - ms)
+    if (state.noteRetryAt !== undefined) state.noteRetryAt -= ms
+  }
+  /** Past the 15 minutes that follow a wake that did not get through. */
+  const spaced = () => later(901_000)
 
   beforeEach(() => {
     rmSync(run(), { recursive: true, force: true })
@@ -1017,6 +1022,66 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     state.noteWakes = [...ago(2 * 3_600_000, 23), ...ago(25 * 3_600_000, 5)]
     await tick()
     expect(spawned).toHaveLength(1)
+  })
+
+  test('waits 15 minutes after a wake that did not get through', async () => {
+    knowChannel()
+    comesUp = false
+    due(1)
+    await tick()
+    later(61_000)
+    await tick()
+    later(830_000)  // 891 s in all
+    await tick()
+    expect(spawned).toHaveLength(1)
+    later(10_000)
+    await tick()
+    expect(spawned).toHaveLength(2)
+  })
+
+  test('counts those 15 minutes from the end of a session that ran for longer', async () => {
+    await delivering()
+    later(3_000_000)
+    die()
+    await tick()
+    await tick()
+    expect(spawned).toHaveLength(1)
+    spaced()
+    await tick()
+    expect(spawned).toHaveLength(2)
+  })
+
+  test('is back to a minute once a wake gets through', async () => {
+    knowChannel()
+    comesUp = false
+    due(1)
+    await tick()
+    spaced()
+    comesUp = true
+    await tick()
+    ready()
+    turnEnds()
+    await tick()
+    expect(left()).toEqual([])
+    die()
+    await tick()
+    due(2)
+    later(61_000)
+    await tick()
+    expect(spawned).toHaveLength(3)
+  })
+
+  test('does not end an awake session for a note within those 15 minutes', async () => {
+    knowChannel()
+    idleSession()
+    due(1)
+    state.noteRetryAt = Date.now() + 1000
+    since.mark()
+    await tick()
+    expect(since.read()).not.toContain('Ending session')
+    state.noteRetryAt = Date.now()
+    await tick()
+    expect(since.read()).toContain(`[${name}] Ending session: note`)
   })
 
   test('is not held by the DM wake cooldown, and a DM wake does not count', async () => {

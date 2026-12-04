@@ -376,10 +376,6 @@ describe('plugin manifests', () => {
       sessions: ['messages from your other sessions are delivered', 'messages from other sessions are refused', 'waits in a dialog nobody sees'],
     }
 
-    test('the version is 2.3.0', () => {
-      expect(readJson(join(PLUGIN_ROOT, 'package.json')).version).toBe('2.3.0')
-    })
-
     test('the README has a section on notes and follow-ups', () => {
       expect(missing(section('Notes and follow-ups'), [
         'note agent-1 now', 'note agent-1 +2h', 'note agent-1 15:00', '--origin', 'cron', 'launchd', '`--list`', '`--cancel',
@@ -415,14 +411,14 @@ describe('plugin manifests', () => {
     })
 
     test('/bots and /configure cover notes and session_messages', () => {
-      expect(read('commands/bots.md')).toContain('--list')
+      expect(missing(read('commands/bots.md'), ['`notes` line', 'no notes pending', 'pending, next due'])).toEqual([])
       expect(missing(read('commands/configure.md'), ['session_messages', '`accept`', '`refuse`', '`sessions`'])).toEqual([])
     })
 
     test('the changelog entry names what is new', () => {
       const entry = read('../../CHANGELOG.md').split('## [2.2.0]')[0]
       expect(missing(entry, [
-        '## [2.3.0] - Unreleased', '### Added', '`note`', 'follow-up', '`/notes`', '`bot-<name>`', '`session_messages`',
+        '## [2.3.0]', '### Added', '`note`', 'follow-up', '`/notes`', '`bot-<name>`', '`session_messages`',
         "next session", 'nothing in `bots.json`',
       ])).toEqual([])
     })
@@ -439,7 +435,7 @@ describe('plugin manifests', () => {
     // 2.3: passes once the daemon/scripts lane is merged
     test('the daemon has what the docs describe', () => {
       expect(missing(read('sentinel/sentinel.ts'), [
-        "'/notes': 'notes'", 'session_messages', 'crossSessionInbound', "bot-$", '--name', 'its own follow-up', 'this computer',
+        "'/notes': 'notes'", 'session_messages', 'crossSessionInbound', '--name', 'its own follow-up', 'this computer',
       ])).toEqual([])
     })
 

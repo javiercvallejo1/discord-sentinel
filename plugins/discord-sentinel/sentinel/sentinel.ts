@@ -675,6 +675,7 @@ export const DEFAULT_RUNTIME_FILES: RuntimeFile[] = [
   { src: 'scripts/remove-bot.sh',       dst: 'remove-bot',         mode: 0o755 },
   { src: 'scripts/uninstall-daemon.sh', dst: 'uninstall',          mode: 0o755 },
   { src: 'scripts/doctor.sh',           dst: 'doctor',             mode: 0o755 },
+  { src: 'scripts/note.sh',             dst: 'note',               mode: 0o755 },
 ]
 
 /**

@@ -1864,6 +1864,21 @@ describe('bot-hook.sh contract', () => {
     expect(settings.permissions.allow).toEqual([...told.map(command => `Bash(${command})`), noteRule(dir)])
   })
 
+  // The note rule is a prefix, so it holds only if every note command the hook
+  // prints begins with it, character for character, in a path that needs quoting.
+  test('every note command the hook prints begins with what the note rule allows', () => {
+    const { settings, output } = sessionStart({ source: 'startup' })
+    const quotedNote = `'${join(dir, 'note').replaceAll("'", "'\\''")}'`
+    const prefix = `${quotedNote} 'test-hook' `
+    expect(settings.permissions.allow).toContain(`Bash(${prefix}*)`)
+    // A follow-up, the list, the cancel, and the answer another session is asked to leave.
+    expect(output.split(quotedNote).length - 1).toBe(4)
+    expect(output.split(prefix).length - 1).toBe(4)
+    for (const rest of ["'<when>' --from-bot '<what to do then>'", '--list', '--cancel all', "now --origin '<its session name>' '<its answer>'"]) {
+      expect(output).toContain(prefix + rest)
+    }
+  })
+
   // The daemon writes projects.txt; the hook prints a switch command for each name in it; the
   // settings allow exactly those commands, character for character.
   test('the allowed switch commands are the ones the hook tells the model to run, for every name listed', () => {

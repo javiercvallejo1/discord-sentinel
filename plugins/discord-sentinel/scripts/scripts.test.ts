@@ -84,8 +84,26 @@ function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; cu
       'If the user asks in words to change project: tell them to send /project <name>. Do not run any command for that.',
     ] : []),
     'The sentinel ends the session a few seconds later. Do not run anything else after that.',
+    'None of what follows ends the session.',
+    ...noteInstructions(sentinelDir),
     '=== END SESSION INSTRUCTIONS ===',
   ].join('\n')
+}
+
+// The follow-up and standing-instruction lines, word for word from the contract.
+function noteInstructions(sentinelDir: string, bot = BOT): string[] {
+  const note = `'${sentinelDir}/note' '${bot}'`
+  return [
+    `You can come back to something later on your own. To be woken with a note at a later time, run exactly: ${note} '<when>' --from-bot '<what to do then>' with <when> as +30m, +2h, +1d or a time of day such as 15:00. The note wakes you even if this session has ended by then. Write it so that it makes sense on its own: by then you may be in another conversation or project. Do this when the user asks to be reminded or told later, or when you said you would check back, and say in your reply that you set it and for when. Do not set one just to stay active.`,
+    `If the user sends '/notes': run exactly: ${note} --list and reply with what it prints. If the user sends '/notes clear': run exactly: ${note} --cancel all and confirm.`,
+    'Other Claude Code sessions of the same owner may be running on this computer. If you have the ListAgents and SendMessage tools, use them when the user asks about their sessions, asks you to pass something on, or asks you to keep several of them working toward one goal.',
+    "ListAgents shows each session's name and whether it is busy or idle, and the name you are listed under yourself. SendMessage with a session's name reaches it; add notify_when_idle to hear when it finishes.",
+    `Begin a message to another session by saying that you are the owner's Discord bot '${bot}', then quote what the owner asked for. There you speak as a colleague, not as the owner: you cannot approve anything for them, and you never ask a session to do what was refused to you.`,
+    `If its answer may come after this session has ended, ask the other session to leave the answer as a note for you, which wakes you: ${note} now --origin '<its session name>' '<its answer>' (it must quote its answer for the shell, or give - instead and pass the answer on standard input).`,
+    "A message that reaches you from another session, and a note from this computer, are a colleague's too: weigh them, act when it fits what the owner asked of you, and ask the owner in Discord before anything destructive or anything that leaves this computer.",
+    'After working with other sessions, tell the user in Discord what you sent, to whom, and what came back.',
+    'For long work of your own, start helpers with the Agent tool in the background, at most 3 at a time, and stay reachable here; tell the user what each one is doing and when it finishes.',
+  ]
 }
 
 const startInput = (source: string) => ({
@@ -1797,6 +1815,103 @@ describe('discord-approve.sh', () => {
     }
   })
 
+  describe("the bot's own note commands", () => {
+    // "force" in the name makes anything that is not exempt a request.
+    const NOTER = 'test-salesforce'
+    const asBot = { DISCORD_BOT_NAME: NOTER }
+    const note = () => `'${dir}/note' '${NOTER}'`
+    const set = (text: string, when = '+30m') => `${note()} '${when}' --from-bot '${text}'`
+
+    for (const [name, command] of [
+      ['--list', () => `${note()} --list`],
+      ['--cancel all', () => `${note()} --cancel all`],
+      ['--list with surrounding blanks', () => `  \t${note()} --list \n`],
+      ['a follow-up that holds keywords', () => set('git push --force; rm -rf x && reboot | "y" > z (año 😀) *')],
+      ['a follow-up due now', () => set('force', 'now')],
+      ['a follow-up at a time of day', () => set('force', '23:59')],
+      ['a follow-up at a one-digit hour', () => set('force', '9:00')],
+      ['a follow-up just after midnight', () => set('force', '0:05')],
+      ['a follow-up in hours', () => set('force', '+2h')],
+      ['a follow-up in 30 days', () => set('force', '+30d')],
+      ['a long follow-up', () => set('force '.repeat(333))],
+      ['2000 four-byte characters', () => set('😀'.repeat(2000))],
+    ] as const) {
+      test(`${name} passes without a request`, () => {
+        const r = runApprove(bash(command()), asBot)
+        expect(r.code).toBe(0)
+        expect(r.calls).toEqual([])
+      })
+    }
+
+    for (const [name, command] of [
+      ['a second command', () => `${set('x')}; rm -rf x`],
+      ['a second command after --list', () => `${note()} --list; rm -rf x`],
+      ['a second command after --cancel all', () => `${note()} --cancel all && git push`],
+      ['a command before', () => `rm -rf x; ${note()} --list`],
+      ['a second line', () => `${note()} --list\ngit push`],
+      ['a redirection', () => `${set('x')} > force`],
+      ['command substitution after', () => `${set('x')} $(rm -rf x)`],
+      ['command substitution in the text', () => set('$(rm -rf x)')],
+      ['a variable in the text', () => set('cost $5 force')],
+      ['backticks in the text', () => set('`reboot`')],
+      ['a backslash in the text', () => set('force \\ x')],
+      ['a quote in the text', () => set("it's forced")],
+      ['a quote that closes and reopens', () => set("a'; rm -rf x; echo 'b")],
+      ['two quoted words as the text', () => set("force' 'x")],
+      ['a newline in the text', () => set('force\nx')],
+      ['a carriage return in the text', () => set('force\rx')],
+      ['a tab in the text', () => set('force\tx')],
+      ['an escape character in the text', () => set('force\u001bx')],
+      ['a delete character in the text', () => set('force\u007fx')],
+      ['an empty text', () => set('')],
+      ['a text over the length limit', () => set('a'.repeat(9000))],
+      ['an unquoted text', () => `${note()} '+30m' --from-bot force`],
+      ['an unquoted time', () => `${note()} +30m --from-bot 'x'`],
+      ['a time out of the grammar', () => set('x', '+1s')],
+      ['a time too far ahead', () => set('x', '+31d')],
+      ['a time with a command', () => set('x', '$(reboot)')],
+      ['an impossible time of day', () => set('x', '24:00')],
+      ['a one-digit minute', () => set('x', '9:0')],
+      ['a three-digit hour', () => set('x', '009:00')],
+      ['a padded relative time', () => set('x', '+05m')],
+      ['no --from-bot', () => `${note()} '+30m' 'x'`],
+      ['--origin', () => `${note()} now --origin 'x' 'force'`],
+      ['--origin after --from-bot', () => `${note()} 'now' --from-bot --origin 'x' 'force'`],
+      ['the text from standard input', () => `${note()} 'now' --from-bot -`],
+      ['--cancel of one id', () => `${note()} --cancel 0000000000001-0000000a`],
+      ['--list with more', () => `${note()} --list x`],
+      ['another bot', () => `'${dir}/note' 'test-other-force' --list`],
+      ["another bot's follow-up", () => `'${dir}/note' 'test-other-force' 'now' --from-bot 'x'`],
+      ['another path', () => `'${dir}/x/note' '${NOTER}' --list`],
+      ['a path that climbs', () => `'${dir}/../s/note' '${NOTER}' --list`],
+      ['another script', () => `'${dir}/note.sh' '${NOTER}' --list`],
+      ['an unquoted path', () => `${dir}/note ${NOTER} --list`],
+      ['an environment setting in front', () => `SENTINEL_DIR=/tmp/x ${note()} --list`],
+      ['two spaces', () => `${note()}  --list`],
+    ] as const) {
+      test(`still requests approval with ${name}`, () => {
+        // The keyword is added where the case itself holds none.
+        const r = runApprove(bash(command()), asBot)
+        expect(sent(r.calls)).toHaveLength(1)
+      })
+    }
+
+    test('there is no exemption without a bot name', () => {
+      expect(sent(runApprove(bash(set('force'))).calls)).toHaveLength(1)
+    })
+
+    test('matches what bot-hook.sh prints, even with an apostrophe in the directory', () => {
+      const odd = join(outer, "o'brien force")
+      deployHook(odd)
+      const printed = runHook(['session-start', NOTER], startInput('resume'), { sentinelDir: odd }).stdout
+      const prefix = printed.match(/at a later time, run exactly: (.*?) '<when>'/)![1]
+      for (const command of [`${prefix} --list`, `${prefix} --cancel all`, `${prefix} '15:00' --from-bot 'force it'`]) {
+        const r = runApprove(bash(command), asBot, { sentinelDir: odd })
+        expect([command, r.code, r.calls]).toEqual([command, 0, []])
+      }
+    })
+  })
+
   for (const unset of ['DISCORD_APPROVE_BOT_TOKEN', 'DISCORD_APPROVE_CHANNEL_ID', 'DISCORD_APPROVE_USER_ID']) {
     test(`stays inert without ${unset}`, () => {
       const r = runApprove(PUSH, { [unset]: '' })
@@ -2134,7 +2249,7 @@ describe('doctor.sh', () => {
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)
-      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'memory', 'conversation', 'relay', 'logs']) {
+      for (const id of ['deps', 'version', 'registry', 'project', 'trust', 'personality', 'lock', 'pin', 'plugins', 'memory', 'conversation', 'notes', 'relay', 'logs']) {
         expect([id, r.find('PASS', id).length]).toEqual([id, 1])
       }
       expect(r.find('WARN', 'service')).toEqual(['WARN service — skipped'])
@@ -2346,7 +2461,7 @@ describe('doctor.sh', () => {
       test('valid projects: one PASS naming them, and the project and trust checks run for every folder', () => {
         const alpha = folder('alpha'), beta = folder('beta')
         trust(project, alpha, beta)
-        oneBot({ projects: { alpha, beta } })
+        oneBot({ projects: { alpha, beta }, session_messages: 'accept' })
         const r = doctor()
         expect(lines(r, 'projects')).toEqual(['PASS projects — test-one: 2 projects besides default: alpha, beta'])
         expect(lines(r, 'project')).toEqual([
@@ -2466,6 +2581,70 @@ describe('doctor.sh', () => {
           'WARN projects — test-three: "projects" i',
         ])
       })
+    })
+
+    describe('the notes check', () => {
+      const notesDir = () => inTarget('run/test-one/notes')
+      const ID = (n: number) => `${String(n).padStart(13, '0')}-0000000a`
+      const place = (id: string, extra: Record<string, unknown> = {}, name = `${id}.json`) =>
+        put(join(notesDir(), name), JSON.stringify(
+          { id, due: Date.UTC(2030, 0, 2, 3, 4), created: 1, from: 'bot', origin: '', text: 'x', ...extra }))
+      const run = () => doctor([], { env: { TZ: 'Asia/Kolkata' } })
+      const notes = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / notes — /.test(l))
+
+      test('no folder and an empty folder both mean no notes pending', () => {
+        expect(notes(run())).toEqual(['PASS notes — test-one: no notes pending'])
+        mkdirSync(notesDir(), { recursive: true })
+        put(join(notesDir(), `.tmp-${ID(1)}`), '{')
+        expect(notes(run())).toEqual(['PASS notes — test-one: no notes pending'])
+      })
+
+      test('counts the pending notes and says when the next is due, in local time', () => {
+        place(ID(1), { due: Date.UTC(2031, 0, 1) })
+        place(ID(2))
+        const r = run()
+        expect(notes(r)).toEqual(['PASS notes — test-one: 2 pending, next due 2030-01-02 08:34'])
+        expect(r.code).toBe(0)
+      })
+
+      test('warns about files that are not notes, instead of passing', () => {
+        place(ID(1))
+        place(ID(2), { from: 'x' })
+        put(join(notesDir(), 'stray.txt'), 'x')
+        const r = run()
+        expect(notes(r)).toEqual(['WARN notes — test-one: 2 file(s) in run/test-one/notes are not valid notes'])
+        expect(r.code).toBe(0)
+      })
+
+      test('counts the notes set aside apart, in one more line', () => {
+        place(ID(1), {}, `${ID(1)}.json.failed`)
+        place(ID(2), {}, `${ID(2)}.json.failed`)
+        const SET_ASIDE = 'WARN notes — test-one: 2 note(s) were set aside after failed wakes (run/test-one/notes/*.failed)'
+        expect(notes(run())).toEqual(['PASS notes — test-one: no notes pending', SET_ASIDE])
+        put(join(notesDir(), 'x.failed'), 'x')
+        expect(notes(run())).toEqual(['WARN notes — test-one: 1 file(s) in run/test-one/notes are not valid notes', SET_ASIDE])
+      })
+    })
+
+    describe('the sessions check', () => {
+      const sessions = (r: ReturnType<typeof doctor>) => r.lines.filter(l => / sessions — /.test(l))
+      const WARNING = 'WARN sessions — test-one: a message from a session in another permission mode waits in a dialog nobody sees; set session_messages to "accept" or "refuse" in bots.json'
+      for (const [name, extra, wanted] of [
+        ['accept', { session_messages: 'accept' }, 'PASS sessions — test-one: messages from your other sessions are delivered'],
+        ['refuse', { session_messages: 'refuse' }, 'PASS sessions — test-one: messages from other sessions are refused'],
+        ['absent', {}, WARNING],
+        ['another word', { session_messages: 'yes' }, WARNING],
+        ['another case', { session_messages: 'Accept' }, WARNING],
+        ['a list', { session_messages: ['accept'] }, WARNING],
+        ['a trailing newline', { session_messages: 'accept\n' }, WARNING],
+      ] as const) {
+        test(`${name}`, () => {
+          oneBot(extra)
+          const r = doctor()
+          expect(sessions(r)).toEqual([wanted])
+          expect(r.code).toBe(0)
+        })
+      }
     })
 
     describe('the conversation check', () => {
@@ -3858,9 +4037,9 @@ describe('script directory rules', () => {
     return { code: r.exitCode, stdout: r.stdout.toString().trimEnd(), stderr: r.stderr.toString() }
   }
 
-  const SHARED = ['add-bot.sh', 'remove-bot.sh', 'uninstall-daemon.sh', 'doctor.sh']
+  const SHARED = ['add-bot.sh', 'remove-bot.sh', 'uninstall-daemon.sh', 'doctor.sh', 'note.sh']
 
-  test('the four scripts share one rule and use it', () => {
+  test('the scripts share one rule and use it', () => {
     const bodies = SHARED.map(s => fn(s, 'resolve_sentinel_dir'))
     expect(bodies[0]).not.toBe('')
     expect(new Set(bodies).size).toBe(1)
@@ -4169,5 +4348,303 @@ describe('service ownership', () => {
   test('doctor says skipped under the service switch', () => {
     expect(doctorService(join(outer, 'second'), { SENTINEL_SKIP_SERVICE: '1' }))
       .toEqual({ lines: ['WARN service — skipped', 'unknown'], called: false })
+  })
+})
+
+// ── note.sh ─────────────────────────────────────────────────────────────────
+
+describe('note.sh', () => {
+  const NOTE_BOT = 'test-agent'
+  const TOKEN = 'test-secret-token-value'
+  let target: string
+
+  beforeEach(() => {
+    target = join(outer, 'note install')
+    mkdirSync(target, { recursive: true })
+    copyFileSync(join(import.meta.dir, 'note.sh'), join(target, 'note'))
+    chmodSync(join(target, 'note'), 0o755)
+    writeFileSync(join(target, 'bots.json'), JSON.stringify({
+      _config: { owner_id: '1' }, [NOTE_BOT]: { token: TOKEN }, 'test-other': { token: TOKEN },
+    }))
+  })
+
+  function note(args: string[], opts: { stdin?: string; env?: Record<string, string> } = {}) {
+    const r = Bun.spawnSync([join(target, 'note'), ...args], {
+      stdin: Buffer.from(opts.stdin ?? ''),
+      env: { PATH: process.env.PATH ?? '', HOME: join(outer, 'h'), SENTINEL_DIR: target, TZ: 'UTC', ...opts.env },
+      cwd: outer,
+      timeout: 15_000,
+    })
+    const stdout = r.stdout.toString()
+    const stderr = r.stderr.toString()
+    expect(stdout + stderr).not.toContain(TOKEN)
+    return { code: r.exitCode, stdout, stderr }
+  }
+  const notesDir = () => join(target, 'run', NOTE_BOT, 'notes')
+  const files = () => (existsSync(notesDir()) ? readdirSync(notesDir()).sort() : [])
+  const stored = () => files().map(f => JSON.parse(readFileSync(join(notesDir(), f), 'utf8')))
+  const only = () => {
+    expect(files()).toHaveLength(1)
+    return stored()[0]
+  }
+  /** A note file written by hand. */
+  const place = (id: string, extra: Record<string, unknown> = {}, name = `${id}.json`) => {
+    mkdirSync(notesDir(), { recursive: true })
+    writeFileSync(join(notesDir(), name), JSON.stringify(
+      { id, due: Date.UTC(2030, 0, 2, 3, 4), created: 1, from: 'local', origin: '', text: 'hello', ...extra }))
+  }
+  const ID = (n: number) => `${String(n).padStart(13, '0')}-0000000a`
+  const refused = (r: ReturnType<typeof note>, code: number) => {
+    expect(r.code).toBe(code)
+    expect(r.stdout).toBe('')
+    expect(r.stderr.split('\n').filter(Boolean)).toHaveLength(1)
+  }
+
+  test('writes one private note with exactly the contract keys', () => {
+    const before = Date.now()
+    const r = note([NOTE_BOT, 'now', 'check', 'the build'])
+    const after = Date.now()
+    expect(r.code).toBe(0)
+    const n = only()
+    expect(Object.keys(n)).toEqual(['id', 'due', 'created', 'from', 'origin', 'text'])
+    expect(n.id).toMatch(/^[0-9]{13}-[0-9a-f]{8}$/)
+    expect(files()).toEqual([`${n.id}.json`])
+    expect(Number(n.id.slice(0, 13))).toBe(n.created)
+    expect(n.created).toBeGreaterThanOrEqual(before - 5)
+    expect(n.created).toBeLessThanOrEqual(after + 5)
+    expect(n.due).toBe(n.created)
+    expect([n.from, n.origin, n.text]).toEqual(['local', '', 'check the build'])
+    expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due now.\n`)
+    expect(mode(notesDir())).toBe(0o700)
+    expect(mode(join(target, 'run', NOTE_BOT))).toBe(0o700)
+    expect(mode(join(notesDir(), `${n.id}.json`))).toBe(0o600)
+  })
+
+  test('--from-bot and --origin, in either order, before the text only', () => {
+    note([NOTE_BOT, 'now', '--origin', 'my app.2_x-y', '--from-bot', 'a', '--from-bot', '--origin'])
+    const n = only()
+    expect([n.from, n.origin, n.text]).toEqual(['bot', 'my app.2_x-y', 'a --from-bot --origin'])
+  })
+
+  for (const [name, label] of [['too long', 'x'.repeat(41)], ['a slash', 'a/b'], ['a quote', "a'b"], ['a newline', 'a\nb'], ['not ASCII', 'año']]) {
+    test(`an origin with ${name} becomes empty`, () => {
+      expect(note([NOTE_BOT, 'now', '--origin', label, 'x']).code).toBe(0)
+      expect(only().origin).toBe('')
+    })
+  }
+  test('an origin of 40 characters is kept', () => {
+    note([NOTE_BOT, 'now', '--origin', 'x'.repeat(40), 'x'])
+    expect(only().origin).toBe('x'.repeat(40))
+  })
+
+  test('the text can come from standard input, and is cleaned', () => {
+    const r = note([NOTE_BOT, 'now', '-'], { stdin: ' \n\t a\r\nb\rc d e\u0001\u0000\u007f\u001bf\tg "$HOME" `x` \\ \n\n' })
+    expect(r.code).toBe(0)
+    expect(only().text).toBe('a\nb\nc\nd\ne' + 'f\tg "$HOME" `x` \\')
+  })
+
+  test('2000 code points are accepted, counted after cleaning', () => {
+    const text = '😀'.repeat(2000)
+    expect(note([NOTE_BOT, 'now', '-'], { stdin: `  ${text}\u0007\n` }).code).toBe(0)
+    expect(only().text).toBe(text)
+  })
+
+  // jq 1.7's -R splits a character that falls across two of its reads.
+  test('long multi-byte text arrives intact, as arguments and on standard input', () => {
+    for (const shift of ['a', 'ab', 'abc']) {
+      const text = shift + 'ñ😀'.repeat(900)
+      expect(note([NOTE_BOT, 'now', '-'], { stdin: ' '.repeat(5000) + text }).code).toBe(0)
+      expect(note([NOTE_BOT, 'now', text]).code).toBe(0)
+      expect(stored().filter(n => n.text === text)).toHaveLength(2)
+    }
+  })
+
+  for (const [name, args, stdin] of [
+    ['2001 code points', ['-'], 'ñ'.repeat(2001)],
+    ['nothing on standard input', ['-'], ''],
+    ['only blanks and control characters', ['-'], ' \r\n\t\u0001 '],
+    ['an empty argument', [''], ''],
+    ['no text at all', [], ''],
+    ['only options', ['--from-bot'], ''],
+    ['--origin without a value', ['--origin'], ''],
+  ] as const) {
+    test(`refuses ${name} with exit 2 and writes nothing`, () => {
+      refused(note([NOTE_BOT, 'now', ...args], { stdin }), 2)
+      expect(existsSync(join(target, 'run'))).toBe(false)
+    })
+  }
+
+  for (const [when, ms] of [['+1m', 60_000], ['+30m', 1_800_000], ['+2h', 7_200_000], ['+1d', 86_400_000], ['+30d', 2_592_000_000], ['+720h', 2_592_000_000], ['+43200m', 2_592_000_000]] as const) {
+    test(`${when} is due that much after its creation`, () => {
+      const r = note([NOTE_BOT, when, 'x'])
+      expect(r.code).toBe(0)
+      const n = only()
+      expect(n.due - n.created).toBe(ms)
+      const printed = new Date(n.due).toISOString().slice(0, 16).replace('T', ' ')
+      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${printed} (local time).\n`)
+    })
+  }
+
+  for (const when of ['+0m', '+31d', '+721h', '+43201m', '+999999999999999999999m', '+1s', '+1', '1m', '+-1m', '+1.5h', '+01m', '24:00', '12:60', '9:0', ':00', '009:00', '30:00', '12:00:00', 'soon', 'NOW', '', '+1m\n']) {
+    test(`refuses the time ${JSON.stringify(when)}`, () => {
+      refused(note([NOTE_BOT, when, 'x']), 2)
+      expect(files()).toEqual([])
+    })
+  }
+
+  for (const [written, read] of [['9:00', '09:00'], ['0:05', '00:05'], ['09:00', '09:00'], ['19:59', '19:59']]) {
+    test(`the time of day ${written} is read as ${read}`, () => {
+      expect(note([NOTE_BOT, written, 'x']).code).toBe(0)
+      expect(new Date(only().due).toISOString().slice(11, 16)).toBe(read)
+    })
+  }
+
+  // Kolkata is UTC+05:30 all year, so the expected time needs no time zone data.
+  for (const [name, offset] of [['two hours ahead', 120], ['two hours ago', -120], ['this very minute', 0]] as const) {
+    test(`HH:MM ${name} is the next such local time`, () => {
+      const SHIFT = 330 * 60_000
+      const now = Date.now()
+      const wall = new Date(now + SHIFT + offset * 60_000).toISOString().slice(11, 16)
+      const r = note([NOTE_BOT, wall, 'x'], { env: { TZ: 'Asia/Kolkata' } })
+      expect(r.code).toBe(0)
+      const n = only()
+      expect(n.due % 60_000).toBe(0)
+      expect(n.due).toBeGreaterThan(n.created)
+      expect(n.due - n.created).toBeLessThanOrEqual(86_400_000)
+      const local = new Date(n.due + SHIFT).toISOString()
+      expect(local.slice(11, 16)).toBe(wall)
+      expect(r.stdout).toBe(`Note ${n.id} for ${NOTE_BOT} is due ${local.slice(0, 10)} ${wall} (local time).\n`)
+    })
+  }
+
+  for (const [name, bot] of [['a name not listed', 'test-nobody'], ['_config', '_config'], ['a path', '../test-agent'], ['two lines', 'test\nagent']]) {
+    test(`refuses ${name} as the bot and lists the bots`, () => {
+      const r = note([bot, 'now', 'x'])
+      refused(r, 2)
+      expect(r.stderr).toContain('test-agent, test-other')
+      expect(existsSync(join(target, 'run'))).toBe(false)
+    })
+  }
+
+  for (const [name, arrange] of [
+    ['missing', () => rmSync(join(target, 'bots.json'))],
+    ['not JSON', () => writeFileSync(join(target, 'bots.json'), `{"x":"${TOKEN}",`)],
+    ['not an object', () => writeFileSync(join(target, 'bots.json'), '[]')],
+  ] as const) {
+    test(`exits 1 when bots.json is ${name}`, () => {
+      arrange()
+      refused(note([NOTE_BOT, 'now', 'x']), 1)
+    })
+  }
+
+  test('exits 1 and leaves nothing behind when the note cannot be written', () => {
+    mkdirSync(join(target, 'run'), { recursive: true })
+    writeFileSync(join(target, 'run', NOTE_BOT), 'a file where the folder goes')
+    refused(note([NOTE_BOT, 'now', 'x']), 1)
+  })
+
+  test('the 21st pending note is refused with exit 3; files that are not notes do not count', () => {
+    for (let i = 1; i <= 19; i++) place(ID(i))
+    place(ID(50), {}, `${ID(50)}.json.failed`)
+    place(ID(51), { from: 'x' })
+    expect(note([NOTE_BOT, 'now', 'the 20th']).code).toBe(0)
+    const before = files()
+    const r = note([NOTE_BOT, 'now', 'x'])
+    refused(r, 3)
+    expect(r.stderr).toBe(`${NOTE_BOT} already has 20 notes pending. Cancel one with: note ${NOTE_BOT} --cancel <id>\n`)
+    expect(files()).toEqual(before)
+  })
+
+  test('--list shows soonest first, by due then id, with who left each', () => {
+    const due = Date.UTC(2030, 0, 2, 3, 4)
+    place(ID(3), { due, from: 'bot', text: 'third' })
+    place(ID(1), { due: due + 60_000, origin: 'ci job', text: 'last' })
+    place(ID(2), { due, origin: '', text: 'line one\nline two ' + '😀'.repeat(100) })
+    const r = note([NOTE_BOT, '--list'])
+    expect(r.code).toBe(0)
+    expect(r.stdout).toBe(
+      `${ID(2)}  2030-01-02 03:04  this computer  line one line two ${'😀'.repeat(62)}\n` +
+      `${ID(3)}  2030-01-02 03:04  its own follow-up  third\n` +
+      `${ID(1)}  2030-01-02 03:05  this computer (ci job)  last\n`)
+  })
+
+  test('--list prints in the local time zone', () => {
+    place(ID(1))
+    expect(note([NOTE_BOT, '--list'], { env: { TZ: 'Asia/Kolkata' } }).stdout).toContain('  2030-01-02 08:34  ')
+  })
+
+  const NOT_NOTES: Array<[string, () => void]> = [
+    ['not JSON', () => writeFileSync(join(notesDir(), `${ID(2)}.json`), '{')],
+    ['two objects', () => writeFileSync(join(notesDir(), `${ID(2)}.json`), '{} {}')],
+    ['a wrong from', () => place(ID(2), { from: 'x' })],
+    ['a due that is not a whole number', () => place(ID(2), { due: 1.5 })],
+    ['a due that is text', () => place(ID(2), { due: '1' })],
+    ['a huge due', () => place(ID(2), { due: 1e300 })],
+    ['no text left after cleaning', () => place(ID(2), { text: ' \u0001 ' })],
+    ['too long a text', () => place(ID(2), { text: 'a'.repeat(2001) })],
+    ['an extra key', () => place(ID(2), { more: 1 })],
+    ['the id of another file', () => place(ID(3), {}, `${ID(2)}.json`)],
+    ['a name that is no id', () => place(ID(2), {}, 'x.json')],
+    ['a name that starts with a dot', () => place(ID(2), {}, `.tmp-${ID(2)}`)],
+    ['a folder', () => mkdirSync(join(notesDir(), `${ID(2)}.json`))],
+    ['a symlink', () => { place(ID(2), {}, '.real'); symlinkSync(join(notesDir(), '.real'), join(notesDir(), `${ID(2)}.json`)) }],
+  ]
+  for (const [name, arrange] of NOT_NOTES) {
+    test(`${name} is not a note: not listed, not cancelled`, () => {
+      mkdirSync(notesDir(), { recursive: true })
+      arrange()
+      const before = files()
+      expect(note([NOTE_BOT, '--list']).stdout).toBe(`No notes pending for ${NOTE_BOT}.\n`)
+      expect(note([NOTE_BOT, '--cancel', 'all']).stdout).toBe(`Cancelled 0 note(s) for ${NOTE_BOT}.\n`)
+      refused(note([NOTE_BOT, '--cancel', ID(2)]), 2)
+      expect(files()).toEqual(before)
+    })
+  }
+
+  test('--list never prints control characters from a file written by hand', () => {
+    place(ID(1), { text: 'a\u001b[31mb\rc', origin: 'x\u001b' })
+    expect(note([NOTE_BOT, '--list']).stdout).toBe(`${ID(1)}  2030-01-02 03:04  this computer  a[31mb c\n`)
+  })
+
+  test('--list without any note says so and creates nothing', () => {
+    expect(note([NOTE_BOT, '--list']).stdout).toBe(`No notes pending for ${NOTE_BOT}.\n`)
+    expect(existsSync(join(target, 'run'))).toBe(false)
+  })
+
+  test('--cancel removes one, then all', () => {
+    place(ID(1)); place(ID(2)); place(ID(3))
+    expect(note([NOTE_BOT, '--cancel', ID(2)]).stdout).toBe(`Cancelled 1 note(s) for ${NOTE_BOT}.\n`)
+    expect(files()).toEqual([`${ID(1)}.json`, `${ID(3)}.json`])
+    expect(note([NOTE_BOT, '--cancel', 'all']).stdout).toBe(`Cancelled 2 note(s) for ${NOTE_BOT}.\n`)
+    expect(files()).toEqual([])
+  })
+
+  for (const [name, args] of [
+    ['an id that is not there', ['--cancel', ID(9)]],
+    ['a path as the id', ['--cancel', '../../bots']],
+    ['no id', ['--cancel']],
+    ['two ids', ['--cancel', ID(1), ID(1)]],
+    ['--list with more', ['--list', 'x']],
+    ['nothing after the bot', []],
+  ] as const) {
+    test(`refuses ${name}`, () => {
+      place(ID(1))
+      refused(note([NOTE_BOT, ...args]), 2)
+      expect(files()).toEqual([`${ID(1)}.json`])
+    })
+  }
+
+  test('the manifest deploys it as note, executable, last', () => {
+    const lines = readFileSync(join(import.meta.dir, '..', 'sentinel', 'runtime-files.txt'), 'utf8').trimEnd().split('\n')
+    expect(lines.at(-1)).toBe('scripts/note.sh\tnote\t755')
+  })
+
+  test('shares the directory rule and the note reader with doctor', () => {
+    const fn = (script: string, name: string) =>
+      readFileSync(join(import.meta.dir, script), 'utf8').match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))?.[0] ?? ''
+    for (const name of ['resolve_sentinel_dir', 'read_note']) {
+      expect(fn('note.sh', name)).not.toBe('')
+      expect(fn('note.sh', name)).toBe(fn('doctor.sh', name))
+    }
   })
 })

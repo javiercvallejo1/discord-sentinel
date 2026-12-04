@@ -840,6 +840,93 @@ check_conversation() {
   esac
 }
 
+# jq definitions for note texts. "clean" is the cleaning of a note's text: one
+# kind of line break, no other control characters except tab, trimmed. The same
+# function is in note and doctor.
+note_jq_defs() {
+  printf '%s' '
+    def clean:
+      def blank: . == 9 or . == 10 or . == 32 or . == 160 or . == 5760 or (. >= 8192 and . <= 8202)
+        or . == 8239 or . == 8287 or . == 12288 or . == 65279;
+      split("\r\n") | join("\n") | split("\r") | join("\n")
+      | split(" ") | join("\n") | split(" ") | join("\n")
+      | explode | map(select(. == 9 or . == 10 or (. >= 32 and . != 127)))
+      | . as $c
+      | (first(range(0; length) | select($c[.] | blank | not)) // null) as $from
+      | if $from == null then ""
+        else first(range(length - 1; -1; -1) | select($c[.] | blank | not)) as $to
+          | $c[$from:$to + 1] | implode
+        end;
+  '
+}
+
+# Print the note in file $1 as one line of JSON, its text cleaned; fail when the
+# file is not a note. The same function is in note and doctor.
+read_note() {
+  local LC_ALL=C
+  local file="$1" name bytes
+  local re='^[0-9]{13}-[0-9a-f]{8}\.json$'
+  name="${file##*/}"
+  [[ "$name" =~ $re ]] || return 1
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 1
+  bytes="$(wc -c <"$file" 2>/dev/null)" || return 1
+  [ "$((bytes))" -le 65536 ] || return 1
+  jq -ces --arg id "${name%.json}" "$(note_jq_defs)"'
+    def time: type == "number" and . == floor and . >= 0 and . <= 253402300799999;
+    select(length == 1) | .[0]
+    | select(type == "object" and keys == ["created", "due", "from", "id", "origin", "text"])
+    | select(.id == $id and (.due | time) and (.created | time)
+        and (.from == "bot" or .from == "local")
+        and (.origin | type) == "string" and (.text | type) == "string")
+    | .text |= clean
+    | select((.text | length) >= 1 and (.text | length) <= 2000)
+    | if .origin | test("\\A[A-Za-z0-9._ -]{0,40}\\z") then . else .origin = "" end
+    | {id, due, created, from, origin, text}
+  ' "$file" 2>/dev/null
+}
+
+# The notes waiting for a bot, the files in its notes folder that are not notes,
+# and the notes the daemon set aside.
+check_notes() {
+  local LC_ALL=C
+  local bot="$1" dir="${SENTINEL_DIR}/run/$1/notes" file note notes="" bad=0 failed=0
+  local set_aside='^[0-9]{13}-[0-9a-f]{8}\.json\.failed$'
+  # Names that start with a dot are notes being written; the pattern skips them.
+  for file in "$dir"/*; do
+    [ -e "$file" ] || [ -L "$file" ] || continue
+    if [[ "${file##*/}" =~ $set_aside ]]; then
+      failed=$((failed + 1))
+    elif note="$(read_note "$file")"; then
+      notes="${notes}${note}"$'\n'
+    else
+      bad=$((bad + 1))
+    fi
+  done
+
+  if [ "$bad" -gt 0 ]; then
+    report WARN notes "${bot}: ${bad} file(s) in run/${bot}/notes are not valid notes"
+  elif [ -z "$notes" ]; then
+    report PASS notes "${bot}: no notes pending"
+  else
+    report PASS notes "${bot}: $(jq -rs '"\(length) pending, next due \(map(.due) | min / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M"))"' <<<"$notes")"
+  fi
+  if [ "$failed" -gt 0 ]; then
+    report WARN notes "${bot}: ${failed} note(s) were set aside after failed wakes (run/${bot}/notes/*.failed)"
+  fi
+}
+
+# What becomes of a message another Claude Code session sends to the bot.
+check_sessions() {
+  local bot="$1" setting
+  setting="$(jq -r --arg b "$bot" '.[$b] | objects | .session_messages
+    | if . == "accept" or . == "refuse" then . else "default" end' "$BOTS_FILE" 2>/dev/null)"
+  case "$setting" in
+    accept) report PASS sessions "${bot}: messages from your other sessions are delivered" ;;
+    refuse) report PASS sessions "${bot}: messages from other sessions are refused" ;;
+    *) report WARN sessions "${bot}: a message from a session in another permission mode waits in a dialog nobody sees; set session_messages to \"accept\" or \"refuse\" in bots.json" ;;
+  esac
+}
+
 check_relay() {
   local bot relaying="" version
   if [ "$REGISTRY_OK" != "true" ]; then
@@ -944,6 +1031,8 @@ for bot in "${BOTS[@]}"; do
   check_pin "$bot"
   check_plugins "$bot"
   check_conversation "$bot"
+  check_notes "$bot"
+  check_sessions "$bot"
   if [ "$ONLINE" = "true" ]; then
     check_online "$bot"
   fi

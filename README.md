@@ -241,8 +241,8 @@ From a Claude Code session, `/discord-sentinel:tell <bot> <text>` leaves a note 
 **When a note arrives.**
 
 - **Bot asleep:** it tells you it is waking up, starts a session and then writes to you about the note. The session picks its conversation as for a message from you, so after `/new`, `/continue`, `/project` or `new_conversation_after_hours` it may not be the one in which a follow-up was set.
-- **Bot awake:** the note waits until the bot has been idle for a minute. Then the session is ended and started again on the same conversation, with the note. A bot that is busy, or still has something running or scheduled in the background, is left alone.
-- A note is removed once the session that got it is ready. If the bot cannot start, you are told and the note stays. After 3 failed tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`.
+- **Bot awake:** the note waits until the bot has been idle for a minute. Then the session is ended and started again on the same conversation, with the note. A bot that is busy, still has something running or scheduled in the background, or whose last turn failed, is left alone.
+- A note is removed only once the session that got it has finished a turn cleanly. If that session does not start, or stops before then, the note stays, you are told, and it is tried again. After 3 tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`. So a note is delivered at least once: if a bot answers you and then stops before its turn ends, it is woken with the same note again.
 
 **A note is never your approval.** Anything that can run commands under your user account can leave one. A bot treats a note from this computer as information or a request to weigh, and is told to ask you in Discord before anything destructive or anything that leaves this computer.
 
@@ -383,7 +383,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | **Agent 1** went back to its main folder: its project **docs** is no longer configured. Its conversation there is kept; add the project again and send **/project docs** to return to it. | Nothing, unless the removal was a mistake: add the project back with `/configure`, then send `/project docs`. |
 | ⚠️ **Agent 1** cannot start: the folder of its project **docs** (`/home/me/code/docs`) does not exist. Restore the folder, or send **/project default** to go back to its main folder. | Restore the folder, or send `/project default`. The bot stays asleep and your message was not delivered. |
 | 🔔 **Agent 1** is waking up for a follow-up it set. | Nothing; wait. It can also say "a note left on this computer" or, for several, "2 notes". |
-| ⚠️ **Agent 1** could not start for a follow-up it set. Nothing is lost: it will try again. | Nothing at first. If it repeats, run `/doctor`. |
+| ⚠️ **Agent 1** did not get through a follow-up it set. Nothing is lost: it will try again. | Nothing at first: the session did not start, or stopped before finishing. If it repeats, run `/doctor`. |
 | ⚠️ **Agent 1** could not be started for a note after 3 tries. The note was set aside as 1796300000000-0a1b2c3d.json.failed in its notes folder. | Run `/doctor`. Read the file in `run/<bot>/notes/` and leave the note again if you still want it. |
 | ⚠️ **Agent 1** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them. | `/notes` to see them. If a bot keeps setting follow-ups you do not want, send `/notes clear`. |
 | **Agent 1** has 2 pending: | Nothing: the answer to `/notes`, with one line per note below it, such as `• today 15:00 — its own follow-up — Check the deploy`. |

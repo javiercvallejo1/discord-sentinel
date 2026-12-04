@@ -380,8 +380,9 @@ describe('plugin manifests', () => {
       expect(missing(section('Notes and follow-ups'), [
         'note agent-1 now', 'note agent-1 +2h', 'note agent-1 15:00', '--origin', 'cron', 'launchd', '`--list`', '`--cancel',
         '20 pending', '30 days', '6 wakes', '24', '2000', '`/notes`', '`/notes clear`', 'idle for a minute', 'same conversation',
-        'follow-up', 'never your approval',
+        'follow-up', 'never your approval', 'finished a turn cleanly', 'at least once',
       ])).toEqual([])
+      expect(section('Notes and follow-ups')).not.toContain('session that got it is ready')
     })
 
     test('the README has a section on working with your other sessions', () => {

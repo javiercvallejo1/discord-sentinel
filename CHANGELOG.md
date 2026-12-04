@@ -8,7 +8,7 @@ Updating from 2.2 needs nothing in `bots.json`: `/update`. All of it applies fro
 
 ### Added
 
-- **Notes.** Anything on this computer can leave a note for a bot with the new `note` command (`~/.claude/discord-sentinel/note`), due now or later. A due note wakes a sleeping bot, which tells you about it in Discord. An awake bot gets it once it has been idle for a minute: its session ends and starts again on the same conversation. At most 20 notes pending per bot, at most 30 days ahead, and at most 6 wakes for notes an hour and 24 a day. `/tell <bot> <text>` leaves a note from a Claude Code session.
+- **Notes.** Anything on this computer can leave a note for a bot with the new `note` command (`~/.claude/discord-sentinel/note`), due now or later. A due note wakes a sleeping bot, which tells you about it in Discord. A note stays until a session has finished a turn with it, so it is delivered at least once. An awake bot gets it once it has been idle for a minute: its session ends and starts again on the same conversation. At most 20 notes pending per bot, at most 30 days ahead, and at most 6 wakes for notes an hour and 24 a day. `/tell <bot> <text>` leaves a note from a Claude Code session.
 - **Follow-ups.** Ask a bot to remind you or to report back later, and it leaves a follow-up note for itself.
 - **`/notes`**, sent to a bot, lists its pending notes; `/notes clear` cancels them.
 - **A fixed session name.** A conversation a bot starts is listed as `bot-<name>`, so your other sessions can reach it while it is awake. A conversation it joined or already had keeps its name.

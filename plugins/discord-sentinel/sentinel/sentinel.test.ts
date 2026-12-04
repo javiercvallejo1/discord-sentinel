@@ -467,7 +467,7 @@ describe('v23 what a note wake hands over', () => {
   test('has the contract notices', () => {
     expect(MESSAGES.note_wake).toBe('🔔 **{label}** is waking up for {what}.')
     expect(MESSAGES.note_wake_lost).toBe('⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.')
-    expect(MESSAGES.note_given_up).toBe('⚠️ **{label}** could not be started for a note after 3 tries. The note was set aside as {name} in its notes folder.')
+    expect(MESSAGES.note_given_up).toBe('⚠️ **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.')
     expect(MESSAGES.notes_held).toBe('⚠️ **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.')
     expect(MESSAGES.notes_list).toBe('**{label}** has {n} pending:')
     expect(MESSAGES.notes_none).toBe('**{label}** has no notes pending.')
@@ -800,6 +800,33 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     turnEnds()
     await tick()
     expect(left()).toEqual([noteId(11), noteId(12)])
+  })
+
+  const carried = () => spawned[0].notes.map((n: Note) => n.id)
+
+  test('carries notes in order while their texts add up to 6000 code points at most', async () => {
+    knowChannel()
+    for (const [n, length] of [[1, 2000], [2, 2000], [3, 2000], [4, 500]]) due(n, { text: '😀'.repeat(length) })
+    await tick()
+    expect(carried()).toEqual([noteId(1), noteId(2), noteId(3)])
+    ready()
+    turnEnds()
+    await tick()
+    expect(left()).toEqual([noteId(4)])
+  })
+
+  test('stops at the first note that would pass the total, so none overtakes it', async () => {
+    knowChannel()
+    for (const [n, length] of [[1, 2000], [2, 2000], [3, 1999], [4, 2], [5, 1]]) due(n, { text: 'a'.repeat(length) })
+    await tick()
+    expect(carried()).toEqual([noteId(1), noteId(2), noteId(3)])
+  })
+
+  test('carries a single note of the longest length', async () => {
+    knowChannel()
+    due(1, { text: 'a'.repeat(2000) })
+    await tick()
+    expect(carried()).toEqual([noteId(1)])
   })
 
   test('keeps the notes of a launch that brings no session up, and sets them aside after three', async () => {

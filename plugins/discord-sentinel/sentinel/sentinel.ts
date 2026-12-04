@@ -312,7 +312,7 @@ export const MESSAGES: Record<string, string> = {
   sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
   note_wake: '🔔 **{label}** is waking up for {what}.',
   note_wake_lost: '⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.',
-  note_given_up: '⚠️ **{label}** could not be started for a note after 3 tries. The note was set aside as {name} in its notes folder.',
+  note_given_up: '⚠️ **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.',
   notes_held: '⚠️ **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.',
   notes_list: '**{label}** has {n} pending:',
   notes_none: '**{label}** has no notes pending.',
@@ -1533,11 +1533,25 @@ function pendingNotes(botName: string): Note[] {
 }
 
 const NOTES_PER_WAKE = 10
+// Claude Code may cut a very long hook output down to a preview, and the wake file is one.
+const NOTES_TEXT_PER_WAKE = 6000  // Code points; a single note is never longer
 const NOTE_ATTEMPTS = 3
 const NOTE_WAKE_SPACING_MS = 60_000
 const NOTE_WAKES_PER_HOUR = 6
 const NOTE_WAKES_PER_DAY = 24
 const HOUR_MS = 60 * 60_000
+
+/** The notes one wake carries: the due ones in order, up to either limit, and always one. */
+function notesForOneWake(due: Note[]): Note[] {
+  let total = 0
+  let count = 0
+  for (const { text } of due.slice(0, NOTES_PER_WAKE)) {
+    total += Array.from(text).length
+    if (count && total > NOTES_TEXT_PER_WAKE) break
+    count++
+  }
+  return due.slice(0, count)
+}
 
 /** Whether the limits allow a note wake now. Every wake reads the whole conversation again. */
 function noteGate(starts: number[], now: number): 'open' | 'too-soon' | 'limit' {
@@ -3094,7 +3108,7 @@ function noteWakeNow(botName: string, state: BotState, io: MonitorIO): NotesWake
     lookUpDmChannel(botName, state, io, owner)
     return
   }
-  return { kind: 'notes', chatId, notes: due.slice(0, NOTES_PER_WAKE) }
+  return { kind: 'notes', chatId, notes: notesForOneWake(due) }
 }
 
 /**

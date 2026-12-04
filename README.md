@@ -277,7 +277,7 @@ It tells you afterwards what it sent, to whom, and what came back.
 
 With `"accept"`, any of your sessions can send the bot a message, whatever its permission mode. Bots run in `bypass` by default, so weigh that before turning it on.
 
-In the other direction, a bot's message to a session of yours in another permission mode can be held in a dialog in that session until you answer it there.
+In the other direction, a bot's message to a session of yours in another permission mode can be held in a dialog in that session: answer it there within about 5 minutes, or it expires undelivered.
 
 ## Limiting a bot's plugins
 
@@ -325,7 +325,7 @@ A bot works in the folder of its `project`. If you use one Discord chat for seve
 - **The default is full access.** `permission_mode` defaults to `bypass`, which runs Claude Code with `--dangerously-skip-permissions`: a bot can do anything your account can do, in that project and beyond it. Protect your Discord account accordingly.
 - **Other modes ask you.** With `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan`, the session runs in that Claude Code permission mode, and permission prompts reach your DM as **Allow / Deny** buttons through the official Discord channel plugin. This needs Claude Code 2.1.234 or later.
 - **Tokens** are stored in `bots.json` (mode 0600) and copied into each bot's channel `.env` and spawn script, readable only by you. The daemon redacts them from its logs.
-- **Nothing secret on command lines.** The text of your DMs and your bot tokens are never passed on a command line, where other users of the machine could read them (the `add-bot` script still accepts a token as an argument if you type it that way yourself). A token you paste into the chat is part of that conversation's transcript.
+- **Nothing secret on command lines.** The text of your DMs and your bot tokens are never passed on a command line, where other users of the machine could read them (the `add-bot` script still accepts a token as an argument if you type it that way yourself, and so does `note` with its text: give `-` and pass private text on standard input). A token you paste into the chat is part of that conversation's transcript.
 - **No global hooks.** The plugin attaches hooks only to the sessions the daemon starts. It runs nothing in your other Claude Code sessions.
 
 ### Approval hook

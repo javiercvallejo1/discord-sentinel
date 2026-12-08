@@ -87,6 +87,7 @@ import {
   sessionMessagesProblem,
   spawnSession,
   startLockMonitor,
+  transcriptActivityAt,
   type TickInput,
   resolveSentinelDir,
   updateAllowlist,
@@ -347,6 +348,79 @@ const putNote = (dir: string, note: object & { id: string }, name = `${note.id}.
   mkdirSync(join(dir, 'notes'), { recursive: true, mode: 0o700 })
   writeFileSync(join(dir, 'notes', name), JSON.stringify(note), { mode: 0o600 })
 }
+
+const TRANSCRIPT_SESSION = '00000000-0000-4000-8000-000000000001'
+/** A conversation record as a turn writes it: it says when. */
+const turnRecord = (at: number, extra: object = {}) => JSON.stringify({
+  type: 'system', subtype: 'turn_duration', sessionId: TRANSCRIPT_SESSION,
+  uuid: '00000000-0000-4000-8000-0000000000a1', timestamp: new Date(at).toISOString(), ...extra,
+})
+/** What Claude Code appends to an idle conversation, long after a turn: no timestamp. */
+const HOUSEKEEPING = [
+  { type: 'last-prompt', lastPrompt: 'invented prompt' },
+  { type: 'custom-title', customTitle: 'invented title' },
+  { type: 'agent-name', agentName: 'test-agent' },
+  { type: 'mode', mode: 'normal' },
+  { type: 'permission-mode', permissionMode: 'default' },
+  { type: 'session-owner', owner: 'invented-owner' },
+  { type: 'atis-latch', latched: false },
+].map(record => JSON.stringify({ ...record, sessionId: TRANSCRIPT_SESSION }))
+const writeRecords = (path: string, lines: string[]) => writeFileSync(path, lines.map(line => `${line}\n`).join(''))
+
+describe('v23 transcriptActivityAt', () => {
+  const T = Date.parse('2026-11-01T10:00:00.000Z')
+  const daysLater = T + 3 * 86_400_000
+  let dir: string
+  let path: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-activity-'))
+    path = join(dir, 't.jsonl')
+  })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  /** The file with these lines, last written at `mtime`, asked about a turn that ended at T. */
+  const activity = (lines: string[], mtime = daysLater) => {
+    writeRecords(path, lines)
+    utimesSync(path, new Date(mtime), new Date(mtime))
+    return transcriptActivityAt(path, statSync(path).mtimeMs, T)
+  }
+
+  test('is the time of the last turn, not of the housekeeping written days later', () => {
+    expect(activity([turnRecord(T), ...HOUSEKEEPING])).toBe(T)
+  })
+
+  test('is newer than the turn that ended while a new one is writing', () => {
+    expect(activity([turnRecord(T), turnRecord(T + 60_000), ...HOUSEKEEPING])).toBe(T + 60_000)
+  })
+
+  test('takes the newest time in the tail, not the last line\'s', () => {
+    expect(activity([turnRecord(T + 60_000), turnRecord(T), ...HOUSEKEEPING])).toBe(T + 60_000)
+  })
+
+  test('is the file time when no line says when, or a line cannot be read', () => {
+    expect(activity(HOUSEKEEPING)).toBe(daysLater)
+    expect(activity(['not a record'])).toBe(daysLater)
+    expect(activity(['null', '{"timestamp":12}', '{"timestamp":"soon"}'])).toBe(daysLater)
+    expect(activity([turnRecord(T), '{"type":"user","times'])).toBe(daysLater)
+  })
+
+  test('reads only the end of a long file, without the line the read starts inside', () => {
+    const long = turnRecord(T + 60_000, { content: 'x'.repeat(70_000) })
+    expect(activity([long, turnRecord(T), ...HOUSEKEEPING])).toBe(T)
+  })
+
+  test('is the file time given when the file cannot be read', () => {
+    expect(transcriptActivityAt(join(dir, 'none.jsonl'), daysLater, T)).toBe(daysLater)
+  })
+
+  test('does not read a file not written since the turn ended, or with no turn to compare', () => {
+    const none = join(dir, 'none.jsonl')
+    expect(transcriptActivityAt(none, T + 3000, T)).toBe(T + 3000)
+    writeRecords(path, [turnRecord(T - 60_000)])
+    expect(transcriptActivityAt(path, T + 3000, T)).toBe(T + 3000)
+    expect(transcriptActivityAt(path, daysLater, undefined)).toBe(daysLater)
+    expect(transcriptActivityAt(path, undefined, T)).toBeUndefined()
+  })
+})
 
 describe('v23 readNotes', () => {
   let root: string
@@ -984,6 +1058,23 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     await tick()
     expect(since.read()).toContain(`[${name}] Ending session: note`)
     expect(left()).toHaveLength(1)
+  })
+
+  test('ends for a note a session whose conversation got only housekeeping after the last turn', async () => {
+    startSession()
+    knowChannel()
+    due(1)
+    state.status = 'active'
+    state.sessionStartedAt = Date.now() - 600_000
+    const ago = new Date(Date.now() - 120_000)
+    const transcript = join(dir, 't.jsonl')
+    writeRecords(transcript, [turnRecord(ago.getTime()), ...HOUSEKEEPING])  // written now
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+    writeFileSync(join(run(), 'stopped-at'), '')
+    utimesSync(join(run(), 'stopped-at'), ago, ago)
+    since.mark()
+    await tick()
+    expect(since.read()).toContain(`[${name}] Ending session: note`)
   })
 
   test('launches a failed pinned resume once more with the same notes, as one attempt', async () => {
@@ -4141,6 +4232,21 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     await ticks(state)
     await child.exited
     expect(logged()).toContain(`[${name}] Ending session: idle`)
+  })
+
+  test('times out as idle a session whose conversation got only housekeeping after the last turn', async () => {
+    const since = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+    const child = liveSession()
+    const state = newState({ idle_timeout_minutes: 1 })
+    markLaunched(state, hourAgo, 'fresh')
+    pinNow()
+    writeRecords(join(dir, 't.jsonl'), [turnRecord(hourAgo + 1000), ...HOUSEKEEPING])  // written now
+    put('stopped-at')
+    utimesSync(join(run(), 'stopped-at'), new Date(hourAgo + 1000), new Date(hourAgo + 1000))
+    since.mark()
+    await ticks(state)
+    expect(since.read()).toContain(`[${name}] Ending session: idle`)
+    await child.exited
   })
 
   test('tells the owner when a launch dies before it is ready', async () => {

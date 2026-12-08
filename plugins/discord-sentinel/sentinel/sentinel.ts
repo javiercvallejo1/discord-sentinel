@@ -38,6 +38,7 @@ import {
   openSync,
   closeSync,
   fstatSync,
+  readSync,
   rmSync,
   renameSync,
   realpathSync,
@@ -515,6 +516,7 @@ export async function captureScreen(sessionId: string): Promise<string | null> {
 // ── Tick decisions ─────────────────────────────────────────────────────────────
 const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
 const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just after a turn ends
+const TRANSCRIPT_TAIL_BYTES = 65536  // How much of a transcript's end is read for its newest record time
 const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end the session
 // Failures a session cannot recover from by trying again.
 const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
@@ -540,7 +542,7 @@ export interface TickInput {
   idleTimeoutMinutes: number
   turnEndedAt?: number
   stoppedAt?: number
-  transcriptMtime?: number
+  transcriptMtime?: number  // When the transcript last showed activity: see transcriptActivityAt
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
   switchRequested: boolean  // The model asked for another project (a file in run/<bot>/switch/)
@@ -3359,6 +3361,40 @@ function mtimeOf(path: string): number | undefined {
   try { return statSync(path).mtimeMs } catch { return undefined }
 }
 
+/**
+ * When a transcript last showed activity. Claude Code appends housekeeping records
+ * with no timestamp to an idle conversation, so a file written after `since` is
+ * judged by the newest record time near its end. Whenever that cannot be told, it
+ * is the file time: a working session must never be taken for an idle one.
+ */
+export function transcriptActivityAt(path: string, mtime: number | undefined, since: number | undefined): number | undefined {
+  if (mtime === undefined) return undefined
+  if (since === undefined || mtime <= since + IDLE_TRANSCRIPT_SLACK_MS) return mtime
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const { size } = fstatSync(fd)
+      const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES)
+      const tail = Buffer.alloc(size - start)
+      const read = readSync(fd, tail, 0, tail.length, start)
+      const lines = tail.toString('utf8', 0, read).split('\n')
+      if (start > 0) lines.shift()  // The read began inside it
+      let newest: number | undefined
+      for (const line of lines) {
+        if (!line) continue
+        const timestamp = JSON.parse(line)?.timestamp
+        const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
+        if (!Number.isNaN(at) && (newest === undefined || at > newest)) newest = at
+      }
+      return newest === undefined ? mtime : Math.min(mtime, newest)
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return mtime
+  }
+}
+
 /** The failure the session's StopFailure hook recorded, if it is one we know. */
 function readFailure(path: string, at: number): TickInput['failure'] {
   try {
@@ -3472,6 +3508,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   const expired = Date.now() - (state.sessionStartedAt ?? 0) >= WAKE_PENDING_MS
   if (answered || expired) state.pendingWake = undefined
   const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
+  const turnOver = [stoppedAt, turnEndedAt].filter((at): at is number => at !== undefined).sort((a, b) => a - b)[0]
 
   let screen: ScreenState = null
   let transcriptStill = false
@@ -3516,7 +3553,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
     turnEndedAt,
     stoppedAt,
-    transcriptMtime,
+    transcriptMtime: pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined,
     sleepRequested: during('sleep') !== undefined,
     // Any `new` file counts, whatever its age: a request is never lost.
     newRequested: newRequestExists(botName),

@@ -16,6 +16,10 @@ Updating from 2.2 needs nothing in `bots.json`: `/update`. All of it applies fro
 - Bots are told how to work with your other sessions: a bot speaks there as a colleague, not as you.
 - `/doctor` reports each bot's notes and its `session_messages` setting.
 
+### Fixed
+
+- A note now reaches a bot that has been awake for a long time, and the idle timeout now fires, even after Claude Code has written housekeeping lines to the conversation file after the last turn.
+
 ## [2.2.0] - 2026-12-03
 
 Updating from 2.1 needs nothing in `bots.json`: `/update`. Both features apply from a bot's next session: the daemon writes a session's settings and instructions when it starts it, so a session already running when the daemon updates keeps the old ones until it ends.

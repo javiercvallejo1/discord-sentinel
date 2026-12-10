@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.3.0] - Unreleased
+## [2.3.0] - 2026-12-10
 
 Updating from 2.2 needs nothing in `bots.json`: `/update`. All of it applies from a bot's next session: a session already running when the daemon updates keeps its old settings and instructions until it ends.
 

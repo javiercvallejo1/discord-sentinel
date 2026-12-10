@@ -3380,11 +3380,13 @@ export function transcriptActivityAt(path: string, mtime: number | undefined, si
   const known = transcriptActivityMemo.get(path)
   if (known && known.mtime === mtime && known.since === since) return known.at
   const at = newestTurnAt(path, mtime, since)
+  if (at === undefined) return mtime  // Not kept: the next read may work
   transcriptActivityMemo.set(path, { mtime, since, at })
   return at
 }
 
-function newestTurnAt(path: string, mtime: number, since: number): number {
+/** The time `transcriptActivityAt` gives, or undefined when the file could not be read. */
+function newestTurnAt(path: string, mtime: number, since: number): number | undefined {
   try {
     const fd = openSync(path, 'r')
     try {
@@ -3417,7 +3419,7 @@ function newestTurnAt(path: string, mtime: number, since: number): number {
       closeSync(fd)
     }
   } catch {
-    return mtime
+    return undefined
   }
 }
 

@@ -449,6 +449,11 @@ describe('v23 transcriptActivityAt', () => {
     expect(activity([turnRecord(T), turnRecord(T + 60_000), ...HOUSEKEEPING], daysLater + 1000)).toBe(T + 60_000)
   })
 
+  test('reads again after a read that failed, though the file time is the same', () => {
+    expect(transcriptActivityAt(path, daysLater, T)).toBe(daysLater)  // No such file yet
+    expect(activity([turnRecord(T), ...HOUSEKEEPING])).toBe(T)
+  })
+
   test('does not read a file not written since the turn ended, or with no turn to compare', () => {
     const none = join(dir, 'none.jsonl')
     expect(transcriptActivityAt(none, T + 3000, T)).toBe(T + 3000)

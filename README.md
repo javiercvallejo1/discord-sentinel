@@ -1,6 +1,6 @@
 # Discord Sentinel
 
-A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code sessions from Discord DMs. A small background daemon keeps your bots online; when you DM an idle bot, it starts a Claude Code session in that bot's project folder, and that session answers you in the same chat. Each bot has its own project, personality and settings. While a bot is idle it uses no Claude: no Claude process runs until your DM arrives.
+A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code sessions from Discord DMs. A small background daemon keeps your bots online; when you DM an idle bot, it starts a Claude Code session in that bot's project folder, and that session answers you in the same chat. Each bot has its own project, personality and settings. While a bot is idle it uses no Claude: no Claude process runs until your DM arrives or a [note](#notes-and-follow-ups) for it is due.
 
 - [Quickstart](#quickstart)
 - [How a session lives](#how-a-session-lives)
@@ -8,6 +8,8 @@ A [Claude Code](https://claude.ai/code) plugin that lets you run Claude Code ses
 - [Commands](#commands)
 - [Commands you can send a bot](#commands-you-can-send-a-bot)
 - [Replying to an earlier message](#replying-to-an-earlier-message)
+- [Notes and follow-ups](#notes-and-follow-ups)
+- [Working with your other sessions](#working-with-your-other-sessions)
 - [Limiting a bot's plugins](#limiting-a-bots-plugins)
 - [One bot, several projects](#one-bot-several-projects)
 - [Permissions and security](#permissions-and-security)
@@ -81,10 +83,10 @@ You paste the bot's token when asked, choose a [trusted project folder](#trustin
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
-    Idle --> Waking: owner DM
+    Idle --> Waking: owner DM or a due note
     Waking --> Active: session reports ready
     Waking --> Idle: launch fails, session exits or trust prompt
-    Active --> Idle: /sleep, /new, /continue, timeout, session exit, usage-limit prompt, authentication or account failure
+    Active --> Idle: /sleep, /new, /continue, timeout, a due note, session exit, usage-limit prompt, authentication or account failure
 ```
 
 | State | What you see |
@@ -93,6 +95,8 @@ stateDiagram-v2
 | Waking | The bot replies that it is waking, then connects as the Claude session. Your message is passed to the session, so don't retype it. |
 | Active | You chat with Claude in the DM. The first reply answers the message that woke it. |
 | Back to idle | Send `/sleep` and the bot says goodbye and ends the session within a few seconds (`/new` and `/continue` can end it too; see [Commands you can send a bot](#commands-you-can-send-a-bot)). The daemon also ends it on an idle or hard timeout or a problem it cannot recover from, and notices when it exits on its own. |
+
+A [note](#notes-and-follow-ups) that is due wakes a bot too. Then the bot writes to you first.
 
 **A wake is not lost silently.** If the session exits before answering, the bot tells you. If you DM again within 15 seconds of the previous wake, it asks you to resend in a moment. Every failed turn is reported (repeats in quick succession are held back).
 
@@ -104,7 +108,7 @@ The daemon also DMs you when it starts, when it updates itself, and when a sessi
 
 ## Settings: `bots.json`
 
-Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project`, `approval_channel`, `plugins`, `new_conversation_after_hours` and `projects` apply from the bot's next session (a sleeping bot sees a changed `projects` at once).
+Settings live in `~/.claude/discord-sentinel/bots.json`. Change them with `/configure`. The daemon picks up edits without a restart. `timeout_hours`, `idle_timeout_minutes` and `auto_recover_rate_limit` apply to a running session as soon as the file is saved; `model`, `effort`, `permission_mode`, `project`, `approval_channel`, `plugins`, `new_conversation_after_hours`, `projects` and `session_messages` apply from the bot's next session (a sleeping bot sees a changed `projects` at once).
 
 ```json
 {
@@ -132,6 +136,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 | `plugins` | array of strings | absent (every plugin) | The plugins this bot's sessions keep, besides the Discord channel plugin and `remember`. `[]` keeps only those two. A value that is not a list of text entries is ignored. See [Limiting a bot's plugins](#limiting-a-bots-plugins). |
 | `projects` | object (name to absolute folder) | absent | More project folders the bot can switch between with `/project`, each with its own conversation. Names are lowercase letters, digits, `-` and `_` (up to 32, starting with a letter or digit); `default` is reserved for the bot's own `project`. See [One bot, several projects](#one-bot-several-projects). |
 | `new_conversation_after_hours` | number above 0 | unset (never) | A wake starts a new conversation when the saved one was last written more than this many hours ago; a conversation you have just chosen with `/continue` is resumed however old it is. Text such as `"8"` is ignored. See [Commands you can send a bot](#commands-you-can-send-a-bot). |
+| `session_messages` | `"accept"` or `"refuse"` | unset | Whether the bot's sessions take messages from your other Claude Code sessions. Unset leaves Claude Code's own default, under which some of them wait where nobody sees them. See [Working with your other sessions](#working-with-your-other-sessions). |
 
 The daemon adds the current `owner_id` to each bot's allowlist (`access.json`) and removes the previous one when it changes or is cleared.
 
@@ -151,10 +156,11 @@ Run these inside Claude Code.
 | `/sentinel start\|stop\|status\|logs` | Manage the daemon. |
 | `/doctor [--online]` | Check the install and explain problems; `--online` also validates tokens with Discord. |
 | `/update` | Update the plugin, the daemon and, if needed, the service unit. |
+| `/discord-sentinel:tell <bot> <text>` | Leave a [note](#notes-and-follow-ups) for a bot, due now. |
 
 ## Commands you can send a bot
 
-`/sleep`, `/new`, `/continue` and `/project` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new`, `/continue`, `/project` and `/notes` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
@@ -163,6 +169,10 @@ Run these inside Claude Code.
 | `/new some text` | The bot says that your next message starts a new conversation and asks you to send the text again, and the session ends. | Starts a new conversation with `some text` as its first message, like any other wake. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is reset. |
 | `/continue` | The bot replies with one line and the session ends; once it is back to idle it tells you which conversation your next message picks up. If there is no other conversation, the session is not ended and you get a notice instead. Only the command does this: if you ask in words, the bot tells you to send `/continue`. | The bot switches conversation at once and tells you, or tells you that it found no other one. No session starts. |
 | `/continue some text` | The bot says that your next message picks up the other conversation and asks you to send the text again. The session ends, or stays if there is no other conversation, as for `/continue`. | Switches conversation, then wakes the bot with `some text`, like any other wake. If it cannot switch, you are told and the bot is not woken. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is changed. |
+| `/notes` | The bot replies with its pending notes. The session goes on. | The bot lists its pending notes. No session starts. |
+| `/notes clear` | The bot cancels all its pending notes and confirms. The session goes on. | Cancels all pending notes and says how many. No session starts. |
+
+A sleeping bot answers any other text after `/notes` with the list too, without waking. See [Notes and follow-ups](#notes-and-follow-ups).
 
 `/continue` picks the most recently used conversation in the folder of the bot's current project, other than the one the bot has now. That can be one you had in a terminal there, or one of another bot that shares the folder. Sent right after `/new`, it goes back to the most recent conversation there. The age limit of `new_conversation_after_hours` does not apply to the wake that picks up the chosen conversation. Only the command with its slash does this: the plain word, as in "continue" or "continue with the deploy", is an ordinary message, and the bot carries on with what it was doing.
 
@@ -199,6 +209,75 @@ Each line of the earlier message is quoted with `> `, so that nothing inside it 
 - If the message was deleted, the bot is told that you replied to an earlier message that is no longer available.
 
 For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`. This applies from a bot's next session: one already running when the daemon updates keeps its old settings until it ends.
+
+## Notes and follow-ups
+
+A note is a short text left for a bot, with a time. When the time comes, the note is due: a sleeping bot wakes up, and writes to you first. This lets a script, a scheduled job or another session reach you through a bot, and lets a bot come back to something later.
+
+Leave one with the `note` command in the sentinel's folder:
+
+```bash
+# Now, for example at the end of a script
+~/.claude/discord-sentinel/note agent-1 now --origin build "The build finished. Tell me how it went."
+
+# Later: in two hours, or at the next 15:00
+~/.claude/discord-sentinel/note agent-1 +2h "Check whether the deploy finished."
+~/.claude/discord-sentinel/note agent-1 15:00 "Remind me about the review."
+```
+
+For something every day, let `cron` (or `launchd` on macOS) leave the note. Use full paths, and give `cron` a `PATH` where it can find `jq`:
+
+```
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+0 8 * * * /home/me/.claude/discord-sentinel/note agent-1 now --origin cron "Send me a short summary of yesterday's commits."
+```
+
+The time is `now`, `+30m`, `+2h`, `+1d` or a time of day such as `15:00` (24-hour, this computer's clock: today if that time is still ahead, due now if it passed less than two minutes ago, otherwise tomorrow). Options go between the time and the text. `--origin <label>` says who left the note: up to 40 letters, digits, spaces, `.`, `_` or `-`, otherwise the label is dropped. Use `-` as the text to read it from standard input. The command confirms with `Note <id> for agent-1 is due now.`, or with the date, the time and how far away it is: `Note <id> for agent-1 is due <YYYY-MM-DD HH:MM> (local time), in <span>.`, where `<span>` reads like `25 min`, `2 h 5 min` or `1 d 3 h`. `note agent-1` followed by `--list` shows what is pending, and `--cancel <id>` or `--cancel all` removes notes. It needs `jq`, and works while the daemon is stopped; the notes are delivered when it runs again.
+
+From a Claude Code session, `/discord-sentinel:tell <bot> <text>` leaves a note that is due now.
+
+**Follow-ups.** Ask a bot to remind you, or to tell you later how something went, and it leaves a note for itself and says for when. It does the same when it has said it will check back. It wakes with that note even though the earlier session has ended.
+
+**When a note arrives.**
+
+- **Bot asleep:** it tells you it is waking up, starts a session and then writes to you about the note. The session picks its conversation as for a message from you, so after `/new`, `/continue`, `/project` or `new_conversation_after_hours` it may not be the one in which a follow-up was set.
+- **Bot awake:** the note waits until the bot has been idle for a minute. Then the session is ended and started again on the same conversation, with the note. A bot that is busy, still has something running or scheduled in the background, or whose last turn failed, is left alone.
+- A note is removed only once the session that got it has finished a turn cleanly. If that session does not start, or stops before then, the note stays, you are told, and it is tried again, no sooner than 15 minutes later. After 3 tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`. So a note is delivered at least once: if a bot answers you and then stops before its turn ends, it is woken with the same note again.
+
+**A note is never your approval.** Anything that can run commands under your user account can leave one. A bot treats a note from this computer as information or a request to weigh, and is told to ask you in Discord before anything destructive or anything that leaves this computer.
+
+**Limits.** Each bot holds at most 20 pending notes, each at most 2000 characters and due at most 30 days ahead. A bot has at most 6 wakes for notes in an hour and 24 in 24 hours, at least a minute apart. One wake carries up to 10 notes and at most 6000 characters of their text. Beyond that they are kept and delivered later. Your own DMs are not limited by this and do not count. A wake for a note costs what a wake for a message costs: the session reads the bot's conversation again.
+
+Send `/notes` to a bot to see its pending notes, and `/notes clear` to cancel them all.
+
+## Working with your other sessions
+
+An awake bot can work with the other Claude Code sessions you have running on this computer, if its Claude Code version gives it the tools for that. Ask it:
+
+- which sessions you have, and which are busy;
+- to pass something on to one of them, or to ask it something and report back;
+- to keep several of them working toward one goal;
+- to run long work in helpers of its own, at most 3 at a time, while you keep chatting.
+
+It tells you afterwards what it sent, to whom, and what came back.
+
+**The bot's name.** A conversation the bot starts itself is listed as `bot-<name>`, for example `bot-agent-1`, and keeps that name when it is resumed. A conversation the bot joined, or had before 2.3, keeps the name it has. A bot is only in the list while it is awake. If an answer may come after it has gone to sleep, the bot asks the other session to leave it a [note](#notes-and-follow-ups), which wakes it.
+
+**Another session, not you.** A session treats a bot's message as another session's, not as yours. A bot can ask and pass things along, but it cannot approve anything for you. The same holds the other way round: what another session tells a bot is a colleague's word.
+
+**Messages to a bot: `session_messages`.** Set it per bot in `bots.json`:
+
+```json
+"agent-1": { "token": "<token>", "label": "Agent 1", "session_messages": "accept" }
+```
+
+- `"accept"`: messages from your other sessions are delivered to the bot.
+- `"refuse"`: the bot does not act on them, and the sender is told.
+- Not set: Claude Code's own default applies. A message from a session in another permission mode then waits in a dialog on the bot's hidden screen, where nobody sees it, and expires. `/doctor` warns about this.
+
+With `"accept"`, any of your sessions can send the bot a message, whatever its permission mode. Bots run in `bypass` by default, so weigh that before turning it on.
+
+In the other direction, a bot's message to a session of yours in another permission mode can be held in a dialog in that session: answer it there within about 5 minutes, or it expires undelivered.
 
 ## Limiting a bot's plugins
 
@@ -242,11 +321,11 @@ A bot works in the folder of its `project`. If you use one Discord chat for seve
 
 ## Permissions and security
 
-- **Only you can wake a bot.** DMs from anyone other than `owner_id` are ignored, as are server channels and other bots. During a session, the Discord channel plugin's allowlist, which the daemon creates with your ID, decides who can talk to it.
+- **Only your DMs wake a bot.** DMs from anyone other than `owner_id` are ignored, as are server channels and other bots. The other thing that wakes it is a [note](#notes-and-follow-ups) left on this computer by something running under your user account. During a session, the Discord channel plugin's allowlist, which the daemon creates with your ID, decides who can talk to it.
 - **The default is full access.** `permission_mode` defaults to `bypass`, which runs Claude Code with `--dangerously-skip-permissions`: a bot can do anything your account can do, in that project and beyond it. Protect your Discord account accordingly.
 - **Other modes ask you.** With `auto`, `acceptEdits`, `manual`, `dontAsk` or `plan`, the session runs in that Claude Code permission mode, and permission prompts reach your DM as **Allow / Deny** buttons through the official Discord channel plugin. This needs Claude Code 2.1.234 or later.
 - **Tokens** are stored in `bots.json` (mode 0600) and copied into each bot's channel `.env` and spawn script, readable only by you. The daemon redacts them from its logs.
-- **Nothing secret on command lines.** The text of your DMs and your bot tokens are never passed on a command line, where other users of the machine could read them (the `add-bot` script still accepts a token as an argument if you type it that way yourself). A token you paste into the chat is part of that conversation's transcript.
+- **Nothing secret on command lines.** The text of your DMs and your bot tokens are never passed on a command line, where other users of the machine could read them (the `add-bot` script still accepts a token as an argument if you type it that way yourself, and so does `note` with its text: give `-` and pass private text on standard input). A token you paste into the chat is part of that conversation's transcript.
 - **No global hooks.** The plugin attaches hooks only to the sessions the daemon starts. It runs nothing in your other Claude Code sessions.
 
 ### Approval hook
@@ -267,6 +346,8 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | Offline | `/sentinel status`, then `/sentinel start`. |
 | Woke up but never answers | Look at the session (below). |
 | Approval hook never asks | `approval_channel` is set; it applies from the next session. |
+| A note has not arrived | `/notes`: is it still pending and due? An awake bot gets it after a minute of being idle. |
+| Your other sessions' messages never reach it | Set [`session_messages`](#working-with-your-other-sessions). |
 
 ### Messages the bot sends you
 
@@ -301,6 +382,13 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | ⚠️ **Agent 1** could not switch to **docs**: its folder does not exist. It is still working in **default**. | Create the folder, or fix the path with `/configure`. The other reasons are "its saved conversation files could not be updated" (run `/doctor`) and "it is not a configured project" (it was removed from `projects` a moment ago). |
 | **Agent 1** went back to its main folder: its project **docs** is no longer configured. Its conversation there is kept; add the project again and send **/project docs** to return to it. | Nothing, unless the removal was a mistake: add the project back with `/configure`, then send `/project docs`. |
 | ⚠️ **Agent 1** cannot start: the folder of its project **docs** (`/home/me/code/docs`) does not exist. Restore the folder, or send **/project default** to go back to its main folder. | Restore the folder, or send `/project default`. The bot stays asleep and your message was not delivered. |
+| 🔔 **Agent 1** is waking up for a follow-up it set. | Nothing; wait. It can also say "a note left on this computer" or, for several, "2 notes". |
+| ⚠️ **Agent 1** did not get through a follow-up it set. Nothing is lost: it will try again. | Nothing at first: the session did not start, or stopped before finishing. If it repeats, run `/doctor`. |
+| ⚠️ **Agent 1** did not get through a note in 3 tries. The note was set aside as 1796300000000-0a1b2c3d.json.failed in its notes folder. | Run `/doctor`. Read the file in `run/<bot>/notes/` and leave the note again if you still want it. |
+| ⚠️ **Agent 1** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them. | `/notes` to see them. If a bot keeps setting follow-ups you do not want, send `/notes clear`. |
+| **Agent 1** has 2 pending: | Nothing: the answer to `/notes`, with one line per note below it, such as `• today 15:00 — its own follow-up — Check the deploy`. |
+| **Agent 1** has no notes pending. | Nothing: the answer to `/notes` or `/notes clear` when there are none. |
+| Cancelled 2 pending notes of **Agent 1**. | Nothing: the answer to `/notes clear`. |
 | Could not update to a version | Run `/doctor`; the previous version keeps running. |
 | Could not reinstall its dependencies | Run `/doctor`. |
 | Stuck in a gateway-reclaim loop, restarting | If it repeats, check `/sentinel logs`. |
@@ -324,6 +412,7 @@ Use `/sentinel logs`. Everything is under `~/.claude/discord-sentinel/` unless n
 | Logs (daily daemon logs are deleted after 30 days; `hook.log` and the service's stdout/stderr files are not) | `logs/` |
 | Daemon state | `status.json` |
 | Per-bot session state | `run/<bot>/`, `locks/` |
+| Pending notes | `run/<bot>/notes/` |
 | Channel config | `~/.claude/channels/discord-<bot>/` |
 | Service (macOS) | `~/Library/LaunchAgents/com.claude.discord-sentinel.plist` |
 | Service (Linux) | `~/.config/systemd/user/claude-discord-sentinel.service` |

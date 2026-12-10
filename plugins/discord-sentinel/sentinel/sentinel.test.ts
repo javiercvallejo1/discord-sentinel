@@ -88,6 +88,7 @@ import {
   spawnSession,
   startLockMonitor,
   transcriptActivityAt,
+  TRANSCRIPT_TAIL_WINDOWS,
   type TickInput,
   resolveSentinelDir,
   updateAllowlist,
@@ -352,7 +353,7 @@ const putNote = (dir: string, note: object & { id: string }, name = `${note.id}.
 const TRANSCRIPT_SESSION = '00000000-0000-4000-8000-000000000001'
 /** A conversation record as a turn writes it: it says when. */
 const turnRecord = (at: number, extra: object = {}) => JSON.stringify({
-  type: 'system', subtype: 'turn_duration', sessionId: TRANSCRIPT_SESSION,
+  type: 'assistant', sessionId: TRANSCRIPT_SESSION,
   uuid: '00000000-0000-4000-8000-0000000000a1', timestamp: new Date(at).toISOString(), ...extra,
 })
 /** What Claude Code appends to an idle conversation, long after a turn: no timestamp. */
@@ -365,6 +366,19 @@ const HOUSEKEEPING = [
   { type: 'session-owner', owner: 'invented-owner' },
   { type: 'atis-latch', latched: false },
 ].map(record => JSON.stringify({ ...record, sessionId: TRANSCRIPT_SESSION }))
+/** What Claude Code appends when it compacts a conversation, about 250 KB, all at `at`. */
+const compactionRecords = (at: number) => {
+  const timestamp = new Date(at).toISOString()
+  const record = (fields: object, size: number) => JSON.stringify({
+    ...fields, sessionId: TRANSCRIPT_SESSION, timestamp, content: 'x'.repeat(size),
+  })
+  return [
+    record({ type: 'system', subtype: 'compact_boundary' }, 2_000),
+    record({ type: 'user', isCompactSummary: true }, 19_000),
+    ...[1, 4, 8, 74, 14, 40, 6, 40, 25, 15, 2].map(kb => record({ type: 'attachment' }, kb * 1000)),
+    record({ type: 'system', subtype: 'informational' }, 200),
+  ]
+}
 const writeRecords = (path: string, lines: string[]) => writeFileSync(path, lines.map(line => `${line}\n`).join(''))
 
 describe('v23 transcriptActivityAt', () => {
@@ -397,10 +411,11 @@ describe('v23 transcriptActivityAt', () => {
   })
 
   test('is the file time when no line says when, or a line cannot be read', () => {
+    // A new file time each, or the answer for the first would be given again.
     expect(activity(HOUSEKEEPING)).toBe(daysLater)
-    expect(activity(['not a record'])).toBe(daysLater)
-    expect(activity(['null', '{"timestamp":12}', '{"timestamp":"soon"}'])).toBe(daysLater)
-    expect(activity([turnRecord(T), '{"type":"user","times'])).toBe(daysLater)
+    expect(activity(['not a record'], daysLater + 1000)).toBe(daysLater + 1000)
+    expect(activity(['null', '{"timestamp":12}', '{"timestamp":"soon"}'], daysLater + 2000)).toBe(daysLater + 2000)
+    expect(activity([turnRecord(T), '{"type":"user","times'], daysLater + 3000)).toBe(daysLater + 3000)
   })
 
   test('reads only the end of a long file, without the line the read starts inside', () => {
@@ -410,6 +425,28 @@ describe('v23 transcriptActivityAt', () => {
 
   test('is the file time given when the file cannot be read', () => {
     expect(transcriptActivityAt(join(dir, 'none.jsonl'), daysLater, T)).toBe(daysLater)
+  })
+
+  test('is the last turn, not a compaction of the idle conversation long after it', () => {
+    const lines = [turnRecord(T - 5000, { type: 'user' }), turnRecord(T), ...compactionRecords(T + 55 * 60_000), ...HOUSEKEEPING]
+    expect(activity(lines, T + 86_400_000)).toBeLessThanOrEqual(T + 3000)
+  })
+
+  test('is a turn that began after the stop, though a compaction followed it', () => {
+    const lines = [turnRecord(T), turnRecord(T + 10_000, { type: 'user', isMeta: true }), ...compactionRecords(T + 20_000)]
+    expect(activity(lines)).toBe(T + 10_000)
+  })
+
+  test('is the file time when more than it reads holds only records that are not a turn\'s', () => {
+    const attachment = JSON.stringify({ type: 'attachment', timestamp: new Date(T + 60_000).toISOString(), content: 'x'.repeat(100_000) })
+    const lines = [turnRecord(T), ...Array.from({ length: Math.ceil(TRANSCRIPT_TAIL_WINDOWS.at(-1)! / 100_000) + 2 }, () => attachment)]
+    expect(activity(lines)).toBe(daysLater)
+  })
+
+  test('is the same answer without reading again while the file time and the stop are unchanged', () => {
+    expect(activity([turnRecord(T), ...HOUSEKEEPING])).toBe(T)
+    expect(activity([turnRecord(T), turnRecord(T + 60_000), ...HOUSEKEEPING])).toBe(T)
+    expect(activity([turnRecord(T), turnRecord(T + 60_000), ...HOUSEKEEPING], daysLater + 1000)).toBe(T + 60_000)
   })
 
   test('does not read a file not written since the turn ended, or with no turn to compare', () => {
@@ -1075,6 +1112,35 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     since.mark()
     await tick()
     expect(since.read()).toContain(`[${name}] Ending session: note`)
+  })
+
+  /** An awake session past its last stop two minutes ago, whose conversation is these lines, written now. */
+  const awakeWith = (lines: (ago: number) => string[]) => {
+    startSession()
+    knowChannel()
+    due(1)
+    state.status = 'active'
+    state.sessionStartedAt = Date.now() - 600_000
+    const ago = new Date(Date.now() - 120_000)
+    const transcript = join(dir, 't.jsonl')
+    writeRecords(transcript, lines(ago.getTime()))
+    writeFileSync(join(run(), 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+    writeFileSync(join(run(), 'stopped-at'), '')
+    utimesSync(join(run(), 'stopped-at'), ago, ago)
+  }
+
+  test('ends for a note a session whose idle conversation was compacted after the last turn', async () => {
+    awakeWith(ago => [turnRecord(ago), ...compactionRecords(ago + 60_000), ...HOUSEKEEPING])
+    since.mark()
+    await tick()
+    expect(since.read()).toContain(`[${name}] Ending session: note`)
+  })
+
+  test('does not end for a note a session whose turn began after the stop, though a compaction followed', async () => {
+    awakeWith(ago => [turnRecord(ago), turnRecord(ago + 10_000, { type: 'user' }), ...compactionRecords(ago + 60_000)])
+    since.mark()
+    await tick()
+    expect(since.read()).not.toContain(`[${name}] Ending session: note`)
   })
 
   test('launches a failed pinned resume once more with the same notes, as one attempt', async () => {
@@ -4241,6 +4307,22 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     markLaunched(state, hourAgo, 'fresh')
     pinNow()
     writeRecords(join(dir, 't.jsonl'), [turnRecord(hourAgo + 1000), ...HOUSEKEEPING])  // written now
+    put('stopped-at')
+    utimesSync(join(run(), 'stopped-at'), new Date(hourAgo + 1000), new Date(hourAgo + 1000))
+    since.mark()
+    await ticks(state)
+    expect(since.read()).toContain(`[${name}] Ending session: idle`)
+    await child.exited
+  })
+
+  test('times out as idle a session whose conversation was compacted after the last turn', async () => {
+    const since = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+    const child = liveSession()
+    const state = newState({ idle_timeout_minutes: 1 })
+    markLaunched(state, hourAgo, 'fresh')
+    pinNow()
+    const lines = [turnRecord(hourAgo + 1000), ...compactionRecords(hourAgo + 56 * 60_000), ...HOUSEKEEPING]
+    writeRecords(join(dir, 't.jsonl'), lines)  // written now
     put('stopped-at')
     utimesSync(join(run(), 'stopped-at'), new Date(hourAgo + 1000), new Date(hourAgo + 1000))
     since.mark()

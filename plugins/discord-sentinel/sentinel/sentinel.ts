@@ -516,7 +516,8 @@ export async function captureScreen(sessionId: string): Promise<string | null> {
 // ── Tick decisions ─────────────────────────────────────────────────────────────
 const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
 const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just after a turn ends
-const TRANSCRIPT_TAIL_BYTES = 65536  // How much of a transcript's end is read for its newest record time
+// How much of a transcript's end is read, in turn, to find its newest turn
+export const TRANSCRIPT_TAIL_WINDOWS = [65_536, 524_288, 4_194_304] as const
 const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end the session
 // Failures a session cannot recover from by trying again.
 const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
@@ -3361,32 +3362,57 @@ function mtimeOf(path: string): number | undefined {
   try { return statSync(path).mtimeMs } catch { return undefined }
 }
 
+/** The last answer per transcript, and the file time and stop it was for. */
+const transcriptActivityMemo = new Map<string, { mtime: number; since: number; at: number }>()
+
 /**
- * When a transcript last showed activity. Claude Code appends housekeeping records
- * with no timestamp to an idle conversation, so a file written after `since` is
- * judged by the newest record time near its end. Whenever that cannot be told, it
- * is the file time: a working session must never be taken for an idle one.
+ * When a transcript last showed activity. Claude Code appends records to an idle
+ * conversation long after its last turn: housekeeping lines with no timestamp, and
+ * when it compacts the conversation, a summary and attachments that have one. So a
+ * file written after `since` is judged by its newest turn record, an `assistant` or
+ * `user` record that is not a compaction summary, read from the end in growing
+ * windows. A turn always writes a `user` record as it starts. Whenever that cannot
+ * be told, it is the file time: a working session must never be taken for an idle one.
  */
 export function transcriptActivityAt(path: string, mtime: number | undefined, since: number | undefined): number | undefined {
   if (mtime === undefined) return undefined
   if (since === undefined || mtime <= since + IDLE_TRANSCRIPT_SLACK_MS) return mtime
+  const known = transcriptActivityMemo.get(path)
+  if (known && known.mtime === mtime && known.since === since) return known.at
+  const at = newestTurnAt(path, mtime, since)
+  transcriptActivityMemo.set(path, { mtime, since, at })
+  return at
+}
+
+function newestTurnAt(path: string, mtime: number, since: number): number {
   try {
     const fd = openSync(path, 'r')
     try {
       const { size } = fstatSync(fd)
-      const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES)
-      const tail = Buffer.alloc(size - start)
-      const read = readSync(fd, tail, 0, tail.length, start)
-      const lines = tail.toString('utf8', 0, read).split('\n')
-      if (start > 0) lines.shift()  // The read began inside it
-      let newest: number | undefined
-      for (const line of lines) {
-        if (!line) continue
-        const timestamp = JSON.parse(line)?.timestamp
-        const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
-        if (!Number.isNaN(at) && (newest === undefined || at > newest)) newest = at
+      for (const window of TRANSCRIPT_TAIL_WINDOWS) {
+        const start = Math.max(0, size - window)
+        const tail = Buffer.alloc(size - start)
+        const read = readSync(fd, tail, 0, tail.length, start)
+        const lines = tail.toString('utf8', 0, read).split('\n')
+        if (start > 0) lines.shift()  // The read began inside it
+        let newestTurn: number | undefined
+        let oldest: number | undefined
+        for (const line of lines) {
+          if (!line) continue
+          const record = JSON.parse(line)
+          const timestamp = record?.timestamp
+          const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
+          if (Number.isNaN(at)) continue
+          if (oldest === undefined || at < oldest) oldest = at
+          const turn = record.type === 'assistant' || (record.type === 'user' && record.isCompactSummary !== true)
+          if (turn && (newestTurn === undefined || at > newestTurn)) newestTurn = at
+        }
+        // Everything before a record from the stop or earlier is older still.
+        const decided = newestTurn !== undefined || (oldest !== undefined && (oldest <= since || start === 0))
+        if (decided) return Math.min(mtime, newestTurn ?? since)
+        if (start === 0) break
       }
-      return newest === undefined ? mtime : Math.min(mtime, newest)
+      return mtime
     } finally {
       closeSync(fd)
     }

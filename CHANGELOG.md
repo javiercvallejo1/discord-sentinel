@@ -18,7 +18,7 @@ Updating from 2.2 needs nothing in `bots.json`: `/update`. All of it applies fro
 
 ### Fixed
 
-- A note now reaches a bot that has been awake for a long time, and the idle timeout now fires, even after Claude Code has written housekeeping lines to the conversation file after the last turn.
+- A note now reaches a bot that has been awake for a long time, and the idle timeout now fires, even after Claude Code has written housekeeping lines to the conversation file after the last turn, or has compacted the conversation while the bot was idle.
 
 ## [2.2.0] - 2026-12-03
 

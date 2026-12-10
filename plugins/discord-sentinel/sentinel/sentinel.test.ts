@@ -783,8 +783,14 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
   const knowChannel = () => { mkdirSync(run(), { recursive: true }); writeFileSync(channelFile(), `${CHANNEL}\n`) }
   const due = (n: number, extra: Partial<Note> = {}) => putNote(run(), noteOf(n, { due: 1000 + n, ...extra }))
   const msg = (key: string, vars: Record<string, string> = {}) => renderMessage(key, { label: 'W', ...vars })
-  const ready = () => writeFileSync(join(run(), 'ready'), '')
-  const turnEnds = () => writeFileSync(join(run(), 'turn-ended'), '')
+  /** A file a hook leaves during the session. Its time is the clock's: the file system's own may run a little behind, before the launch. */
+  const signal = (file: string, content = '') => {
+    writeFileSync(join(run(), file), content)
+    const at = new Date()
+    utimesSync(join(run(), file), at, at)
+  }
+  const ready = () => signal('ready')
+  const turnEnds = () => signal('turn-ended')
   /** As the StopFailure hook leaves it: the two files with one time. */
   const turnFails = () => {
     writeFileSync(join(run(), 'failure.json'), '{"error_type":"server_error"}')
@@ -1066,7 +1072,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
 
   test('does not report twice an end whose notice went out while the kill had to wait', async () => {
     await delivering()
-    writeFileSync(join(run(), 'failure.json'), '{"error_type":"authentication_failed"}')
+    signal('failure.json', '{"error_type":"authentication_failed"}')
     await monitorTick(name, state, { ...io, listScreenIds: () => null })
     expect(sent).toHaveLength(1)
     die()
@@ -1078,7 +1084,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
 
   test('says so when the owner ends the session before a turn is over', async () => {
     await delivering()
-    writeFileSync(join(run(), 'sleep'), '')
+    signal('sleep')
     await tick()
     await tick()
     expect([sent, left().length, attempts()]).toEqual([[lostMsg()], 1, 1])

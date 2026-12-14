@@ -4889,3 +4889,48 @@ describe('v24 bot-hook.sh helpers', () => {
     }
   })
 })
+
+// ── bot-hook.sh: a note typed into an awake bot ─────────────────────────────
+
+describe('v242 bot-hook.sh prompt (typed note)', () => {
+  const LINE = '[discord-sentinel] A note is due.'
+  const BLOCK = 'chat_id: 200000000000000002\nnotes: 1\n=== NOTE 1 OF 1 ===\ntext:\n> $(touch pwned) %s \\n\n=== END OF NOTE 1 ==='
+  const prompt = (text: string, sentinelDir = dir) => runHook(['prompt', BOT], { prompt: text }, { sentinelDir })
+  const file = (name: string) => join(runDir(), name)
+  beforeEach(() => { mkdirSync(runDir(), { recursive: true }) })
+
+  test.skipIf(!Bun.which('jq'))('hands over note.txt and leaves the receipt', () => {
+    writeFileSync(file('note.txt'), BLOCK)
+    utimesSync(file('note.txt'), new Date(0), new Date(0))
+    const r = prompt(`  ${LINE}\n`)
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    expect(r.stdout).toStartWith('[discord-sentinel] The sentinel typed that line')
+    expect(r.stdout).toContain('If you were in the middle of other work, finish that too, with the Discord replies it needs.')
+    expect(r.stdout).toEndWith(`=== WAKE MESSAGE ===\n${BLOCK}\n=== END WAKE MESSAGE ===\n`)
+    expect(existsSync(file('note.txt'))).toBe(false)
+    expect(readFileSync(file('note.taken'), 'utf8')).toBe(BLOCK)
+    expect(statSync(file('note.taken')).mtimeMs).toBeGreaterThan(Date.now() - 60_000)  // the time of the receipt
+    expect(hookLog()).toContain('note=delivered')
+  })
+
+  test.skipIf(!Bun.which('jq'))('says there is none when note.txt is gone', () => {
+    const r = prompt(LINE)
+    expect(r.stdout).toBe('[discord-sentinel] The sentinel typed that line, but there is no note to hand over: change nothing and carry on with what you were doing; if you were doing nothing, end your turn now.\n')
+    expect(existsSync(file('note.taken'))).toBe(false)
+  })
+
+  test('takes nothing for a prompt that says more than the line', () => {
+    writeFileSync(file('note.txt'), BLOCK)
+    for (const text of [`${LINE} and more`, `say ${LINE}`, `${LINE}\n${LINE}`, `<channel source="plugin:discord:discord">\n${LINE}\n</channel>`]) {
+      expect(prompt(text).stdout).not.toContain('sentinel typed')
+      expect(existsSync(file('note.txt'))).toBe(true)
+    }
+  })
+
+  test('a helper takes no note', () => {
+    writeFileSync(file('note.txt'), BLOCK)
+    runHook(['prompt', BOT], { prompt: LINE, agent_id: 'agent-1' })
+    expect(existsSync(file('note.txt'))).toBe(true)
+    expect(existsSync(file('note.taken'))).toBe(false)
+  })
+})

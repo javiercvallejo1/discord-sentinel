@@ -147,6 +147,10 @@ export interface BotState {
   newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
   continuePending?: boolean  // The session was ended for /continue: the other conversation is pinned once it is gone
   pendingCommand?: PendingCommand  // A saved setting that waits for this session to end; its answer is owed
+  typedNote?: { wake: NotesWake; at: number }  // NOTE_LINE was entered for these; the hook's receipt is awaited
+  noteReceiptAt?: number  // When the hook took noteLaunch from note.txt
+  noteTypeRetryAt?: number  // After a line that could not be typed: no other try before this
+  noteTypeBlockedSince?: number  // The first of the tries in a row that could not type
   activity?: Activity  // What the session was doing at the last tick that brought no command
   // About the bot's notes; these outlive a session.
   dmChannel?: { id: string; owner: string }  // The owner's DM channel with this bot
@@ -156,6 +160,7 @@ export interface BotState {
   noteWakes?: number[]  // Starts of the note wakes of the last 24 hours
   noteRetryAt?: number  // After a note wake that did not get through: no other before this
   noteAttempts?: Map<string, number>  // Note id → wakes that carried it and never became ready
+  noteByKill?: Set<string>  // Note ids typed with no receipt: the session is restarted for them instead
   notesHeldAt?: number  // When the owner was last told that notes are held back
 }
 
@@ -182,6 +187,10 @@ function resetSessionState(state: BotState) {
   state.newPending = undefined
   state.continuePending = undefined
   state.pendingCommand = undefined
+  state.typedNote = undefined
+  state.noteReceiptAt = undefined
+  state.noteTypeRetryAt = undefined
+  state.noteTypeBlockedSince = undefined
   state.activity = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
@@ -551,12 +560,87 @@ export async function captureScreen(sessionId: string): Promise<string | null> {
   }
 }
 
+// ── Typing into a session ──────────────────────────────────────────────────────
+// A due note reaches an awake bot by a fixed line typed at its prompt, which the
+// prompt hook answers with the note from run/<bot>/note.txt. Nothing else is ever
+// typed: a note's text could start with "/" or "!" and would run.
+export const NOTE_LINE = '[discord-sentinel] A note is due.'  // Keep identical to bot-hook.sh
+const TYPE_SETTLE_MS = 500  // For the screen to show what was typed
+
+export type TypeResult = 'sent' | 'not-now'
+
+/**
+ * Whether `line`, just typed, is what the input box holds: the last line of the
+ * capture that has it is the prompt mark (which hardcopy mangles), a space and the
+ * line. It must also be new: an earlier delivery still on the screen would pass
+ * while a dialog had taken the typing.
+ */
+export function noteLineTyped(before: string, after: string, line: string): boolean {
+  const holding = (text: string) => stripAnsi(text).split('\n').filter(l => l.includes(line))
+  const now = holding(after)
+  if (now.length <= holding(before).length) return false
+  const last = now.at(-1)!
+  const at = last.indexOf(line)
+  return /^.{0,2}[ \u00a0\ufffd]$/u.test(last.slice(0, at)) && /^[ \u00a0]*$/.test(last.slice(at + line.length))
+}
+
+export interface TypeIO {
+  list: () => string  // The raw output of `screen -ls`
+  capture: (screenId: string) => Promise<string | null>
+  stuff: (screenId: string, text: string) => void  // Throws when screen refuses
+  settle: () => Promise<void>
+}
+
+const screenTypeIO: TypeIO = {
+  list: () => {
+    try {
+      return execFileSync('screen', ['-ls'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+    } catch (err: any) {
+      return err.code || err.signal ? '' : err.stdout?.toString() ?? ''  // As in listScreenIds
+    }
+  },
+  capture: captureScreen,
+  // -p 0: a detached screen has no current window.
+  stuff: (screenId, text) => { execFileSync('screen', ['-S', screenId, '-p', '0', '-X', 'stuff', text], { timeout: 5000, stdio: 'ignore' }) },
+  settle: () => pause(TYPE_SETTLE_MS),
+}
+
+/**
+ * Type `line` at a session's prompt and press Enter, only after seeing it there:
+ * Enter confirms whatever a dialog has highlighted. Nothing is typed into a
+ * screen someone is attached to. Never throws.
+ */
+export async function typeLine(screenId: string, line: string, io: TypeIO = screenTypeIO): Promise<TypeResult> {
+  const clear = () => { try { io.stuff(screenId, '\u0015') } catch {} }  // ^U
+  try {
+    const entry = io.list().split('\n').find(l => l.trim().split(/\s+/)[0] === screenId)
+    if (!entry || !/\((?:Multi, )?detached\)/i.test(entry)) return 'not-now'
+    const before = await io.capture(screenId)
+    if (before === null || classifyScreen(before)) return 'not-now'
+    io.stuff(screenId, line)
+    await io.settle()
+    const after = await io.capture(screenId)
+    if (after === null || !noteLineTyped(before, after, line)) {
+      clear()
+      return 'not-now'
+    }
+    io.stuff(screenId, '\r')
+    return 'sent'
+  } catch {
+    clear()
+    return 'not-now'
+  }
+}
+
 // ── Tick decisions ─────────────────────────────────────────────────────────────
 const NOT_READY_AFTER_MS = 2 * 60_000  // Also how long after a launch a death counts as a failed launch
 const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just after a turn ends
 // How much of a transcript's end is read, in turn, to find its newest turn
 export const TRANSCRIPT_TAIL_WINDOWS = [65_536, 524_288, 4_194_304] as const
 const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end the session
+const NOTE_TYPE_RETRY_MS = 60_000
+const NOTE_TYPE_BLOCKED_MS = 10 * 60_000  // Not typed for this long: the session may be restarted for the note
+const NOTE_RECEIPT_MS = 60_000  // The prompt hook runs at once, also in the middle of a turn
 const SETTINGS_IDLE_MS = 5000  // How long after a turn a saved model or effort may end the session
 // Failures a session cannot recover from by trying again.
 const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
@@ -593,6 +677,8 @@ export interface TickInput {
   failure?: { type: string; at: number }
   failureHandledAt: number
   noteDue: boolean  // A note is due and a wake for it can be made now
+  noteByTyping?: boolean  // Typing is how that note gets there: no restart for it
+  typeNote?: boolean  // And a try can be made now
   settingsAt?: number  // When the command whose saved setting waits for a new session arrived
 }
 
@@ -602,6 +688,7 @@ export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
   kill?: KillReason
   notify?: string  // A key of MESSAGES
+  type?: 'note'  // Type NOTE_LINE into the session
 }
 
 /** The hook gives turn-ended the failure's own time; a later clean turn is newer. */
@@ -663,10 +750,10 @@ export function decideTick(i: TickInput): TickDecision {
   }
 
   const { sessionStartedAt: started, stoppedAt } = i
-  // Only a session with nothing in flight, and whose last turn did not fail: it is
-  // ended, and woken again with the note.
+  // When the note cannot be typed. Only a session with nothing in flight, and whose
+  // last turn did not fail: it is ended, and woken again with the note.
   if (
-    i.noteDue && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined &&
+    i.noteDue && !i.noteByTyping && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined &&
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= NOTE_IDLE_GRACE_MS
   ) return { kill: 'note' }
@@ -686,6 +773,11 @@ export function decideTick(i: TickInput): TickDecision {
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= i.idleTimeoutMinutes * 60_000
   ) return { kill: 'idle' }
+
+  // Busy or idle alike. Not while a prompt may be up, or the session is about to end.
+  if (i.noteDue && i.typeNote && i.readyAt !== undefined && !lastTurnFailed(i) && i.screen === null && i.settingsAt === undefined) {
+    return { type: 'note' }
+  }
 
   if (i.expectReady && !i.readyAt && started && i.now - started >= NOT_READY_AFTER_MS && !i.notReadyNotified) {
     return { notify: 'not_ready' }
@@ -1626,8 +1718,67 @@ function deleteDeliveredNotes(botName: string, state: BotState) {
       log(`[${botName}] Could not delete note ${id}: ${err.message}`)
     }
   }
+  for (const { id } of state.noteLaunch?.notes ?? []) state.noteByKill?.delete(id)
   state.noteLaunch = undefined
+  state.noteReceiptAt = undefined
   state.noteRetryAt = undefined  // This one got through
+}
+
+/** An awake bot's note: leave it in note.txt and type the line that asks for it. */
+async function deliverByTyping(botName: string, state: BotState, io: MonitorIO, wake: NotesWake) {
+  const runDir = runDirFor(botName)
+  const file = join(runDir, 'note.txt')
+  let result: TypeResult = 'not-now'
+  try {
+    rmSync(join(runDir, 'note.taken'), { force: true })  // A receipt is only for what is typed now
+    writePrivateFile(file, buildNotesWakeFile(wake))
+    const id = io.listScreenIds()?.find(id => listsScreen([id], botName))
+    if (id) result = await io.typeLine!(id, NOTE_LINE)
+  } catch (err: any) {
+    log(`[${botName}] Could not type a note's line: ${err.message}`)
+  }
+  const now = Date.now()
+  if (result === 'sent') {
+    state.typedNote = { wake, at: now }
+    state.noteTypeRetryAt = undefined
+    state.noteTypeBlockedSince = undefined
+    // Counted as a wake: the same limits hold.
+    state.noteWakes = [...(state.noteWakes ?? []).filter(at => now - at < DAY_MS), now]
+    log(`[${botName}] ${wake.notes.length} note(s) due — typed into the session`)
+    return
+  }
+  rmSync(file, { force: true })
+  state.noteTypeRetryAt = now + NOTE_TYPE_RETRY_MS
+  state.noteTypeBlockedSince ??= now
+}
+
+/**
+ * Follow a typed note: the hook's receipt (note.taken), or none in time; then
+ * delete the notes once a turn that had them is over.
+ */
+function settleTypedNote(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, i: TickInput) {
+  const typed = state.typedNote
+  if (typed) {
+    const receipt = mtimeOf(join(runDirFor(botName), 'note.taken'))
+    if (receipt !== undefined) {
+      state.noteLaunch = typed.wake
+      state.noteReceiptAt = receipt
+      state.typedNote = undefined
+    } else if (i.sessionActive && i.now - typed.at >= NOTE_RECEIPT_MS) {
+      state.typedNote = undefined
+      rmSync(join(runDirFor(botName), 'note.txt'), { force: true })
+      state.noteByKill ??= new Set()
+      for (const { id } of typed.wake.notes) state.noteByKill.add(id)
+      lostNoteWake(botName, state, io, typed.wake)
+    }
+  }
+  // The turn that took the note may go on, or another may start with it: so not
+  // only a newer turn-ended, but a bot that has stopped working.
+  const { noteReceiptAt: at } = state
+  if (at === undefined || !state.noteLaunch || i.turnEndedAt === undefined || i.turnEndedAt <= at || lastTurnFailed(i)) return
+  if (!i.sessionActive || (activityOf(i) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)) {
+    deleteDeliveredNotes(botName, state)
+  }
 }
 
 // ── The owner's DM channel ─────────────────────────────────────────────────────
@@ -2629,7 +2780,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
@@ -3162,7 +3313,9 @@ export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegist
 /** A bot a restart would cost a DM: its session is starting, or has not answered, or an answer to a command is owed. */
 export function wakingBot(states: Map<string, BotState>): string | undefined {
   for (const [name, s] of states) {
-    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand) return name
+    // A typed note: a restart now would type it again.
+    const delivering = s.typedNote || (s.noteReceiptAt !== undefined && Date.now() - s.noteReceiptAt < WAKE_PENDING_MS)
+    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand || delivering) return name
   }
   return undefined
 }
@@ -3628,6 +3781,7 @@ export interface MonitorIO {
   openDm?: (config: BotConfig, ownerId: string) => Promise<string | null>
   disconnect?: (botName: string, state: BotState) => Promise<void>
   spawn?: typeof spawnSession
+  typeLine?: (screenId: string, line: string) => Promise<TypeResult>  // Without it notes wake by restart only
 }
 
 const monitorIO: MonitorIO = {
@@ -3640,6 +3794,7 @@ const monitorIO: MonitorIO = {
   openDm: (config, ownerId) => openDmChannel(config.token, ownerId),
   disconnect: disconnectBot,
   spawn: spawnSession,
+  typeLine: (screenId, line) => typeLine(screenId, line),
 }
 
 /**
@@ -3842,7 +3997,8 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   const turnEndedAt = during('turn-ended')
   const promptedAt = during('prompted')
   // Not at ready: a session can die with its notes not dealt with.
-  if (state.status === 'active' && state.noteLaunch && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
+  // A typed note has its own rule: settleTypedNote.
+  if (state.status === 'active' && state.noteLaunch && state.noteReceiptAt === undefined && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
     deleteDeliveredNotes(botName, state)
   }
   // The first finished turn answers the waking DM. A session found dead after a
@@ -3946,10 +4102,13 @@ async function reclaimBot(
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
   discardWakeFile(botName)
   // Notes still in delivery: no turn of this session ended cleanly.
-  const lostNotes = state.noteLaunch
+  const lostNotes = state.noteLaunch ?? state.typedNote?.wake
+  // Notes the launch itself carried: not those typed into a session later.
+  const launchNotes = state.noteReceiptAt === undefined ? state.noteLaunch : undefined
+  rmSync(join(runDirFor(botName), 'note.txt'), { force: true })
   const reportNotes = !state.endReported && !failure
   // A note wake is never reported as a lost DM.
-  if (notify === 'wake_lost' && (lostNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) notify = undefined
+  if (notify === 'wake_lost' && (launchNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) notify = undefined
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   // Before the reset below forgets the one, and another launch removes the other.
   const owed = state.pendingCommand
@@ -4054,16 +4213,24 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     if (state.status === 'idle' && !input.sessionActive && anyRequestExists(botName)) {
       announceHonoured(botName, state, honourRequests(botName, state.config, {}, io.claudeDir), io)
     }
+    if (state.status === 'active') settleTypedNote(botName, state, io, input)
     const looking = (state.status === 'idle' && !input.sessionActive) || (state.status === 'active' && input.sessionActive)
-    const noteWake = looking ? noteWakeNow(botName, state, io) : undefined
+    const noteWake = looking && !state.typedNote ? noteWakeNow(botName, state, io) : undefined
     input.noteDue = state.status === 'active' && !!noteWake
+    if (input.noteDue) {
+      const typable = !!io.typeLine && !noteWake!.notes.some(n => state.noteByKill?.has(n.id))
+      const blocked = state.noteTypeBlockedSince !== undefined && input.now - state.noteTypeBlockedSince >= NOTE_TYPE_BLOCKED_MS
+      input.noteByTyping = typable && input.readyAt !== undefined && !blocked
+      // One delivery at a time: noteLaunch holds the notes of one.
+      input.typeNote = typable && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
+    }
     const awake = state.status === 'active' && input.sessionActive
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined
     // /status says what the session was doing before the command's own turn.
     if (request) handleCommandRequest(botName, state, io, request, true)
     else if (awake) state.activity = activityOf(input)
     input.settingsAt = state.pendingCommand?.at
-    const { transition, kill, notify } = decideTick(input)
+    const { transition, kill, notify, type } = decideTick(input)
     // Asleep. Nothing has waited since the bot was seen idle.
     if (noteWake && state.status === 'idle' && !transition) return await wakeForNotes(botName, state, io, noteWake)
 
@@ -4147,6 +4314,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed?.type })
         if (answersWake) state.pendingWake = undefined
       }
+      if (type === 'note') await deliverByTyping(botName, state, io, noteWake!)
     }
   } finally {
     state.tickRunning = false

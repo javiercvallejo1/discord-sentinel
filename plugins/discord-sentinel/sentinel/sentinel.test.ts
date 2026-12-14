@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
-import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
@@ -55,6 +55,9 @@ import {
   readNotes,
   parseIdleCommand,
   IDLE_COMMANDS,
+  NOTE_LINE,
+  noteLineTyped,
+  typeLine,
   parseSettingValue,
   sendReply,
   saveBotSetting,
@@ -2422,13 +2425,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -8149,5 +8152,316 @@ describe('v24 the answer as a reply', () => {
     expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(false)
     spy.mockImplementation((async () => { throw new Error('offline') }) as any)
     expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(false)
+  })
+})
+
+describe('v242 decideTick: typing a due note', () => {
+  const busy = { noteDue: true, noteByTyping: true, typeNote: true, readyAt: t0, transcriptMtime: t0 + 5 * minute, now: t0 + 5 * minute }
+  const idle = { ...busy, stoppedAt: t0 + 5 * minute, now: t0 + 6 * minute }
+
+  test('types into a ready session, busy or idle', () => {
+    expect(tick(busy)).toEqual({ type: 'note' })
+    expect(tick(idle)).toEqual({ type: 'note' })
+    expect(tick({ ...busy, screen: 'rate-limit', autoRecoverRateLimit: false })).toEqual({})
+  })
+
+  test('not when it must not', () => {
+    expect(tick({ ...busy, noteDue: false })).toEqual({})
+    expect(tick({ ...busy, typeNote: false })).toEqual({})
+    expect(tick({ ...busy, readyAt: undefined, expectReady: false })).toEqual({})
+    expect(tick({ ...busy, settingsAt: t0 })).toEqual({})
+    expect(tick({ ...busy, failure: { type: 'server_error', at: t0 + minute }, failureHandledAt: t0 + minute })).toEqual({})
+  })
+
+  test('a kill that is due comes first', () => {
+    expect(tick({ ...busy, sleepRequested: true })).toEqual({ kill: 'sleep' })
+    expect(tick({ ...idle, idleTimeoutMinutes: 0.5 })).toEqual({ kill: 'idle' })
+    expect(tick({ ...busy, screen: 'trust-prompt' }).kill).toBe('trust-prompt')
+  })
+
+  test('the old restart is for a note that cannot be typed, and only when idle', () => {
+    expect(tick({ ...idle, noteByTyping: false, typeNote: false })).toEqual({ kill: 'note' })
+    expect(tick({ ...idle, noteByTyping: false })).toEqual({ kill: 'note' })
+    expect(tick({ ...busy, noteByTyping: false })).toEqual({ type: 'note' })
+  })
+})
+
+describe('v242 the typed line on the screen', () => {
+  const box = (input: string) => `⏺ some work\n────────\n${input}\n────────\n  ⏵⏵ bypass permissions on\n`
+  const empty = box('\ufffd\u00a0Try "fix the tests"')
+  const ok = (after: string, before = empty) => noteLineTyped(before, after, NOTE_LINE)
+
+  test('is in the input box when it follows the prompt mark alone', () => {
+    for (const mark of ['\ufffd\u00a0', '❯\u00a0', '> ', '\ufffd\ufffd', '\u00e2\u00a0']) expect(ok(box(`${mark}${NOTE_LINE}   `))).toBe(true)
+  })
+
+  test('is not, when anything else is there', () => {
+    expect(NOTE_LINE).toBe('[discord-sentinel] A note is due.')
+    expect(ok(empty)).toBe(false)
+    expect(ok(box('❯\u00a0half a sentence' + NOTE_LINE))).toBe(false)
+    expect(ok(box(`❯\u00a0${NOTE_LINE} and more`))).toBe(false)
+    expect(ok(box(`❯\u00a0${NOTE_LINE.slice(0, -4)}`))).toBe(false)
+    expect(ok('Do you want to proceed?\n❯ 1. Yes\n  2. No\n')).toBe(false)
+  })
+
+  test('an earlier delivery still on the screen is not this one', () => {
+    const history = `> ${NOTE_LINE}\n⏺ done\n`
+    const dialog = `${history}Do you want to proceed?\n❯ 1. Yes\n`
+    expect(ok(dialog, history)).toBe(false)
+    expect(ok(history + box(`❯\u00a0${NOTE_LINE}`), history + empty)).toBe(true)
+  })
+
+  const typing = (opts: { flags?: string; before?: string | null; after?: string | null; fail?: boolean } = {}) => {
+    const sent: string[] = []
+    const captures = [opts.before === undefined ? empty : opts.before, opts.after === undefined ? box(`❯\u00a0${NOTE_LINE}`) : opts.after]
+    return typeLine('7.claude-test-x', NOTE_LINE, {
+      list: () => `There is a screen on:\n\t7.claude-test-x\t(${opts.flags ?? 'Detached'})\n1 Socket in /x.\n`,
+      capture: async () => captures.shift() ?? null,
+      stuff: (_, text) => { if (opts.fail && text === NOTE_LINE) throw new Error('refused'); sent.push(text) },
+      settle: async () => {},
+    }).then(result => ({ result, sent }))
+  }
+
+  test('presses Enter only after seeing it, and otherwise clears the box', async () => {
+    expect(await typing()).toEqual({ result: 'sent', sent: [NOTE_LINE, '\r'] })
+    for (const after of [empty, null, 'Do you want to proceed?\n❯ 1. Yes\n']) {
+      expect(await typing({ after })).toEqual({ result: 'not-now', sent: [NOTE_LINE, '\u0015'] })
+    }
+    expect(await typing({ fail: true })).toEqual({ result: 'not-now', sent: ['\u0015'] })
+  })
+
+  test('types nothing into an attached screen, an unreadable one, or a known prompt', async () => {
+    for (const opts of [{ flags: 'Attached' }, { flags: 'Multi, attached' }, { before: null },
+      { before: "You've hit your limit\n /rate-limit-options" }]) {
+      expect(await typing(opts)).toEqual({ result: 'not-now', sent: [] })
+    }
+    expect((await typing({ flags: 'Multi, detached' })).result).toBe('sent')
+  })
+})
+
+// The session is a real `sleep` named in the lock; the typing and Discord are fakes.
+describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () => {
+  const name = `test-typed-${process.pid}`
+  const OWNER = '100000000000000001'
+  const CHANNEL = '200000000000000002'
+  const run = () => runDirFor(name)
+  const lock = () => join(process.env.SENTINEL_DIR!, 'locks', `${name}.lock`)
+  const msg = (key: string, vars: Record<string, string> = {}) => renderMessage(key, { label: 'W', ...vars })
+  let sent: string[]
+  let typed: Array<[string, string]>
+  let answer: 'sent' | 'not-now'
+  let pid: number
+  let transcript: string
+  let state: ReturnType<typeof newBotState>
+  const io = {
+    listScreenIds: () => [`1.claude-${name}`],
+    captureScreen: () => '',
+    notify: async (message: string) => { sent.push(message) },
+    connect: async (_: string, s: any) => { s.status = 'idle' },
+    isRegistered: () => true,
+    ownerId: () => OWNER,
+    disconnect: async () => {},
+    spawn: async () => null,
+    typeLine: async (id: string, line: string) => { typed.push([id, line]); return answer },
+  }
+  const tick = async (n = 1) => { for (let i = 0; i < n; i++) await monitorTick(name, state, io) }
+  const ago = (seconds: number) => new Date(Date.now() - seconds * 1000)
+  const stamp = (path: string, seconds: number) => utimesSync(path, ago(seconds), ago(seconds))
+  const signal = (file: string, seconds: number, content = '') => {
+    writeFileSync(join(run(), file), content)
+    stamp(join(run(), file), seconds)
+  }
+  const record = (seconds: number) => {
+    appendFileSync(transcript, JSON.stringify({ type: 'assistant', timestamp: ago(seconds).toISOString() }) + '\n')
+    stamp(transcript, seconds)
+  }
+  const turnOver = (seconds: number) => {
+    record(seconds)
+    signal('turn-ended', seconds)
+    signal('stopped-at', seconds)
+  }
+  const busy = () => { rmSync(join(run(), 'stopped-at'), { force: true }); record(0) }
+  /** What the prompt hook does with note.txt, `seconds` ago. */
+  const receipt = (seconds: number) => {
+    renameSync(join(run(), 'note.txt'), join(run(), 'note.taken'))
+    stamp(join(run(), 'note.taken'), seconds)
+  }
+  const left = () => readNotes(name).notes.length
+  const note = () => noteOf(1, { due: 1000 })
+  /** As if that much time had passed. */
+  const later = (ms: number) => {
+    if (state.typedNote) state.typedNote.at -= ms
+    if (state.noteTypeRetryAt !== undefined) state.noteTypeRetryAt -= ms
+    if (state.noteTypeBlockedSince !== undefined) state.noteTypeBlockedSince -= ms
+    if (state.noteRetryAt !== undefined) state.noteRetryAt -= ms
+    state.noteWakes = state.noteWakes?.map(at => at - ms)
+  }
+
+  beforeEach(() => {
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(dirname(lock()), { recursive: true })
+    sent = []; typed = []; answer = 'sent'
+    transcript = pinConversation(name)
+    writeFileSync(join(run(), 'dm-channel'), `${CHANNEL}\n`)
+    const child = Bun.spawn(['sleep', '30'])
+    pid = child.pid
+    writeFileSync(lock(), `${pid}\n`)
+    state = newBotState({ token: 't', label: 'W' })
+    state.status = 'active'
+    state.sessionStartedAt = Date.now() - 2 * 3_600_000
+    signal('ready', 3600)
+    turnOver(600)
+    putNote(run(), note())
+  })
+  afterEach(() => {
+    try { process.kill(pid, 'SIGKILL') } catch {}
+    rmSync(lock(), { force: true })
+    rmSync(run(), { recursive: true, force: true })
+  })
+  const running = () => existsSync(lock())
+
+  test('types the fixed line into a working bot, once, with the note beside it and no notice', async () => {
+    busy()
+    await tick(3)
+    expect(typed).toEqual([[`1.claude-${name}`, NOTE_LINE]])
+    expect(readFileSync(join(run(), 'note.txt'), 'utf8')).toBe(buildNotesWakeFile({ kind: 'notes', chatId: CHANNEL, notes: [note()] }))
+    expect(mode(join(run(), 'note.txt'))).toBe(0o600)
+    expect([sent.length, state.noteWakes?.length, left(), running()]).toEqual([0, 1, 1, true])
+    expect(wakingBot(new Map([[name, state]]))).toBe(name)
+  })
+
+  test('deletes the note once a turn that had it has ended and the bot is not working', async () => {
+    busy()
+    await tick()
+    signal('turn-ended', 30)  // older than the receipt
+    receipt(20)
+    await tick(2)
+    expect(left()).toBe(1)
+    record(0)
+    signal('turn-ended', 10)  // newer, but the bot has moved on to another turn
+    await tick()
+    expect(left()).toBe(1)
+    turnOver(2)  // over, but only just
+    await tick()
+    expect(left()).toBe(1)
+    turnOver(6)
+    await tick()
+    expect([left(), running(), sent.length, state.noteLaunch]).toEqual([0, true, 0, undefined])
+    expect(wakingBot(new Map([[name, state]]))).toBeUndefined()
+  })
+
+  test('keeps it after a turn that failed, and deletes it after a clean one', async () => {
+    await tick()
+    receipt(20)
+    record(10); signal('turn-ended', 10); signal('stopped-at', 10)
+    // As the StopFailure hook leaves it: the failure and turn-ended with one time.
+    writeFileSync(join(run(), 'failure.json'), '{"error_type":"server_error"}')
+    const failedAt = ago(10)
+    for (const file of ['failure.json', 'turn-ended']) utimesSync(join(run(), file), failedAt, failedAt)
+    await tick(2)
+    expect(left()).toBe(1)
+    turnOver(6)
+    await tick()
+    expect(left()).toBe(0)
+  })
+
+  test('with background work open it is delivered and deleted all the same', async () => {
+    rmSync(join(run(), 'stopped-at'))
+    await tick()
+    receipt(20)
+    record(10); signal('turn-ended', 10)
+    await tick()
+    expect([typed.length, left(), running()]).toEqual([1, 0, true])
+  })
+
+  test('a session that ends before a turn had it counts as a failed try', async () => {
+    for (const taken of [false, true]) {
+      writeFileSync(lock(), `${pid}\n`)
+      state.status = 'active'; state.sessionStartedAt = Date.now() - 3_600_000; signal('ready', 60)
+      sent = []; state.noteRetryAt = undefined; state.noteWakes = []
+      await tick()
+      if (taken) receipt(1)
+      rmSync(lock())
+      await tick()
+      expect(sent).toEqual([msg('note_wake_lost', { what: 'a note left on this computer' })])
+      expect([left(), state.status]).toEqual([1, 'idle'])
+      expect(existsSync(join(run(), 'note.txt'))).toBe(false)
+    }
+    expect(state.noteAttempts?.get(note().id)).toBe(2)
+  })
+
+  test('when it cannot type, it tries again after a minute, then restarts the session as before', async () => {
+    answer = 'not-now'
+    await tick(3)
+    expect(typed).toHaveLength(1)
+    expect([existsSync(join(run(), 'note.txt')), state.noteAttempts?.size ?? 0, state.noteWakes?.length ?? 0, running()]).toEqual([false, 0, 0, true])
+    later(61_000)
+    await tick()
+    expect([typed.length, running()]).toEqual([2, true])
+    later(10 * 60_000)
+    busy()
+    await tick()
+    expect([typed.length, running()]).toEqual([3, true])  // working: no restart, typing goes on
+    turnOver(61)
+    await tick()
+    expect(running()).toBe(false)
+  })
+
+  test('with no receipt in a minute it counts a try, and that note goes the old way next', async () => {
+    busy()
+    await tick()
+    later(59_000)
+    await tick()
+    expect(sent).toEqual([])
+    later(2000)
+    await tick()
+    expect(sent).toEqual([msg('note_wake_lost', { what: 'a note left on this computer' })])
+    expect([existsSync(join(run(), 'note.txt')), state.noteAttempts?.get(note().id), left()]).toEqual([false, 1, 1])
+    later(16 * 60_000)
+    await tick()
+    expect([typed.length, running()]).toEqual([1, true])
+    turnOver(61)
+    await tick()
+    expect([typed.length, running()]).toEqual([1, false])
+  })
+
+  test('after a daemon restart the note is still there, and is typed once more', async () => {
+    await tick()
+    receipt(1)
+    state = newBotState({ token: 't', label: 'W' })
+    adoptSession(name, state)
+    utimesSync(lock(), ago(7200), ago(7200))
+    state.sessionStartedAt = Date.now() - 7_200_000
+    await tick(3)
+    expect([typed.length, left(), existsSync(join(run(), 'note.taken'))]).toEqual([2, 1, false])
+    receipt(20)
+    turnOver(6)
+    await tick()
+    expect([typed.length, left()]).toEqual([2, 0])
+  })
+
+  test.skipIf(!hasJq)('the real hook takes the note, with the instructions of a note wake', async () => {
+    const hook = join(process.env.SENTINEL_DIR!, 'bot-hook.sh')
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), hook)
+    try {
+      busy()
+      await tick()
+      const out = asSessionHook(lock(), () => spawnSync('bash', [hook, 'prompt', name], {
+        input: JSON.stringify({ prompt: typed[0][1] }),
+        env: { PATH: process.env.PATH ?? '', HOME: process.env.SENTINEL_DIR! },
+      }).stdout.toString())
+      const shared = NOTE_WAKE_PROMPT.slice(NOTE_WAKE_PROMPT.indexOf('A note marked as yours'), NOTE_WAKE_PROMPT.indexOf(', then call fetch_messages'))
+      expect(shared.length).toBeGreaterThan(300)
+      expect(out).toContain(shared)
+      expect(out).not.toContain('fetch_messages')
+      expect(out).toContain(`=== WAKE MESSAGE ===\n${buildNotesWakeFile({ kind: 'notes', chatId: CHANNEL, notes: [note()] })}\n=== END WAKE MESSAGE ===`)
+      turnOver(0)
+      utimesSync(join(run(), 'turn-ended'), new Date(Date.now() + 1000), new Date(Date.now() + 1000))
+      rmSync(lock())
+      await tick()
+      expect(left()).toBe(0)
+    } finally {
+      rmSync(hook, { force: true })
+    }
   })
 })

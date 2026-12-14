@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
-import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
+import { appendFileSync, chmodSync, symlinkSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import {
@@ -54,6 +54,9 @@ import {
   noteWhat,
   readNotes,
   parseIdleCommand,
+  parseSettingValue,
+  saveBotSetting,
+  transcriptFacts,
   idleActivityFor,
   nextConversationText,
   parseProjects,
@@ -7514,3 +7517,136 @@ describe('projects after the review', () => {
   })
 })
 
+
+describe('v24 setting values', () => {
+  test('takes the model aliases and full ids, in any case, stored lower case', () => {
+    for (const [given, value] of [['opus', 'opus'], [' Sonnet ', 'sonnet'], ['FABLE[1M]', 'fable[1m]'], ['haiku', 'haiku'],
+      ['opusplan', 'opusplan'], ['claude-fable-5', 'claude-fable-5'], ['Claude-Opus-4.1[1m]', 'claude-opus-4.1[1m]']]) {
+      expect(parseSettingValue('model', given)).toEqual({ value })
+    }
+    for (const bad of ['', 'opusplan[1m]', 'gpt', 'claude-', `claude-${'a'.repeat(61)}`, 'opus please', 'claude-a b', "claude-'x"]) {
+      expect(parseSettingValue('model', bad)).toBeNull()
+    }
+  })
+
+  test('takes the effort levels, and default removes either key', () => {
+    for (const level of ['low', 'medium', 'High', 'xhigh', 'MAX']) expect(parseSettingValue('effort', level)).toEqual({ value: level.toLowerCase() })
+    for (const bad of ['', 'highest', 'opus']) expect(parseSettingValue('effort', bad)).toBeNull()
+    expect(parseSettingValue('model', 'Default')).toEqual({ value: null })
+    expect(parseSettingValue('effort', 'default')).toEqual({ value: null })
+  })
+})
+
+describe('v24 saveBotSetting', () => {
+  let dir: string
+  let file: string
+  const registry = {
+    _config: { owner_id: '100000000000000001' },
+    'test-a': { token: 'tok-a', label: 'A', extra: { deep: [1, 2] } },
+    'test-b': { token: 'tok-b', label: 'B', model: 'opus', effort: 'low' },
+  }
+  const text = (value: unknown) => JSON.stringify(value, null, 2) + '\n'
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-save-'))
+    file = join(dir, 'bots.json')
+    writeFileSync(file, JSON.stringify(registry), { mode: 0o644 })
+  })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('changes one key of one bot and keeps everything else, in order, owner-only', () => {
+    expect(saveBotSetting('test-a', 'model', 'sonnet', file)).toBe(true)
+    expect(readFileSync(file, 'utf8')).toBe(text({ ...registry, 'test-a': { ...registry['test-a'], model: 'sonnet' } }))
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(saveBotSetting('test-b', 'effort', null, file)).toBe(true)
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    expect(saved['test-b']).toEqual({ token: 'tok-b', label: 'B', model: 'opus' })
+    expect(Object.keys(saved)).toEqual(['_config', 'test-a', 'test-b'])
+    expect(readdirSync(dir)).toEqual(['bots.json'])
+  })
+
+  test('writes through a symlink and leaves the link', () => {
+    const link = join(dir, 'link.json')
+    symlinkSync(file, link)
+    expect(saveBotSetting('test-a', 'effort', 'max', link)).toBe(true)
+    expect(lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(JSON.parse(readFileSync(file, 'utf8'))['test-a'].effort).toBe('max')
+  })
+
+  test('refuses, and writes nothing, for anything it cannot keep whole', () => {
+    for (const content of ['not json tok-a', '[]', '"x"', '{"test-a": "tok-a"}', '{"test-b": {"token": "t"}}',
+      // An unquoted Discord id would come back as another number.
+      '{"_config": {"owner_id": 100000000000000001}, "test-a": {"token": "t"}}']) {
+      writeFileSync(file, content)
+      expect(saveBotSetting('test-a', 'model', 'sonnet', file)).toBe(false)
+      expect(readFileSync(file, 'utf8')).toBe(content)
+    }
+    writeFileSync(file, text(registry))
+    for (const bot of ['_config', 'test-none', 'constructor']) expect(saveBotSetting(bot, 'model', 'sonnet', file)).toBe(false)
+    expect(saveBotSetting('test-a', 'model', 'sonnet', join(dir, 'gone.json'))).toBe(false)
+    expect(existsSync(join(dir, 'gone.json'))).toBe(false)
+  })
+})
+
+describe('v24 transcriptFacts', () => {
+  let dir: string
+  let path: string
+  const at = (minute: number) => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString()
+  const reply = (tokens: number, extra: object = {}) => JSON.stringify({
+    type: 'assistant', timestamp: at(1),
+    message: { usage: { input_tokens: 2, cache_read_input_tokens: tokens - 12, cache_creation_input_tokens: 10, output_tokens: 999 } }, ...extra,
+  })
+  const boundary = (minute: number, pre: number, post: number) => JSON.stringify({
+    type: 'system', subtype: 'compact_boundary', timestamp: at(minute), compactMetadata: { preTokens: pre, postTokens: post },
+  })
+  const write = (...lines: string[]) => writeFileSync(path, lines.join('\n') + '\n')
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-facts-')); path = join(dir, 't.jsonl') })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  test('takes the newest usage as the context size, past lines that do not parse', () => {
+    write(reply(50_000), reply(182_000), 'not json', reply(9, { isSidechain: true }), '{"type":"assistant","message":{}}')
+    expect(transcriptFacts(path)).toEqual({ context: 182_000 })
+  })
+
+  test('takes what a newer compaction left, not an older usage', () => {
+    write(reply(182_000), boundary(2, 182_000, 18_000))
+    expect(transcriptFacts(path)).toEqual({ context: 18_000, compaction: { at: Date.parse(at(2)), pre: 182_000, post: 18_000 } })
+    write(boundary(1, 5000, 100), boundary(2, 182_000, 18_000), reply(30_000))
+    expect(transcriptFacts(path)).toEqual({ context: 30_000, compaction: { at: Date.parse(at(2)), pre: 182_000, post: 18_000 } })
+  })
+
+  test('looks further back in growing windows, and no further than the last', () => {
+    const filler = JSON.stringify({ type: 'progress', pad: 'x'.repeat(70_000) })
+    write(reply(1000), boundary(1, 2000, 500), reply(700), filler)
+    expect(transcriptFacts(path)).toEqual({ context: 700, compaction: { at: Date.parse(at(1)), pre: 2000, post: 500 } })
+    write(reply(1000), JSON.stringify({ pad: 'x'.repeat(TRANSCRIPT_TAIL_WINDOWS.at(-1)!) }))
+    expect(transcriptFacts(path)).toEqual({})
+  })
+
+  test('knows nothing about a file that is not there', () => {
+    expect(transcriptFacts(join(dir, 'none.jsonl'))).toEqual({})
+  })
+})
+
+describe('v24 decideTick for a saved setting', () => {
+  const stopped = t0 + 5 * minute
+  const saved = { settingsAt: stopped - minute, stoppedAt: stopped, transcriptMtime: stopped, now: stopped + 5000 }
+
+  test('ends the session once the turn that carried the command is over', () => {
+    expect(tick(saved)).toEqual({ kill: 'settings' })
+    expect(tick({ ...saved, now: saved.now - 1 })).toEqual({})
+    expect(tick({ ...saved, settingsAt: stopped })).toEqual({ kill: 'settings' })
+    expect(tick({ ...saved, settingsAt: stopped + 1 })).toEqual({})
+    expect(tick({ ...saved, settingsAt: undefined })).toEqual({})
+    expect(tick({ ...saved, stoppedAt: undefined })).toEqual({})
+    expect(tick({ ...saved, transcriptMtime: undefined })).toEqual({})
+    expect(tick({ ...saved, transcriptMtime: stopped + 3001 })).toEqual({})
+    expect(tick({ ...saved, transcriptMtime: stopped + 3000 })).toEqual({ kill: 'settings' })
+  })
+
+  test('comes right after a due note', () => {
+    expect(tick({ ...saved, now: stopped + minute, noteDue: true })).toEqual({ kill: 'note' })
+    expect(tick({ ...saved, noteDue: true })).toEqual({ kill: 'settings' })
+    expect(tick({ ...saved, sleepRequested: true })).toEqual({ kill: 'sleep' })
+    expect(tick({ ...saved, timeoutHours: 0.01, idleTimeoutMinutes: 0.01 })).toEqual({ kill: 'settings' })
+  })
+})

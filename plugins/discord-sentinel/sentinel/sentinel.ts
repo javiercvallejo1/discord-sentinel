@@ -519,6 +519,7 @@ const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just a
 // How much of a transcript's end is read, in turn, to find its newest turn
 export const TRANSCRIPT_TAIL_WINDOWS = [65_536, 524_288, 4_194_304] as const
 const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end the session
+const SETTINGS_IDLE_MS = 5000  // How long after a turn a saved model or effort may end the session
 // Failures a session cannot recover from by trying again.
 const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
 const FATAL_FAILURES = ['authentication_failed', ...ACCOUNT_FAILURES]
@@ -553,9 +554,10 @@ export interface TickInput {
   failure?: { type: string; at: number }
   failureHandledAt: number
   noteDue: boolean  // A note is due and a wake for it can be made now
+  settingsAt?: number  // When the command whose saved setting waits for a new session arrived
 }
 
-export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'note' | 'timeout' | 'idle'
+export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'note' | 'settings' | 'timeout' | 'idle'
 
 export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
@@ -629,6 +631,14 @@ export function decideTick(i: TickInput): TickDecision {
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= NOTE_IDLE_GRACE_MS
   ) return { kill: 'note' }
+
+  // The turn that carried the command is over and nothing is in flight: the next
+  // message resumes the conversation with the new model or effort.
+  if (
+    i.settingsAt !== undefined && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined &&
+    i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
+    i.now - stoppedAt >= SETTINGS_IDLE_MS
+  ) return { kill: 'settings' }
 
   if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3_600_000) return { kill: 'timeout' }
 
@@ -2813,6 +2823,108 @@ function createClient(botName: string, config: BotConfig): Client {
   })
 
   return client
+}
+
+// ── Model and effort ──────────────────────────────────────────────────────────
+export type SettingKey = 'model' | 'effort'
+
+const MODEL_RE = /^(?:(?:fable|opus|sonnet|haiku)(?:\[1m\])?|opusplan|claude-[a-z0-9.-]{1,60}(?:\[1m\])?)$/
+const EFFORT_RE = /^(?:low|medium|high|xhigh|max)$/
+
+/** What "/model <text>" or "/effort <text>" asks for; null when it is no value. "default" removes the setting. */
+export function parseSettingValue(key: SettingKey, text: string): { value: string | null } | null {
+  const value = text.trim().toLowerCase()
+  if (value === 'default') return { value: null }
+  return (key === 'model' ? MODEL_RE : EFFORT_RE).test(value) ? { value } : null
+}
+
+/**
+ * Change one bot's model or effort in bots.json; null removes it. False, with
+ * nothing written, when the file cannot be rewritten with everything else kept.
+ */
+export function saveBotSetting(botName: string, key: SettingKey, value: string | null, botsFile = BOTS_FILE): boolean {
+  const refuse = (why: string) => {
+    log(`[${botName}] Could not save ${key} to bots.json: ${why}`)
+    return false
+  }
+  try {
+    const target = realpathSync(botsFile)  // A link stays a link
+    let inexact = false
+    let raw: any
+    try {
+      raw = JSON.parse(readFileSync(target, 'utf8'), (_, v) => {
+        if (Number.isInteger(v) && !Number.isSafeInteger(v)) inexact = true
+        return v
+      })
+    } catch {
+      return refuse('it cannot be read as JSON')  // Never the parser's message: it quotes the file
+    }
+    const isObject = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v)
+    if (!isObject(raw)) return refuse('it is not a JSON object')
+    // An unquoted Discord id would be written back as another number.
+    if (inexact) return refuse('it holds a number too long to keep; put ids in quotes')
+    if (botName === '_config' || !Object.hasOwn(raw, botName) || !isObject(raw[botName])) return refuse('it has no such bot')
+    if (value === null) delete raw[botName][key]
+    else raw[botName][key] = value
+    writePrivateFile(target, JSON.stringify(raw, null, 2) + '\n')
+    return true
+  } catch (err: any) {
+    return refuse(err.code ?? 'the file could not be written')
+  }
+}
+
+// ── What a transcript says about the conversation ─────────────────────────────
+export interface TranscriptFacts {
+  context?: number  // Tokens in the conversation now
+  compaction?: { at: number; pre?: number; post?: number }  // The newest one
+}
+
+/**
+ * The context size, from the newest assistant usage or from a newer compaction,
+ * and the newest compaction. Read from the end in growing windows.
+ */
+export function transcriptFacts(path: string): TranscriptFacts {
+  let facts: TranscriptFacts = {}
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const { size } = fstatSync(fd)
+      for (const window of TRANSCRIPT_TAIL_WINDOWS) {
+        const start = Math.max(0, size - window)
+        const tail = Buffer.alloc(size - start)
+        const read = readSync(fd, tail, 0, tail.length, start)
+        const lines = tail.toString('utf8', 0, read).split('\n')
+        if (start > 0) lines.shift()  // The read began inside it
+        facts = factsFrom(lines)
+        if ((facts.context !== undefined && facts.compaction) || start === 0) break
+      }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {}
+  return facts
+}
+
+/** Newest line first; the order in the file says which of usage and compaction is newer. */
+function factsFrom(lines: string[]): TranscriptFacts {
+  const facts: TranscriptFacts = {}
+  const count = (v: unknown) => typeof v === 'number' && v > 0 ? v : undefined
+  for (let i = lines.length - 1; i >= 0 && !(facts.context !== undefined && facts.compaction); i--) {
+    let record: any
+    try { record = JSON.parse(lines[i]) } catch { continue }
+    if (record?.type === 'system' && record.subtype === 'compact_boundary') {
+      const at = Date.parse(record.timestamp)
+      if (facts.compaction || Number.isNaN(at)) continue
+      facts.compaction = { at, pre: count(record.compactMetadata?.preTokens), post: count(record.compactMetadata?.postTokens) }
+      facts.context ??= facts.compaction.post
+    } else if (record?.type === 'assistant' && record.isSidechain !== true && facts.context === undefined && !facts.compaction) {
+      const usage = record.message?.usage
+      const sum = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
+        .reduce((total, name) => total + (count(usage?.[name]) ?? 0), 0)
+      if (sum > 0) facts.context = sum
+    }
+  }
+  return facts
 }
 
 // ── Waking ─────────────────────────────────────────────────────────────────────

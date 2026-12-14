@@ -4691,3 +4691,76 @@ describe('note.sh', () => {
     }
   })
 })
+
+// ── bot-hook.sh: the sentinel's own commands ────────────────────────────────
+
+describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
+  const CHAT = '111222333444555666'
+  const MSG = '999888777666555001'
+  const OWNER = '100000000000000001'
+  const tag = (ids: Record<string, string> = {}, source = 'plugin:discord:discord') => {
+    const { chat_id = CHAT, message_id = MSG, user_id = OWNER } = ids
+    return `<channel source="${source}" chat_id="${chat_id}" message_id="${message_id}" user="tester" user_id="${user_id}" ts="2026-12-03T18:08:52.534Z">`
+  }
+  const wrapped = (text: string, first = tag()) => `${first}\n${text}\n</channel>`
+  const commandFile = () => join(runDir(), 'command.json')
+  const BLOCK = '[discord-sentinel] This message is a command the sentinel handles itself, and it answers the owner. Do not reply in Discord, do not run any tool: end your turn now.\n'
+
+  // A curl that only records: reply_context must not be reached for a command.
+  function runPrompt(prompt: string, path?: string) {
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'curl'), '#!/bin/bash\necho called >>"$FAKE_CURL_LOG"\n', { mode: 0o755 })
+    const curlLog = join(outer, 'curl')
+    rmSync(curlLog, { force: true })
+    const r = runHook(['prompt', BOT], { hook_event_name: 'UserPromptSubmit', prompt }, {
+      path: path ?? `${fakeBin}:${process.env.PATH ?? ''}`,
+      env: { SENTINEL_DISCORD_API: 'http://127.0.0.1:1/api/v10', DISCORD_BOT_TOKEN: 'test-reply-token', FAKE_CURL_LOG: curlLog },
+    })
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    return { stdout: r.stdout, curl: existsSync(curlLog) }
+  }
+  const request = () => JSON.parse(readFileSync(commandFile(), 'utf8'))
+
+  test('records the command for the daemon and tells the model to leave it', () => {
+    const before = Date.now()
+    expect(runPrompt(wrapped('/model Opus[1m]'))).toEqual({ stdout: BLOCK, curl: false })
+    const { at, ...rest } = request()
+    expect(rest).toEqual({ chat_id: CHAT, message_id: MSG, user_id: OWNER, text: '/model Opus[1m]' })
+    expect(Math.abs(Date.parse(at) - before)).toBeLessThan(10_000)
+    expect(mode(commandFile())).toBe(0o600)
+    expect(readdirSync(runDir())).toEqual(['command.json'])
+    expect(hookLog()).toContain(`hook=prompt bot=${BOT} command=recorded`)
+  })
+
+  test('takes each command in any case, with whatever follows it', () => {
+    for (const text of ['/status', '  /EFFORT max', '/Model', '/effort\nhigh', '/status $(touch pwned) "q" \\n %s']) {
+      expect(runPrompt(wrapped(text)).stdout).toBe(BLOCK)
+      expect(request().text).toBe(text)
+    }
+    expect(readdirSync(dir).sort()).toEqual(['bot-hook.sh', 'logs', 'run'])
+  })
+
+  test('keeps the first 2000 characters', () => {
+    runPrompt(wrapped('/model ' + 'é'.repeat(3000)))
+    expect([...request().text]).toHaveLength(2000)
+  })
+
+  test('leaves every other message alone', () => {
+    for (const prompt of [
+      wrapped('/modelx opus'), wrapped('/sleep'), wrapped('please /status'), wrapped('hello\n/status'), '/status',
+      wrapped('/status', tag({}, 'plugin:other:other')),
+      wrapped('/status', tag({ user_id: '42' })), wrapped('/status', tag({ chat_id: '12' })), wrapped('/status', tag({ message_id: 'x' })),
+      // Another message queued behind it must not be dropped with it.
+      `${wrapped('/status')}\n${wrapped('and this')}`,
+    ]) {
+      expect(runPrompt(prompt).stdout).not.toContain('sentinel handles')
+      expect(existsSync(commandFile())).toBe(false)
+    }
+  })
+
+  test('does nothing without jq', () => {
+    expect(runPrompt(wrapped('/status'), pathWithoutJq()).stdout).toBe('')
+    expect(existsSync(runDir())).toBe(false)
+  })
+})

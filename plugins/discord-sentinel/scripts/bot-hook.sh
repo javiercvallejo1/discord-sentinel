@@ -10,7 +10,9 @@
 #                  nothing is left pending
 #   stop-failure   marks the end of a turn and records why it failed ([type],
 #                  e.g. rate_limit)
-#   prompt         when the incoming Discord message replies to an earlier one,
+#   prompt         a command the sentinel handles itself (/model, /effort, /status)
+#                  is left for the daemon (run/<bot>/command.json) and the model is
+#                  told to do nothing; otherwise, when the incoming Discord message replies to an earlier one,
 #                  looks that one up (Discord REST, with DISCORD_BOT_TOKEN) and
 #                  prints it for the model (a second request when the first
 #                  answer leaves the earlier message out)
@@ -362,6 +364,34 @@ reply_report() {
   ' 2>/dev/null
 }
 
+# The owner's commands the daemon answers for an awake bot: keep identical to
+# OWNER_COMMANDS in sentinel.ts, which also checks who sent it. The request goes to
+# run/<bot>/command.json. The message is data: it only ever goes through jq. Fails
+# when the prompt is not one Discord message that starts with such a command.
+owner_command() {
+  local request
+  command -v jq >/dev/null 2>&1 || return 1
+  request="$(printf '%s' "$INPUT" | jq -c '
+    def id($tag; $name): $tag | capture(" " + $name + "=\"(?<v>[0-9]{17,20})\"") | .v;
+    .prompt | strings | split("\n")
+    | .[0] as $tag
+    | select($tag | startswith("<channel source=\"plugin:discord:discord\" "))
+    # The text ends at the closing tag, and nothing else may follow it: a second
+    # message in the same prompt would be dropped with the command.
+    | (.[1:] | join("\n") | split("\n</channel>")) as $parts
+    | select(($parts | length) == 2 and ($parts[1] | test("\\A\\s*\\z")))
+    | $parts[0]
+    | select(test("\\A\\s*/(model|effort|status)(\\s|\\z)"; "i"))
+    | {at: (now | todate), chat_id: id($tag; "chat_id"), message_id: id($tag; "message_id"),
+       user_id: id($tag; "user_id"), text: .[0:2000]}
+  ' 2>/dev/null)"
+  [ -n "$request" ] || return 1
+  mkdir -p "$RUN_DIR" 2>/dev/null
+  printf '%s\n' "$request" | write_atomic "${RUN_DIR}/command.json" || return 1
+  printf '%s\n' '[discord-sentinel] This message is a command the sentinel handles itself, and it answers the owner. Do not reply in Discord, do not run any tool: end your turn now.'
+  hooklog "command=recorded"
+}
+
 # The Discord plugin passes no reply information, so ask Discord about the message
 # that just came in. Its channel tag is the first line of the prompt; nothing
 # further down is read, since that is the sender's own text.
@@ -426,7 +456,7 @@ reply_context() {
 }
 
 case "$EVENT" in
-  prompt) reply_context ;;
+  prompt) owner_command || reply_context ;;
   session-start) session_start ;;
   stop) stop ;;
   stop-failure) stop_failure ;;

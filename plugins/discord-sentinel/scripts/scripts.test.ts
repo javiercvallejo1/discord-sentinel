@@ -4879,4 +4879,13 @@ describe('v24 bot-hook.sh helpers', () => {
     // A chain longer than the walk goes.
     taken({ script: `f() { if [ "$1" -gt 0 ]; then ( f $(($1 - 1)); true ); else "$HOOK" session-start ${BOT}; true; fi; }; f 35` })
   })
+
+  test('a prompt of the bot ends its idle state, whatever the prompt is', () => {
+    writeFileSync(join(runDir(), 'turn-ended'), '')
+    for (const prompt of ['typed text', '<channel source="plugin:other:other">\nx\n</channel>']) {
+      writeFileSync(join(runDir(), 'stopped-at'), '')
+      under('prompt', { before: 'echo $$ >"$LOCK"', input: { prompt } })
+      expect(readdirSync(runDir()).sort()).toEqual(['prompted', 'turn-ended', 'wake.txt'])
+    }
+  })
 })

@@ -2421,13 +2421,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -7818,6 +7818,18 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
   const fromBot = (hook: string, text: string) => asSessionHook(lock(), () => spawnSync('bash', [hook, 'prompt', name], {
     input: JSON.stringify({ prompt: `<channel source="plugin:discord:discord" chat_id="${CHAT}" message_id="${MSG}" user="o" user_id="${OWNER}" ts="t">\n${text}\n</channel>` }),
   }).stdout.toString())
+  /** A message that starts a turn, through the real hook; `record`: seconds ago the transcript got it. */
+  const followUp = (record: number) => {
+    const hook = join(process.env.SENTINEL_DIR!, 'bot-hook.sh')
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), hook)
+    try {
+      fromBot(hook, 'and another thing')
+    } finally {
+      rmSync(hook, { force: true })
+    }
+    appendFileSync(transcript, JSON.stringify({ type: 'user', timestamp: ago(record).toISOString() }) + '\n')
+    stamp(transcript, record)
+  }
   const noTurnEnd = () => { for (const file of ['stopped-at', 'turn-ended']) rmSync(join(run(), file)) }
 
   beforeEach(() => {
@@ -7912,6 +7924,33 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
     turnOver(6)
     await tick()
     expect([running(), sent.length, state.pendingCommand]).toEqual([true, 1, undefined])
+  })
+
+  test.skipIf(!hasJq)('a message that starts a turn right after the command\'s is not lost to the restart', async () => {
+    command('/model opus')
+    await tick()
+    turnOver(6)
+    followUp(4)  // within the slack of the stop, and the model has written nothing yet
+    await tick(3)
+    expect([running(), sent]).toEqual([true, []])
+    expect(state.pendingCommand).toBeDefined()
+    turnOver(6)
+    await tick()
+    expect(running()).toBe(false)
+  })
+
+  test('a new turn is not background work: no answer, and the next idle moment ends the session', async () => {
+    command('/effort low')
+    await tick()
+    turnOver(10)
+    rmSync(join(run(), 'stopped-at'))  // as the prompt hook leaves it
+    appendFileSync(transcript, JSON.stringify({ type: 'user', timestamp: ago(4).toISOString() }) + '\n')
+    stamp(transcript, 4)
+    await tick()
+    expect([running(), sent]).toEqual([true, []])
+    turnOver(6)
+    await tick()
+    expect(running()).toBe(false)
   })
 
   test('after 10 minutes with no idle moment it says the same', async () => {

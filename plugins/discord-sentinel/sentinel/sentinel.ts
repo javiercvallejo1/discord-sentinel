@@ -582,6 +582,7 @@ export interface TickInput {
   idleTimeoutMinutes: number
   turnEndedAt?: number
   stoppedAt?: number
+  promptedAt?: number  // When the last message started a turn
   transcriptMtime?: number  // When the transcript last showed activity: see transcriptActivityAt
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
@@ -2628,7 +2629,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
@@ -3006,8 +3007,13 @@ function activityOf(i: TickInput): Activity | undefined {
 
 /** The command's turn left background work behind, or the session has had no idle moment for long. */
 function settingHasToWait(i: TickInput, commandAt: number): boolean {
-  // The Stop hook writes turn-ended, then stopped-at: give it time for the second.
-  const pending = i.turnEndedAt !== undefined && i.turnEndedAt >= commandAt && i.stoppedAt === undefined && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS
+  const ended = i.turnEndedAt
+  // A missing stopped-at also means a newer turn is under way: then an idle moment
+  // may still come. The Stop hook writes turn-ended, then stopped-at: give it time.
+  const pending = ended !== undefined && ended >= commandAt && i.stoppedAt === undefined &&
+    !(i.promptedAt !== undefined && i.promptedAt > ended) &&
+    (i.transcriptMtime === undefined || i.transcriptMtime <= ended + IDLE_TRANSCRIPT_SLACK_MS) &&
+    i.now - ended >= SETTINGS_IDLE_MS
   return pending || i.now - commandAt >= SETTINGS_WAIT_MS
 }
 
@@ -3808,6 +3814,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   const failedAt = during('failure.json')
   const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
   const turnEndedAt = during('turn-ended')
+  const promptedAt = during('prompted')
   // Not at ready: a session can die with its notes not dealt with.
   if (state.status === 'active' && state.noteLaunch && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
     deleteDeliveredNotes(botName, state)
@@ -3864,6 +3871,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
     turnEndedAt,
     stoppedAt,
+    promptedAt,
     transcriptMtime: pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined,
     sleepRequested: during('sleep') !== undefined,
     // Any `new` file counts, whatever its age: a request is never lost.

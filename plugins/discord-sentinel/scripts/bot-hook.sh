@@ -10,12 +10,13 @@
 #                  nothing is left pending
 #   stop-failure   marks the end of a turn and records why it failed ([type],
 #                  e.g. rate_limit)
-#   prompt         a command the sentinel handles itself (/model, /effort, /status)
+#   prompt         ends the idle state (removes stopped-at, touches prompted). A
+#                  command the sentinel handles itself (/model, /effort, /status)
 #                  is left for the daemon (run/<bot>/command.json) and the model is
-#                  told to do nothing; otherwise, when the incoming Discord message replies to an earlier one,
-#                  looks that one up (Discord REST, with DISCORD_BOT_TOKEN) and
-#                  prints it for the model (a second request when the first
-#                  answer leaves the earlier message out)
+#                  told to do nothing; otherwise, when the incoming Discord message
+#                  replies to an earlier one, looks that one up (Discord REST, with
+#                  DISCORD_BOT_TOKEN) and prints it for the model (a second request
+#                  when the first answer leaves the earlier message out)
 #
 # The daemon wires these into each bot session through run/<bot>/settings.json.
 # Helpers a session starts get those settings too: their hooks do nothing here.
@@ -502,8 +503,14 @@ if is_helper; then
   exit 0
 fi
 
-# prompt runs for every message and writes nothing there.
-[ "$EVENT" = "prompt" ] || mkdir -p "$RUN_DIR" 2>/dev/null
+if [ "$EVENT" = "prompt" ]; then
+  # A turn is starting: the bot is not idle until its next Stop. The daemon reads
+  # "prompted" to tell that from a turn that left work behind.
+  rm -f "${RUN_DIR}/stopped-at" 2>/dev/null
+  touch "${RUN_DIR}/prompted" 2>/dev/null
+else
+  mkdir -p "$RUN_DIR" 2>/dev/null
+fi
 
 case "$EVENT" in
   prompt) owner_command || reply_context ;;

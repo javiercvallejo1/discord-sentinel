@@ -7897,11 +7897,11 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
   })
 
   test('after 10 minutes with no idle moment it says the same', async () => {
-    command('/effort low', 599)
+    command('/effort low', 590)
     noTurnEnd()
     await tick()
     expect(sent).toEqual([])
-    state.pendingCommand!.at -= 2000
+    state.pendingCommand!.at -= 11_000
     await tick(2)
     expect(sent).toEqual([msg('setting_later', { changes: 'effort `low`' })])
     expect(running()).toBe(true)
@@ -7970,7 +7970,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
     expect(savedEntry(name)).toEqual(entry)
   })
 
-  test('takes what the hook writes for a message as Discord delivers it', async () => {
+  test.skipIf(!hasJq)('takes what the hook writes for a message as Discord delivers it', async () => {
     const hook = join(process.env.SENTINEL_DIR!, 'bot-hook.sh')
     copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), hook)
     try {

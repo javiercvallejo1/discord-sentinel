@@ -846,6 +846,38 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v23 note wake', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  test('v242b a repeating note wakes a sleeping bot and is then due at its next time', async () => {
+    knowChannel()
+    due(1, { every: 'day 08:00' })
+    await tick()
+    expect(spawned).toHaveLength(1)
+    await tick()
+    ready()
+    turnEnds()
+    await tick()
+    expect(readNotes(name).notes.map(n => n.due)).toEqual([nextRepeat('day 08:00', Date.now())])
+    die()
+    await tick()
+    later(2 * 3_600_000)
+    await tick()
+    expect([spawned.length, left()]).toEqual([1, [noteId(1)]])
+  })
+
+  test('v242b a repeating note whose wakes keep failing is kept, and the owner told', async () => {
+    knowChannel()
+    due(1, { every: 'weekday 08:00' })
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await tick()
+      die()
+      await tick()
+      spaced()
+    }
+    expect(spawned).toHaveLength(3)
+    expect(sent.filter(m => m.includes('did not get through a repeating note'))).toHaveLength(1)
+    expect(readdirSync(join(run(), 'notes'))).toEqual([`${noteId(1)}.json`])
+    expect(readNotes(name).notes[0].due).toBe(nextRepeat('weekday 08:00', Date.now()))
+  })
+
   test('a DM that arrives while the channel is being looked up wakes the bot, and only that', async () => {
     due(1)
     await tick()
@@ -8488,7 +8520,8 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
     expect([state.noteAttempts.size, state.noteByKill?.size]).toEqual([0, 0])
   })
 
-  test('v242b a rewrite that fails keeps the note and does not deliver it again before the next time', async () => {
+  // Root writes into a read-only directory.
+  test.skipIf(process.getuid?.() === 0)('v242b a rewrite that fails keeps the note and does not deliver it again before the next time', async () => {
     putNote(run(), daily())
     await tick()
     receipt(20)

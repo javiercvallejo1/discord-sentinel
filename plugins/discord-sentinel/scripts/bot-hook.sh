@@ -11,7 +11,7 @@
 #   stop-failure   marks the end of a turn and records why it failed ([type],
 #                  e.g. rate_limit)
 #   prompt         ends the idle state (removes stopped-at, touches prompted). A
-#                  command the sentinel handles itself (/model, /effort, /status)
+#                  command the sentinel handles itself (/model, /effort, /status, /help)
 #                  is left for the daemon (run/<bot>/command.json) and the model is
 #                  told to do nothing; otherwise, when the incoming Discord message
 #                  replies to an earlier one, looks that one up (Discord REST, with
@@ -424,7 +424,7 @@ owner_command() {
     | (.[1:] | join("\n") | split("\n</channel>")) as $parts
     | select(($parts | length) == 2 and ($parts[1] | test("\\A\\s*\\z")))
     | $parts[0]
-    | select(test("\\A\\s*/(model|effort|status)(\\s|\\z)"; "i"))
+    | select(test("\\A\\s*/(model|effort|status|help)(\\s|\\z)"; "i"))
     | {at: (now | todate), chat_id: id($tag; "chat_id"), message_id: id($tag; "message_id"),
        user_id: id($tag; "user_id"), text: .[0:2000]}
   ' 2>/dev/null)"

@@ -54,6 +54,7 @@ import {
   noteWhat,
   readNotes,
   parseIdleCommand,
+  IDLE_COMMANDS,
   parseSettingValue,
   sendReply,
   saveBotSetting,
@@ -7672,8 +7673,24 @@ describe('v24 the commands as idle commands', () => {
     expect(parseIdleCommand('/effort')).toEqual({ name: 'effort', rest: '' })
     expect(parseIdleCommand('/STATUS now')).toEqual({ name: 'status', rest: 'now' })
     expect(parseIdleCommand('/modelx')).toBeNull()
+    expect(parseIdleCommand(' /HELP me')).toEqual({ name: 'help', rest: 'me' })
+    expect(parseIdleCommand('/helpme')).toBeNull()
   })
 })
+
+const helpText = (label: string, projects: boolean) => [
+  `**${label}** takes these commands:`,
+  '`/status` what the bot is doing, its model, context and pending notes',
+  '`/model` show or change the model, e.g. /model sonnet',
+  '`/effort` show or change the effort, e.g. /effort high',
+  '`/new` start a new conversation',
+  '`/continue` pick up the most recent other conversation in this folder',
+  ...(projects ? ['`/project` list the projects, or switch with /project <name>'] : []),
+  '`/notes` list pending notes; /notes clear cancels them',
+  '`/sleep` end the session',
+  '`/help` this list',
+  'Anything else you send is a normal message to the bot.',
+].join('\n')
 
 /** bots.json of the test directory, with one bot. */
 const registryFile = () => join(process.env.SENTINEL_DIR!, 'bots.json')
@@ -7756,6 +7773,21 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to a sleeping bot', () 
     writeFileSync(registryFile(), 'broken')
     expect(await send('/model opus')).toEqual([msg('setting_failed')])
     expect(state.config.model).toBeUndefined()
+  })
+
+  test('/help lists every command without waking the bot, /project only with projects', async () => {
+    state.lastWakeAt = Date.now()
+    const [plain] = await send('/help')
+    expect(plain).toBe(helpText('C', false))
+    expect(await send('/Help please')).toEqual([plain])
+    state.config = { ...state.config, projects: { work: '/tmp/test-work' } }
+    const [full] = await send('/help')
+    expect(full).toBe(helpText('C', true))
+    for (const command of Object.keys(IDLE_COMMANDS).filter(c => c !== '/projects')) {
+      expect(full.split('\n').filter(line => line.startsWith(`\`${command}\` `))).toHaveLength(1)
+    }
+    expect(full.length).toBeLessThan(1500)
+    expect([other, state.status, state.cooldownAnswered]).toEqual([0, 'idle', undefined])
   })
 
   test('/status of a sleeping bot: what is known, and no more', async () => {
@@ -7864,6 +7896,22 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
       '**W**', 'Awake, started 2 hours ago · idle', "Model: Claude Code's default · effort: Claude Code's default",
       'Context: 30k', 'Last compaction: 2 hours ago, 182k → 18k',
     ].join('\n')])
+    expect(replyTo).toEqual([{ chatId: CHAT, messageId: MSG }])
+    expect(running()).toBe(true)
+  })
+
+  test.skipIf(!hasJq)('/help to an awake bot is left to the daemon by the hook, and ends nothing', async () => {
+    const hook = join(process.env.SENTINEL_DIR!, 'bot-hook.sh')
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), hook)
+    try {
+      expect(fromBot(hook, '/helpme')).not.toContain('the sentinel handles itself')
+      expect(existsSync(join(run(), 'command.json'))).toBe(false)
+      expect(fromBot(hook, '/HELP now')).toContain('the sentinel handles itself')
+    } finally {
+      rmSync(hook, { force: true })
+    }
+    await tick()
+    expect(sent).toEqual([helpText('W', false)])
     expect(replyTo).toEqual([{ chatId: CHAT, messageId: MSG }])
     expect(running()).toBe(true)
   })

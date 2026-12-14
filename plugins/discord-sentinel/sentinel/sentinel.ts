@@ -2915,9 +2915,34 @@ export function saveBotSetting(botName: string, key: SettingKey, value: string |
 // ── Owner commands ────────────────────────────────────────────────────────────
 // Answered by the daemon, whether the bot is asleep or awake. bot-hook.sh keeps
 // the same list: for an awake bot it leaves them in run/<bot>/command.json.
-const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status' } as const
+const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status', '/help': 'help' } as const
 type OwnerCommand = typeof OWNER_COMMANDS[keyof typeof OWNER_COMMANDS]
 const isOwnerCommand = (name: string): name is OwnerCommand => (Object.values(OWNER_COMMANDS) as string[]).includes(name)
+
+// The answer to /help, in this order: a line for every command of IDLE_COMMANDS but the alias /projects.
+const HELP_LINES: Record<Exclude<keyof typeof IDLE_COMMANDS, '/projects'>, string> = {
+  '/status': 'what the bot is doing, its model, context and pending notes',
+  '/model': 'show or change the model, e.g. /model sonnet',
+  '/effort': 'show or change the effort, e.g. /effort high',
+  '/new': 'start a new conversation',
+  '/continue': 'pick up the most recent other conversation in this folder',
+  '/project': 'list the projects, or switch with /project <name>',
+  '/notes': 'list pending notes; /notes clear cancels them',
+  '/sleep': 'end the session',
+  '/help': 'this list',
+}
+
+/** The answer to /help. /project is listed only for a bot that has projects. */
+function helpText(botName: string, config: BotConfig): string {
+  const projects = Object.keys(resolveProject(botName, config).projects).length > 0
+  return [
+    `**${config.label}** takes these commands:`,
+    ...Object.entries(HELP_LINES)
+      .filter(([command]) => command !== '/project' || projects)
+      .map(([command, what]) => `\`${command}\` ${what}`),
+    'Anything else you send is a normal message to the bot.',
+  ].join('\n')
+}
 
 type SavedSettings = Partial<Record<SettingKey, string | null>>
 /** A command of an awake bot's owner. `at` is the time of the file, epoch ms. */
@@ -2963,6 +2988,7 @@ function takeCommandRequest(botName: string, ownerId: string | undefined): Comma
  */
 function runOwnerCommand(botName: string, state: BotState, name: OwnerCommand, rest: string): { answer: string } | { saved: SavedSettings } {
   if (name === 'status') return { answer: statusText(botName, state) }
+  if (name === 'help') return { answer: helpText(botName, state.config) }
   const { label } = state.config
   const current = String(state.config[name] ?? '').toLowerCase() || null
   const say = (key: string, vars: Record<string, string> = {}) => ({ answer: renderMessage(key, { label, ...vars }) })
@@ -3146,7 +3172,7 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
  * in any case, alone or followed by whitespace and more; `/newer` is not one.
  * Anything else, other /words too, wakes the bot.
  */
-const IDLE_COMMANDS = { ...OWNER_COMMANDS, '/new': 'new', '/continue': 'continue', '/sleep': 'sleep', '/project': 'project', '/projects': 'project', '/notes': 'notes' } as const
+export const IDLE_COMMANDS = { ...OWNER_COMMANDS, '/new': 'new', '/continue': 'continue', '/sleep': 'sleep', '/project': 'project', '/projects': 'project', '/notes': 'notes' } as const
 
 type IdleCommand = typeof IDLE_COMMANDS[keyof typeof IDLE_COMMANDS]
 

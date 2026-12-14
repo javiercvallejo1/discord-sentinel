@@ -4765,3 +4765,118 @@ describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
     expect(existsSync(runDir())).toBe(false)
   })
 })
+
+// ── bot-hook.sh: a helper's hooks are not the bot's ─────────────────────────
+
+describe('v24 bot-hook.sh helpers', () => {
+  const lockFile = () => join(dir, 'locks', `${BOT}.lock`)
+  const sleepers: Array<ReturnType<typeof Bun.spawn>> = []
+  const lock = (content: string) => {
+    mkdirSync(join(dir, 'locks'), { recursive: true })
+    writeFileSync(lockFile(), `${content}\n`)
+  }
+  /** A live process that is on no chain of the hook: the bot, seen from a helper. */
+  const elsewhere = () => {
+    const child = Bun.spawn(['sleep', '30'])
+    sleepers.push(child)
+    lock(String(child.pid))
+  }
+  beforeEach(() => {
+    mkdirSync(runDir(), { recursive: true })
+    writeFileSync(join(runDir(), 'wake.txt'), 'the waking message')
+    writeFileSync(join(runDir(), 'stopped-at'), '')
+  })
+  afterEach(() => { for (const child of sleepers.splice(0)) child.kill() })
+
+  /**
+   * Run the hook as a child of a bash standing in for claude, started with
+   * `flags`. `before` runs in that bash first: `echo $$ >"$LOCK"` makes it the bot.
+   */
+  function under(event: string, opts: { flags?: string[]; before?: string; input?: object; env?: Record<string, string>; path?: string; script?: string } = {}) {
+    const script = opts.script ?? `${opts.before ?? ':'}; "$HOOK" ${event} ${BOT}; true`
+    mkdirSync(join(dir, 'locks'), { recursive: true })
+    const r = Bun.spawnSync(['bash', '-c', script, 'claude', ...(opts.flags ?? [])], {
+      stdin: Buffer.from(JSON.stringify(opts.input ?? startInput('startup'))),
+      env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: dir, HOOK: join(dir, 'bot-hook.sh'), LOCK: lockFile(), ...opts.env },
+      cwd: dir,
+    })
+    expect([r.exitCode, r.stderr.toString()]).toEqual([0, ''])
+    return r.stdout.toString()
+  }
+  const AGENT = ['--agent-id', 'a1@test-team', '--agent-name', 'a1', '--parent-session-id', SESSION_ID]
+  const asBot = { DISCORD_BOT_NAME: BOT }  // As the spawn wrapper exports it
+  const logLine = `bot=${BOT} helper=ignored`
+
+  /** Nothing printed and nothing written but the log line. */
+  const ignored = (event: string, opts: Parameters<typeof under>[1] = {}) => {
+    rmSync(join(dir, 'logs'), { recursive: true, force: true })
+    expect(under(event, opts)).toBe('')
+    expect(readdirSync(runDir()).sort()).toEqual(['stopped-at', 'wake.txt'])
+    expect(hookLog().split('\n').filter(Boolean).map(l => l.replace(/^\S+ /, ''))).toEqual([`hook=${event} ${logLine}`])
+  }
+  /** The session-start of the bot's own process: the DM is delivered and the pin written. */
+  const taken = (opts: Parameters<typeof under>[1] = {}) => {
+    const out = under('session-start', opts)
+    expect(out).toContain('the waking message')
+    expect(existsSync(join(runDir(), 'ready'))).toBe(true)
+    writeFileSync(join(runDir(), 'wake.txt'), 'the waking message')
+    rmSync(join(runDir(), 'ready'))
+  }
+
+  for (const event of ['session-start', 'stop', 'stop-failure', 'prompt']) {
+    test(`${event}: a hook that does not descend from the locked process does nothing`, () => {
+      elsewhere()
+      ignored(event)
+    })
+
+    test(`${event}: a hook under a process started with --agent-id does nothing`, () => {
+      ignored(event, { flags: AGENT, env: asBot })
+    })
+  }
+
+  test('a process re-parented away from the bot is a helper', async () => {
+    elsewhere()
+    const out = join(outer, 'detached')
+    under('session-start', { script: `( sleep 0.3; "$HOOK" session-start ${BOT} >'${out}.tmp'; mv '${out}.tmp' '${out}' ) >/dev/null 2>&1 </dev/null &` })
+    for (let i = 0; i < 100 && !existsSync(out); i++) await Bun.sleep(50)
+    expect(readFileSync(out, 'utf8')).toBe('')
+    expect(existsSync(join(runDir(), 'ready'))).toBe(false)
+  })
+
+  test('an agent inside the bot\'s own process is a helper, by the agent_id of the input', () => {
+    ignored('stop', { before: 'echo $$ >"$LOCK"', input: { agent_id: 'agent-7' } })
+    for (const agent_id of ['', 7, null]) taken({ before: 'echo $$ >"$LOCK"', input: { ...startInput('startup'), agent_id } })
+  })
+
+  test('the locked process and what it starts is the bot, whatever is above it', () => {
+    taken({ before: 'echo $$ >"$LOCK"' })
+    taken({ script: `echo $$ >"$LOCK"; bash -c '"$HOOK" session-start ${BOT}; true'; true` })
+    taken({ flags: AGENT, script: `bash -c 'echo $$ >"$LOCK"; "$HOOK" session-start ${BOT}; true'; true` })
+  })
+
+  test('a prompt that mentions --agent-id does not make a helper', () => {
+    // The locked process is above the one with the prompt, so its command line is read.
+    taken({ script: `echo $$ >"$LOCK"; bash -c '"$HOOK" session-start ${BOT}; true' claude --channels x -- 'start a helper with --agent-id please'; true` })
+  })
+
+  test('with no lock and no bot environment there is nothing to judge by', () => {
+    taken({ flags: AGENT })
+  })
+
+  test('in every doubtful case it is the bot', () => {
+    const dead = Bun.spawnSync(['bash', '-c', 'echo $$']).stdout.toString().trim()
+    for (const content of [dead, 'not a pid', '', '-1']) {
+      lock(content)
+      taken()
+    }
+    elsewhere()
+    // No ps: the chain cannot be seen.
+    const bin = pathWithoutJq()
+    symlinkSync(Bun.which('jq')!, join(bin, 'jq'))
+    symlinkSync(Bun.which('awk')!, join(bin, 'awk'))
+    symlinkSync(Bun.which('bash')!, join(bin, 'bash'))
+    taken({ path: bin })
+    // A chain longer than the walk goes.
+    taken({ script: `f() { if [ "$1" -gt 0 ]; then ( f $(($1 - 1)); true ); else "$HOOK" session-start ${BOT}; true; fi; }; f 35` })
+  })
+})

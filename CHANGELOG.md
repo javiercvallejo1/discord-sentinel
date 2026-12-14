@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.0] - 2026-12-14
+
+Updating from 2.3 needs nothing in `bots.json`: `/update`. It applies at once, also to sessions already running.
+
+### Fixed
+
+- **Helpers a bot starts no longer count as the bot.** An agent team's helpers run with the bot's hooks. Starting one replaced the bot's saved conversation with the helper's, so the bot could come back in the wrong conversation, and a helper that finished or hit a usage limit was taken for the bot doing so, with a false notice. A helper's hooks now do nothing, and leave one line in `logs/hook.log` (`helper=ignored`).
+
 ## [2.3.0] - 2026-12-10
 
 Updating from 2.2 needs nothing in `bots.json`: `/update`. All of it applies from a bot's next session: a session already running when the daemon updates keeps its old settings and instructions until it ends.

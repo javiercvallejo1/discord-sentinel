@@ -55,6 +55,7 @@ import {
   readNotes,
   parseIdleCommand,
   parseSettingValue,
+  sendReply,
   saveBotSetting,
   transcriptFacts,
   idleActivityFor,
@@ -2406,13 +2407,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))
@@ -7648,5 +7649,400 @@ describe('v24 decideTick for a saved setting', () => {
     expect(tick({ ...saved, noteDue: true })).toEqual({ kill: 'settings' })
     expect(tick({ ...saved, sleepRequested: true })).toEqual({ kill: 'sleep' })
     expect(tick({ ...saved, timeoutHours: 0.01, idleTimeoutMinutes: 0.01 })).toEqual({ kill: 'settings' })
+  })
+})
+
+describe('v24 the commands as idle commands', () => {
+  test('/model, /effort and /status are commands, and words that only begin like them are not', () => {
+    expect(parseIdleCommand(' /Model  Opus ')).toEqual({ name: 'model', rest: 'Opus' })
+    expect(parseIdleCommand('/effort')).toEqual({ name: 'effort', rest: '' })
+    expect(parseIdleCommand('/STATUS now')).toEqual({ name: 'status', rest: 'now' })
+    expect(parseIdleCommand('/modelx')).toBeNull()
+  })
+})
+
+/** bots.json of the test directory, with one bot. */
+const registryFile = () => join(process.env.SENTINEL_DIR!, 'bots.json')
+const writeRegistry = (name: string, entry: object) =>
+  writeFileSync(registryFile(), JSON.stringify({ _config: { owner_id: '100000000000000001' }, [name]: entry }))
+const savedEntry = (name: string) => JSON.parse(readFileSync(registryFile(), 'utf8'))[name]
+
+/** A conversation pinned for the bot, with a usage and a compaction two hours old. */
+function pinConversation(name: string, lines?: string[]) {
+  const run = runDirFor(name)
+  mkdirSync(run, { recursive: true })
+  const transcript = join(run, 't.jsonl')
+  const when = new Date(Date.now() - 2 * 3_600_000).toISOString()
+  writeFileSync(transcript, (lines ?? [
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', timestamp: when, compactMetadata: { preTokens: 182_000, postTokens: 18_000 } }),
+    JSON.stringify({ type: 'assistant', timestamp: when, message: { usage: { input_tokens: 400, cache_read_input_tokens: 30_000 } } }),
+  ]).join('\n') + '\n')
+  writeFileSync(join(run, 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
+  return transcript
+}
+
+describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to a sleeping bot', () => {
+  const name = `test-cmd-${process.pid}`
+  let replies: string[]
+  let other: number
+  const io = {
+    isRegistered: () => true,
+    reply: async (_: unknown, text: string) => { replies.push(text) },
+    disconnect: async () => { other++ },
+    spawn: async () => { other++; return null },
+    notify: async () => {},
+    connect: async () => { other++ },
+  }
+  const say = (content: string) => ({ channel_id: '1', id: '2', author: { id: '42', username: 'owner' }, content, attachments: [] })
+  const entry = { token: 't', label: 'C' }
+  const msg = (key: string, vars: Record<string, string> = {}) => renderMessage(key, { label: 'C', ...vars })
+  let state: ReturnType<typeof newBotState>
+  const send = async (content: string) => { replies = []; await handleWake(name, state, say(content), io); return replies }
+  beforeEach(() => {
+    other = 0
+    state = newBotState({ ...entry })
+    writeRegistry(name, entry)
+    rmSync(runDirFor(name), { recursive: true, force: true })
+  })
+  afterEach(() => {
+    rmSync(registryFile(), { force: true })
+    rmSync(runDirFor(name), { recursive: true, force: true })
+  })
+
+  test('/model and /effort save the value and start nothing, not even a cooldown', async () => {
+    expect(await send('/model OPUS')).toEqual([msg('setting_saved', { changes: 'model `opus`' })])
+    expect(await send('/effort max')).toEqual([msg('setting_saved', { changes: 'effort `max`' })])
+    expect(savedEntry(name)).toEqual({ ...entry, model: 'opus', effort: 'max' })
+    expect(state.config).toMatchObject({ model: 'opus', effort: 'max' })
+    expect([other, state.status, state.lastWakeAt]).toEqual([0, 'idle', undefined])
+    expect(await send('/model default')).toEqual([msg('setting_saved', { changes: "model Claude Code's default" })])
+    expect(savedEntry(name)).toEqual({ ...entry, effort: 'max' })
+    expect('model' in state.config).toBe(false)
+  })
+
+  test('are answered during a wake cooldown, and leave it as it was', async () => {
+    state.lastWakeAt = Date.now()
+    const since = state.lastWakeAt
+    expect(await send('/effort low')).toEqual([msg('setting_saved', { changes: 'effort `low`' })])
+    expect([state.lastWakeAt, state.cooldownAnswered]).toEqual([since, undefined])
+  })
+
+  test('say what is set, what is not a value, and that nothing changes', async () => {
+    expect(await send('/model')).toEqual([msg('model_usage', { current: "Claude Code's default" })])
+    expect(await send('/effort')).toEqual([msg('effort_usage', { current: "Claude Code's default" })])
+    expect(await send('/model @everyone `x`')).toEqual([msg('model_invalid', { value: 'everyonex' })])
+    expect(await send('/effort <@1>')).toEqual([msg('effort_invalid', { value: '1' })])
+    expect(await send('/model default')).toEqual([msg('setting_same', { setting: "model Claude Code's default" })])
+    state.config = { ...state.config, effort: 'High' }
+    expect(await send('/effort high')).toEqual([msg('setting_same', { setting: 'effort `high`' })])
+    expect(savedEntry(name)).toEqual(entry)
+  })
+
+  test('say that nothing changed when bots.json cannot be written', async () => {
+    writeFileSync(registryFile(), 'broken')
+    expect(await send('/model opus')).toEqual([msg('setting_failed')])
+    expect(state.config.model).toBeUndefined()
+  })
+
+  test('/status of a sleeping bot: what is known, and no more', async () => {
+    expect(await send('/status')).toEqual(["**C**\nAsleep\nModel: Claude Code's default · effort: Claude Code's default"])
+    pinConversation(name)
+    putNote(runDirFor(name), noteOf(1, { due: 1000 }))
+    state.config = { ...state.config, model: 'opus', effort: 'low', projects: { work: '/tmp/test-work' } }
+    expect(await send('/status')).toEqual([[
+      '**C**', 'Asleep', 'Project: default', 'Model: opus · effort: low', 'Context: 30k',
+      'Last compaction: 2 hours ago, 182k → 18k', 'Notes: 1 pending, next now',
+    ].join('\n')])
+    expect([other, state.status]).toEqual([0, 'idle'])
+  })
+})
+
+// The session is a real `sleep` named in the lock; Discord is a fake.
+describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () => {
+  const name = `test-awake-${process.pid}`
+  const OWNER = '100000000000000001'
+  const CHAT = '200000000000000002'
+  const MSG = '300000000000000003'
+  const run = () => runDirFor(name)
+  const lock = () => join(process.env.SENTINEL_DIR!, 'locks', `${name}.lock`)
+  const since = logsSince(() => join(process.env.SENTINEL_DIR!, 'logs'))
+  const entry = { token: 't', label: 'W' }
+  const msg = (key: string, vars: Record<string, string> = {}) => renderMessage(key, { label: 'W', ...vars })
+  let sent: string[]
+  let replyTo: unknown[]
+  let pid: number
+  let transcript: string
+  let state: ReturnType<typeof newBotState>
+  const io = {
+    listScreenIds: () => [`1.claude-${name}`],
+    captureScreen: () => '',
+    notify: async (message: string, _: unknown, to?: unknown) => { sent.push(message); replyTo.push(to) },
+    connect: async (_: string, s: any) => { s.status = 'idle' },
+    isRegistered: () => true,
+    ownerId: () => OWNER,
+  }
+  const tick = async (n = 1) => { for (let i = 0; i < n; i++) await monitorTick(name, state, io) }
+  const ago = (seconds: number) => new Date(Date.now() - seconds * 1000)
+  const stamp = (path: string, seconds: number) => utimesSync(path, ago(seconds), ago(seconds))
+  const signal = (file: string, seconds: number, content = '') => {
+    writeFileSync(join(run(), file), content)
+    stamp(join(run(), file), seconds)
+  }
+  /** The turn ended `seconds` ago, with nothing left pending. */
+  const turnOver = (seconds: number) => {
+    stamp(transcript, seconds)
+    signal('turn-ended', seconds)
+    signal('stopped-at', seconds)
+  }
+  /** A command as the hook records it, `seconds` ago, in a turn that is now in flight. */
+  const command = (text: string, seconds = 20, extra: object = {}) => {
+    signal('command.json', seconds, JSON.stringify({ at: ago(seconds).toISOString(), chat_id: CHAT, message_id: MSG, user_id: OWNER, text, ...extra }))
+    stamp(transcript, seconds)
+  }
+  const running = () => existsSync(lock())
+  const noTurnEnd = () => { for (const file of ['stopped-at', 'turn-ended']) rmSync(join(run(), file)) }
+
+  beforeEach(() => {
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(dirname(lock()), { recursive: true })
+    sent = []; replyTo = []
+    writeRegistry(name, entry)
+    transcript = pinConversation(name)
+    const child = Bun.spawn(['sleep', '30'])
+    pid = child.pid
+    writeFileSync(lock(), `${pid}\n`)
+    state = newBotState({ ...entry })
+    state.status = 'active'
+    state.sessionStartedAt = Date.now() - 2 * 3_600_000
+    turnOver(60)
+  })
+  afterEach(() => {
+    try { process.kill(pid, 'SIGKILL') } catch {}
+    rmSync(lock(), { force: true })
+    rmSync(registryFile(), { force: true })
+    rmSync(run(), { recursive: true, force: true })
+  })
+
+  test('/status is answered at once, as things stood before its own turn', async () => {
+    await tick()
+    command('/status', 1)
+    await tick()
+    expect(existsSync(join(run(), 'command.json'))).toBe(false)
+    expect(sent).toEqual([[
+      '**W**', 'Awake, started 2 hours ago · idle', "Model: Claude Code's default · effort: Claude Code's default",
+      'Context: 30k', 'Last compaction: 2 hours ago, 182k → 18k',
+    ].join('\n')])
+    expect(replyTo).toEqual([{ chatId: CHAT, messageId: MSG }])
+    expect(running()).toBe(true)
+  })
+
+  test('/status says working, or waiting on background work', async () => {
+    appendFileSync(transcript, JSON.stringify({ type: 'user', timestamp: ago(1).toISOString() }) + '\n')
+    await tick()
+    command('/status', 0)
+    await tick()
+    expect(sent.at(-1)).toContain('· working\n')
+    rmSync(join(run(), 'stopped-at'))
+    turnOver(30); rmSync(join(run(), 'stopped-at'))
+    await tick()
+    command('/status', 0)
+    await tick()
+    expect(sent.at(-1)).toContain('· waiting on background work\n')
+  })
+
+  test('a saved setting ends the session once its turn is over, and is answered once, asleep', async () => {
+    command('/model sonnet')
+    await tick()
+    expect(savedEntry(name).model).toBe('sonnet')
+    expect(state.config.model).toBe('sonnet')
+    expect([running(), sent.length]).toEqual([true, 0])
+    turnOver(2)  // over, but not for 5 seconds yet
+    await tick()
+    expect(running()).toBe(true)
+    turnOver(6)
+    await tick()
+    expect([running(), sent.length]).toEqual([false, 0])
+    await tick(3)
+    expect(state.status).toBe('idle')
+    expect(sent).toEqual([msg('setting_applied', { changes: 'model `sonnet`', where: ' in the same conversation' })])
+    expect(replyTo).toEqual([{ chatId: CHAT, messageId: MSG }])
+    expect(state.pendingCommand).toBeUndefined()
+    expect(conversationState(run())).toBe('pinned')
+  })
+
+  test('two settings in one session make one answer', async () => {
+    command('/model opus', 30)
+    await tick()
+    command('/effort high', 20)
+    await tick()
+    turnOver(6)
+    await tick(2)
+    expect(sent).toEqual([msg('setting_applied', { changes: 'model `opus`, effort `high`', where: ' in the same conversation' })])
+  })
+
+  test('with background work pending it says the setting waits, and ends nothing', async () => {
+    command('/effort low')
+    await tick()
+    turnOver(2)
+    rmSync(join(run(), 'stopped-at'))
+    await tick()  // the Stop hook may be between its two files
+    expect(sent).toEqual([])
+    turnOver(6)
+    rmSync(join(run(), 'stopped-at'))
+    await tick(2)
+    expect(sent).toEqual([msg('setting_later', { changes: 'effort `low`' })])
+    turnOver(6)
+    await tick()
+    expect([running(), sent.length, state.pendingCommand]).toEqual([true, 1, undefined])
+  })
+
+  test('after 10 minutes with no idle moment it says the same', async () => {
+    command('/effort low', 599)
+    noTurnEnd()
+    await tick()
+    expect(sent).toEqual([])
+    state.pendingCommand!.at -= 2000
+    await tick(2)
+    expect(sent).toEqual([msg('setting_later', { changes: 'effort `low`' })])
+    expect(running()).toBe(true)
+  })
+
+  test('a session that ends first still gets its answer, once', async () => {
+    command('/model haiku')
+    await tick()
+    process.kill(pid, 'SIGKILL')
+    rmSync(lock())
+    await tick(3)
+    expect(sent).toEqual([msg('setting_applied', { changes: 'model `haiku`', where: ' in the same conversation' })])
+  })
+
+  test('after /new the answer does not promise the same conversation', async () => {
+    command('/model haiku')
+    await tick()
+    signal('new', 0)
+    await tick(3)
+    expect(sent).toContain(msg('setting_applied', { changes: 'model `haiku`', where: '' }))
+  })
+
+  test('a command nobody had read when the session ended is run as for a sleeping bot', async () => {
+    command('/model fable')
+    rmSync(lock())
+    await tick(2)
+    expect(sent).toEqual([msg('setting_saved', { changes: 'model `fable`' })])
+    expect(savedEntry(name).model).toBe('fable')
+    expect(existsSync(join(run(), 'command.json'))).toBe(false)
+  })
+
+  test('an invalid or unchanged value, or a failed save, is answered at once and ends nothing', async () => {
+    command('/model nope!')
+    await tick()
+    command('/effort default')
+    await tick()
+    writeFileSync(registryFile(), 'broken')
+    command('/model opus')
+    await tick()
+    turnOver(6)
+    await tick()
+    expect(sent).toEqual([
+      msg('model_invalid', { value: 'nope' }), msg('setting_same', { setting: "effort Claude Code's default" }), msg('setting_failed'),
+    ])
+    expect(running()).toBe(true)
+  })
+
+  test('drops, and logs, a file that is not a command of the owner', async () => {
+    const bad: Array<() => void> = [
+      () => command('/model opus', 20, { user_id: '999999999999999999' }),
+      () => command('/model opus', 20, { chat_id: '1/../2' }),
+      () => command('/model opus', 20, { message_id: 7 }),
+      () => signal('command.json', 20, '["/model opus"]'),
+      () => signal('command.json', 20, 'not json'),
+      () => command('/model opus', 20, { pad: 'x'.repeat(70_000) }),
+      () => command('hello'),
+    ]
+    for (const write of bad) {
+      since.mark()
+      write()
+      await tick()
+      expect(existsSync(join(run(), 'command.json'))).toBe(false)
+      expect(since.read()).toContain(`[${name}] Dropped`)
+    }
+    expect(sent).toEqual([])
+    expect(savedEntry(name)).toEqual(entry)
+  })
+
+  test('takes what the hook writes for a message as Discord delivers it', async () => {
+    const hook = join(process.env.SENTINEL_DIR!, 'bot-hook.sh')
+    copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), hook)
+    try {
+      const deliver = (text: string) => spawnSync('bash', [hook, 'prompt', name], {
+        input: JSON.stringify({ prompt: `<channel source="plugin:discord:discord" chat_id="${CHAT}" message_id="${MSG}" user="o" user_id="${OWNER}" ts="t">\n${text}\n</channel>` }),
+      }).stdout.toString()
+      for (const text of ['/status', ' /EFFORT\tmax ', '/model\nopus']) {
+        const before = sent.length
+        expect(deliver(text)).toContain('the sentinel handles itself')
+        await tick()
+        expect(sent.length).toBe(before + (text === '/status' ? 1 : 0))
+      }
+      expect(savedEntry(name)).toMatchObject({ effort: 'max', model: 'opus' })
+    } finally {
+      rmSync(hook, { force: true })
+    }
+  })
+
+  test('the reload that follows a save leaves the awake bot alone', async () => {
+    const calls: string[] = []
+    const client = {} as any
+    const timer = {} as any
+    state.client = client
+    state.lockCheckTimer = timer
+    command('/model opus')
+    await tick()
+    const registry = parseRegistry(readFileSync(registryFile(), 'utf8'), { owner_id: '', default_project: '/p' })!
+    await applyRegistry(registry.bots as any, new Map([[name, state]]), {
+      stopMonitor: () => { calls.push('stop') },
+      disconnect: async () => { calls.push('disconnect') },
+      connectAndMonitor: async () => { calls.push('connect') },
+    })
+    expect(calls).toEqual([])
+    expect([state.status, state.client, state.lockCheckTimer]).toEqual(['active', client, timer])
+    expect(state.config.model).toBe('opus')
+    expect(state.pendingCommand).toBeDefined()
+    state.client = null
+    state.lockCheckTimer = null
+  })
+
+  test('a restart of the daemon waits for an answer that is owed', async () => {
+    command('/model opus')
+    await tick()
+    expect(wakingBot(new Map([[name, state]]))).toBe(name)
+  })
+})
+
+describe('v24 the answer as a reply', () => {
+  let calls: Array<{ url: string; init: any }>
+  let answer: number
+  let spy: ReturnType<typeof spyOn>
+  beforeEach(() => {
+    calls = []; answer = 200
+    spy = spyOn(globalThis, 'fetch').mockImplementation((async (url: any, init: any) => {
+      calls.push({ url: String(url), init })
+      return new Response('{}', { status: answer })
+    }) as any)
+  })
+  afterEach(() => { spy.mockRestore() })
+
+  test('posts to the command\'s channel as a reply to its message, with a time limit', async () => {
+    expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(true)
+    expect(calls.map(c => c.url)).toEqual(['https://discord.com/api/v10/channels/200000000000000002/messages'])
+    expect(JSON.parse(calls[0].init.body)).toEqual({ content: 'hi', message_reference: { message_id: '300000000000000003', fail_if_not_exists: false } })
+    expect(calls[0].init.headers.Authorization).toBe('Bot tok')
+    expect(calls[0].init.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  test('says so when Discord refuses or cannot be reached', async () => {
+    answer = 403
+    expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(false)
+    spy.mockImplementation((async () => { throw new Error('offline') }) as any)
+    expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(false)
   })
 })

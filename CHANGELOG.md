@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.3] - 2026-12-14
+
+Updating from 2.4 needs nothing in `bots.json`: `/update`.
+
+### Fixed
+
+- A note's line is no longer typed into a session started before 2.3.0, which has no hook to answer it: that session is restarted for the note once it is idle. `/doctor` warns about such a session while it is awake. `/model`, `/effort`, `/status` and `/help` do not reach it either, whatever the notes of 2.4.1 and 2.4.2 say about sessions already running; `/sleep` and a new message fix that, and the conversation is kept.
+
 ## [2.4.2] - 2026-12-14
 
 Updating from 2.4 needs nothing in `bots.json`: `/update`. It applies at once, also to sessions already running; a session learns that it can set repeating notes the next time it starts.

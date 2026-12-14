@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.2] - 2026-12-14
+
+Updating from 2.4 needs nothing in `bots.json`: `/update`. It applies at once, also to sessions already running; a session learns that it can set repeating notes the next time it starts.
+
+### Added
+
+- **Repeating notes**: `note <bot> 08:00 --every weekday "..."` (or `--every day`), or ask the bot for it in Discord. Once delivered, or given up after its tries, the note moves to its next time instead of being removed, so a daily brief no longer depends on the bot setting it again. `/notes` shows it, and it is cancelled like any note.
+
+### Changed
+
+- **A due note now reaches an awake bot in its running session**, also while it works or has helpers open. Until now it waited for the bot to be idle, which a bot with an open helper never is. The sentinel types a fixed line into the bot's screen and the session gets the note with it; the note's own text is never typed, and Enter is never pressed in an open dialog. If that cannot be done, the session is restarted once it is idle, as before.
+
 ## [2.4.1] - 2026-12-14
 
 Updating from 2.4.0 needs nothing in `bots.json`: `/update`. It applies at once, also to sessions already running.

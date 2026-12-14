@@ -149,7 +149,7 @@ is_note_time() {
 is_own_note_command() {
   local LC_ALL=C
   local bot="${DISCORD_BOT_NAME:-}" name_re='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
-  local dir prefix rest when text q="'"
+  local dir prefix rest when every text q="'"
   [[ "$bot" =~ $name_re ]] || return 1
   dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || return 1
   [ -n "$dir" ] || return 1
@@ -165,14 +165,17 @@ is_own_note_command() {
   if [ "$rest" = "--list" ] || [ "$rest" = "--cancel all" ]; then
     return 0
   fi
-  local re="^${q}([^${q}]*)${q} --from-bot ${q}([^${q}]+)${q}\$"
+  local re="^${q}([^${q}]*)${q} --from-bot( --every (day|weekday))? ${q}([^${q}]+)${q}\$"
   [[ "$rest" =~ $re ]] || return 1
   when="${BASH_REMATCH[1]}"
-  text="${BASH_REMATCH[2]}"
+  every="${BASH_REMATCH[2]}"
+  text="${BASH_REMATCH[4]}"
   case "$text" in
     *\\* | *'`'* | *'$'*) return 1 ;;
   esac
   [[ "$text" =~ [[:cntrl:]] ]] && return 1
+  # A repeating note takes a time of day only.
+  [ -z "$every" ] || [[ "$when" == *:* ]] || return 1
   is_note_time "$when"
 }
 

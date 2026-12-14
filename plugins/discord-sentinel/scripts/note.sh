@@ -3,13 +3,15 @@
 # note — Leave a note for a bot. A due note wakes it.
 #
 # Usage:
-#   note <bot> <when> [--from-bot] [--origin <label>] <text>...
+#   note <bot> <when> [--from-bot] [--origin <label>] [--every day|weekday] <text>...
 #   note <bot> <when> [--from-bot] [--origin <label>] -      text on stdin
 #   note <bot> --list
 #   note <bot> --cancel <id>|all
 #
 # <when>: now, +<N>m, +<N>h, +<N>d (up to 30 days ahead), H:MM or HH:MM (local time:
 # today when still ahead, now when it passed less than 2 minutes ago, else tomorrow).
+# --every, with H:MM or HH:MM only, makes it repeat: every day, or Monday to Friday,
+# first at the next such time.
 #
 # One file per note, run/<bot>/notes/<id>.json. Needs jq; no network, and the
 # daemon does not have to be running.
@@ -46,7 +48,7 @@ MAX_TEXT=2000
 MAX_AHEAD_MS=2592000000
 # jq filter: true for a string that is a valid bot name.
 JQ_VALID_NAME='((test("[^A-Za-z0-9_-]") | not) and test("^[A-Za-z0-9]") and length <= 64)'
-USAGE="Usage: note <bot> <now|+Nm|+Nh|+Nd|HH:MM> [--from-bot] [--origin <label>] <text>|-, note <bot> --list, note <bot> --cancel <id>|all"
+USAGE="Usage: note <bot> <now|+Nm|+Nh|+Nd|HH:MM> [--from-bot] [--origin <label>] [--every day|weekday] <text>|-, note <bot> --list, note <bot> --cancel <id>|all"
 
 # fail <exit code> <one line>
 fail() {
@@ -95,14 +97,16 @@ read_note() {
   jq -ces --arg id "${name%.json}" "$(note_jq_defs)"'
     def time: type == "number" and . == floor and . >= 0 and . <= 253402300799999;
     select(length == 1) | .[0]
-    | select(type == "object" and keys == ["created", "due", "from", "id", "origin", "text"])
+    | select(type == "object" and ((keys - ["every"]) == ["created", "due", "from", "id", "origin", "text"]))
+    | select((has("every") | not) or ((.every | type) == "string"
+        and (.every | test("\\A(day|weekday) ([01][0-9]|2[0-3]):[0-5][0-9]\\z"))))
     | select(.id == $id and (.due | time) and (.created | time)
         and (.from == "bot" or .from == "local")
         and (.origin | type) == "string" and (.text | type) == "string")
     | .text |= clean
     | select((.text | length) >= 1 and (.text | length) <= 2000)
     | if .origin | test("\\A[A-Za-z0-9._ -]{0,40}\\z") then . else .origin = "" end
-    | {id, due, created, from, origin, text}
+    | {id, due, created, from, origin, text} + (if has("every") then {every} else {} end)
   ' "$file" 2>/dev/null
 }
 
@@ -125,7 +129,8 @@ list_notes() {
     | (if .from == "bot" then "its own follow-up"
        elif .origin == "" then "this computer"
        else "this computer (\(.origin))" end) as $who
-    | "\(.id)  \(.due / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M"))  \($who)  \(.text[0:80] | split("\n") | join(" "))"
+    | (if .every then ", every \(.every | split(" ")[0])" else "" end) as $repeats
+    | "\(.id)  \(.due / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M"))\($repeats)  \($who)  \(.text[0:80] | split("\n") | join(" "))"
   ' <<<"$notes"
 }
 
@@ -194,9 +199,19 @@ due_time() {
   fi
 }
 
-# add_note <when> [--from-bot] [--origin <label>] <text>...
+# The first time after $3 (epoch ms) that the clock reads $1 (HH:MM) on a day that
+# $2 (day or weekday) takes. A time skipped by a change to summer time is left out
+# that day, as in the daemon.
+repeat_time() {
+  jq -n --arg at "$1" --arg every "$2" --argjson created "$3" '
+    ((($created / 60000 | floor) + 1) * 60) as $from
+    | first(range($from; $from + 691200; 60)
+        | select(strflocaltime("%H:%M") == $at and ($every == "day" or (strflocaltime("%u") | tonumber) <= 5))) * 1000'
+}
+
+# add_note <when> [--from-bot] [--origin <label>] [--every day|weekday] <text>...
 add_note() {
-  local when="$1" from="local" origin="" text created due length id random tmp count
+  local when="$1" from="local" origin="" every="" repeats="" text created due length id random tmp count
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -207,6 +222,14 @@ add_note() {
       --origin)
         [ $# -ge 2 ] || fail 2 "$USAGE"
         origin="$2"
+        shift 2
+        ;;
+      --every)
+        [ $# -ge 2 ] && [ -z "$every" ] || fail 2 "$USAGE"
+        case "$2" in
+          day | weekday) every="$2" ;;
+          *) fail 2 "$USAGE" ;;
+        esac
         shift 2
         ;;
       *) break ;;
@@ -221,6 +244,17 @@ add_note() {
   fi
   due="$(due_time "$when" "$created")" ||
     fail 2 "note: bad time '${when}': use now, +<N>m, +<N>h, +<N>d (at most 30 days), H:MM or HH:MM"
+
+  if [ -n "$every" ]; then
+    case "$when" in
+      *:*) ;;
+      *) fail 2 "note: --every takes a time of day (H:MM or HH:MM), not '${when}'" ;;
+    esac
+    [ ${#when} -eq 5 ] || when="0${when}"
+    due="$(repeat_time "$when" "$every" "$created")" && [ -n "$due" ] ||
+      fail 1 "note: could not work out the first time"
+    repeats="${every} ${when}"
+  fi
 
   [ $# -gt 0 ] || fail 2 "note: the text is empty"
   # Kept as a JSON string throughout, so that the shell never changes it. Read
@@ -253,8 +287,9 @@ add_note() {
     umask 077
     mkdir -p "$NOTES_DIR" && chmod 700 "$NOTES_DIR" &&
       jq -cn --arg id "$id" --argjson due "$due" --argjson created "$created" \
-        --arg from "$from" --arg origin "$origin" --argjson text "$text" \
-        '{id: $id, due: $due, created: $created, from: $from, origin: $origin, text: $text}' >"$tmp" &&
+        --arg from "$from" --arg origin "$origin" --argjson text "$text" --arg every "$repeats" \
+        '{id: $id, due: $due, created: $created, from: $from, origin: $origin, text: $text}
+          + (if $every == "" then {} else {every: $every} end)' >"$tmp" &&
       mv "$tmp" "${NOTES_DIR}/${id}.json"
   ) 2>/dev/null; then
     rm -f "$tmp" 2>/dev/null || true
@@ -264,9 +299,9 @@ add_note() {
   if [ "$due" -le "$created" ]; then
     printf 'Note %s for %s is due now.\n' "$id" "$BOT"
   else
-    printf 'Note %s for %s is due %s (local time), in %s.\n' "$id" "$BOT" \
+    printf 'Note %s for %s is due %s (local time), in %s%s.\n' "$id" "$BOT" \
       "$(jq -nr --argjson due "$due" '$due / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M")')" \
-      "$(time_span "$((due - created))")"
+      "$(time_span "$((due - created))")" "${every:+, then every ${every}}"
   fi
 }
 

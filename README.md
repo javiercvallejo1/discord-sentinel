@@ -244,11 +244,20 @@ From a Claude Code session, `/discord-sentinel:tell <bot> <text>` leaves a note 
 
 **Follow-ups.** Ask a bot to remind you, or to tell you later how something went, and it leaves a note for itself and says for when. It does the same when it has said it will check back. It wakes with that note even though the earlier session has ended.
 
+**Repeating notes.** For a daily brief or another standing task, ask the bot to do it every day or every weekday (Monday to Friday) at a time. From a shell:
+
+```bash
+~/.claude/discord-sentinel/note agent-1 08:00 --every weekday "Send me the morning brief."
+```
+
+It takes a time of day only, on your computer's clock, and comes first at the next such time. There is one note: once it is delivered it is moved to the next time instead of removed, so nobody has to set it again. A computer that was off for days delivers it once, late, and then goes on from there. After 3 tries that fail you are told, and it is tried again at its next time. `/notes` shows it as `tomorrow 08:00, every weekday`; `--cancel` and `/notes clear` remove it. There are no other intervals, no end date and no editing: cancel it and leave a new one.
+
 **When a note arrives.**
 
 - **Bot asleep:** it tells you it is waking up, starts a session and then writes to you about the note. The session picks its conversation as for a message from you, so after `/new`, `/continue`, `/project` or `new_conversation_after_hours` it may not be the one in which a follow-up was set.
-- **Bot awake:** the note waits until the bot has been idle for a minute. Then the session is ended and started again on the same conversation, with the note. A bot that is busy, still has something running or scheduled in the background, or whose last turn failed, is left alone.
-- A note is removed only once the session that got it has finished a turn cleanly. If that session does not start, or stops before then, the note stays, you are told, and it is tried again, no sooner than 15 minutes later. After 3 tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`. So a note is delivered at least once: if a bot answers you and then stops before its turn ends, it is woken with the same note again.
+- **Bot awake:** the note goes into the running session, also while the bot works or has helpers open. The sentinel types the line `[discord-sentinel] A note is due.` into the bot's screen, and the session gets the note with it; the note's own text is never typed. A busy bot reads it at its next step, finishes what it was doing too, and no "waking up" message is sent. It counts against the limits below like a wake. It waits while the bot's last turn failed, a model or effort change is pending, or a usage-limit or trust prompt is up.
+- **When the line cannot be typed** (you are attached to the screen, a dialog is open, or `jq` is missing), it is tried again every minute. After 10 minutes, or if the session never takes the note, the sentinel does it the other way: once the bot has been idle for a minute with nothing in the background, it ends the session and starts it again on the same conversation, with the note.
+- A note is removed only once the session that got it has finished a turn cleanly (and, for a note typed into a running session, has stopped working). If that session does not start, does not take a typed note within a minute, or stops before then, the note stays, you are told, and it is tried again, no sooner than 15 minutes later. After 3 tries it is set aside as `<id>.json.failed` in `run/<bot>/notes/`. So a note is delivered at least once: if a bot answers you and then stops before its turn ends, or the daemon restarts before the note is removed, the bot gets the same note again.
 
 **A note is never your approval.** Anything that can run commands under your user account can leave one. A bot treats a note from this computer as information or a request to weigh, and is told to ask you in Discord before anything destructive or anything that leaves this computer.
 
@@ -352,7 +361,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | Offline | `/sentinel status`, then `/sentinel start`. |
 | Woke up but never answers | Look at the session (below). |
 | Approval hook never asks | `approval_channel` is set; it applies from the next session. |
-| A note has not arrived | `/notes`: is it still pending and due? An awake bot gets it after a minute of being idle. |
+| A note has not arrived | `/notes`: is it still pending and due? An awake bot gets it in its running session; if the line cannot be typed there (you are attached, or a dialog is open), after 10 minutes and a minute of being idle. |
 | Your other sessions' messages never reach it | Set [`session_messages`](#working-with-your-other-sessions). |
 
 ### Messages the bot sends you
@@ -392,6 +401,7 @@ To find the channel ID, enable Developer Mode, right-click your DM with the bot 
 | ⚠️ **Agent 1** did not get through a follow-up it set. Nothing is lost: it will try again. | Nothing at first: the session did not start, or stopped before finishing. If it repeats, run `/doctor`. |
 | ⚠️ **Agent 1** did not get through a note in 3 tries. The note was set aside as 1796300000000-0a1b2c3d.json.failed in its notes folder. | Run `/doctor`. Read the file in `run/<bot>/notes/` and leave the note again if you still want it. |
 | ⚠️ **Agent 1** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them. | `/notes` to see them. If a bot keeps setting follow-ups you do not want, send `/notes clear`. |
+| ⚠️ **Agent 1** did not get through a repeating note in 3 tries: Send me the morning brief. It is due again tomorrow 08:00, every weekday. | Run `/doctor` if it keeps happening. The note is kept. |
 | **Agent 1** has 2 pending: | Nothing: the answer to `/notes`, with one line per note below it, such as `• today 15:00 — its own follow-up — Check the deploy`. |
 | **Agent 1** has no notes pending. | Nothing: the answer to `/notes` or `/notes clear` when there are none. |
 | Cancelled 2 pending notes of **Agent 1**. | Nothing: the answer to `/notes clear`. |

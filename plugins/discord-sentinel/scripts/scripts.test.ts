@@ -4705,7 +4705,7 @@ describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
   }
   const wrapped = (text: string, first = tag()) => `${first}\n${text}\n</channel>`
   const commandFile = () => join(runDir(), 'command.json')
-  const BLOCK = '[discord-sentinel] This message is a command the sentinel handles itself, and it answers the owner. Do not reply in Discord, do not run any tool: end your turn now.\n'
+  const BLOCK = '[discord-sentinel] This one message is a command the sentinel handles itself, and it answers the owner: do not reply to it and run no tool for it. It changes nothing else. If you were in the middle of other work when it arrived, carry on and finish that work, with the Discord replies it needs. If not, end your turn now.\n'
 
   // A curl that only records: reply_context must not be reached for a command.
   function runPrompt(prompt: string, path?: string) {

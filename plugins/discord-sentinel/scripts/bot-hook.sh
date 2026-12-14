@@ -431,7 +431,7 @@ owner_command() {
   [ -n "$request" ] || return 1
   mkdir -p "$RUN_DIR" 2>/dev/null
   printf '%s\n' "$request" | write_atomic "${RUN_DIR}/command.json" || return 1
-  printf '%s\n' '[discord-sentinel] This message is a command the sentinel handles itself, and it answers the owner. Do not reply in Discord, do not run any tool: end your turn now.'
+  printf '%s\n' '[discord-sentinel] This one message is a command the sentinel handles itself, and it answers the owner: do not reply to it and run no tool for it. It changes nothing else. If you were in the middle of other work when it arrived, carry on and finish that work, with the Discord replies it needs. If not, end your turn now.'
   hooklog "command=recorded"
 }
 

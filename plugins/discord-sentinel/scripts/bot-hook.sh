@@ -16,6 +16,7 @@
 #                  answer leaves the earlier message out)
 #
 # The daemon wires these into each bot session through run/<bot>/settings.json.
+# Helpers a session starts get those settings too: their hooks do nothing here.
 # This script is deployed into the sentinel directory, so it takes that
 # directory from its own location. It always exits 0: a hook must never break
 # the session it runs in.
@@ -49,14 +50,54 @@ RUN_DIR="${SENTINEL_DIR}/run/${BOT}"
 PERSONALITY_FILE="${SENTINEL_DIR}/personalities/${BOT}.md"
 NOW="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
-# prompt runs for every message and writes nothing there.
-[ "$EVENT" = "prompt" ] || mkdir -p "$RUN_DIR" 2>/dev/null
-
 # One greppable line per call: <time> hook=<event> bot=<name> <details>
 hooklog() {
   mkdir -p "${SENTINEL_DIR}/logs" 2>/dev/null
   printf '%s hook=%s bot=%s %s\n' "$NOW" "$EVENT" "$BOT" "$1" \
     2>/dev/null >>"${SENTINEL_DIR}/logs/hook.log"
+}
+
+# Whether a process above this hook marks it as a helper's. The bot's own claude
+# holds the PID in locks/<bot>.lock. The walk goes up from the hook's parent and
+# stops there: that is the bot, whatever is higher. Below it, a process started
+# with --agent-id is a helper (a prompt, after "--", does not count), and so is a
+# chain that reaches init without meeting a live lock's PID. With no live lock only
+# the first counts, and only in a session the daemon's wrapper started. Whatever
+# cannot be told is the bot: a bot taken for a helper would never be ready.
+helper_process() {
+  local lock="" file="${SENTINEL_DIR}/locks/${BOT}.lock"
+  [ -f "$file" ] && IFS= read -r lock <"$file" 2>/dev/null
+  { [[ "$lock" =~ ^[1-9][0-9]*$ ]] && kill -0 "$lock" 2>/dev/null; } || lock=""
+  [ -n "$lock" ] || [ "${DISCORD_BOT_NAME:-}" = "$BOT" ] || return 1
+  # Command lines are only matched, never printed or logged.
+  ps -axww -o pid=,ppid=,args= 2>/dev/null | awk -v p="$PPID" -v lock="$lock" '
+    {
+      parent[$1] = $2
+      for (i = 3; i <= NF && $i != "--"; i++)
+        if ($i == "--agent-id" || index($i, "--agent-id=") == 1) agent[$1] = 1
+    }
+    END {
+      for (steps = 0; steps < 30; steps++) {
+        if (lock != "" && p == lock) exit 1
+        if (p == 0 || p == 1) exit (lock == "")
+        if (!(p in parent)) exit 1
+        if (p in agent) exit 0
+        p = parent[p]
+      }
+      exit 1
+    }
+  ' 2>/dev/null
+}
+
+# An agent inside the bot's own process says so in the input; a helper with a
+# process of its own is told by the processes above the hook.
+is_helper() {
+  case "$INPUT" in
+    *'"agent_id"'*)
+      printf '%s' "$INPUT" | jq -e '.agent_id | strings | length > 0' >/dev/null 2>&1 && return 0
+      ;;
+  esac
+  helper_process
 }
 
 # Replace $1 with the contents of stdin in one step; keeps $1 if stdin is empty.
@@ -424,6 +465,14 @@ reply_context() {
   printf '%s\n' "${result#*$'\n'}"
   hooklog "reply=${status}"
 }
+
+if is_helper; then
+  hooklog "helper=ignored"
+  exit 0
+fi
+
+# prompt runs for every message and writes nothing there.
+[ "$EVENT" = "prompt" ] || mkdir -p "$RUN_DIR" 2>/dev/null
 
 case "$EVENT" in
   prompt) reply_context ;;

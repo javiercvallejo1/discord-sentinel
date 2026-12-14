@@ -146,6 +146,8 @@ export interface BotState {
   sessionId?: string  // From this session's pin, for status.json
   newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
   continuePending?: boolean  // The session was ended for /continue: the other conversation is pinned once it is gone
+  pendingCommand?: PendingCommand  // A saved setting that waits for this session to end; its answer is owed
+  activity?: Activity  // What the session was doing at the last tick that brought no command
   // About the bot's notes; these outlive a session.
   dmChannel?: { id: string; owner: string }  // The owner's DM channel with this bot
   dmLookup?: boolean  // A lookup of it is under way
@@ -179,6 +181,8 @@ function resetSessionState(state: BotState) {
   state.noticeSent = undefined
   state.newPending = undefined
   state.continuePending = undefined
+  state.pendingCommand = undefined
+  state.activity = undefined
   state.sessionPid = undefined
   state.sessionId = undefined
 }
@@ -319,6 +323,15 @@ export const MESSAGES: Record<string, string> = {
   notes_list: '**{label}** has {n} pending:',
   notes_none: '**{label}** has no notes pending.',
   notes_cleared: 'Cancelled {n} pending notes of **{label}**.',
+  model_usage: '**{label}** uses {current}. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-… id, or default.',
+  model_invalid: '**{label}** knows no model **{value}**. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-… id, or default.',
+  effort_usage: '**{label}** uses {current}. Send **/effort <level>**: low, medium, high, xhigh, max or default.',
+  effort_invalid: '**{label}** knows no effort level **{value}**. Send **/effort <level>**: low, medium, high, xhigh, max or default.',
+  setting_same: '**{label}** already uses {setting}. Nothing changed.',
+  setting_saved: '**{label}**: saved {changes}. Your next message uses it.',
+  setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
+  setting_later: '**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.',
+  setting_failed: '⚠️ **{label}** could not save that to bots.json. Nothing was changed. Run /doctor.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */
@@ -352,16 +365,41 @@ async function openDmChannel(token: string, ownerId: string): Promise<string | n
   return typeof dm?.id === 'string' && dm.id ? dm.id : null
 }
 
+/** The owner's message that an answer replies to. */
+export interface CommandRef {
+  chatId: string
+  messageId: string
+}
+
+/** Post `content` as a reply to a message; false when Discord did not take it. */
+export async function sendReply(token: string, to: CommandRef, content: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
+      method: 'POST',
+      headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
+      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS),
+    })
+    if (!res.ok) log(`Reply failed: HTTP ${res.status}`)
+    return res.ok
+  } catch (err: any) {
+    log(`Reply failed: ${err.message}`)
+    return false
+  }
+}
+
 /**
  * Sends a DM to the owner via Discord. By default uses the first registered
  * bot's token; pass a specific config to send via a particular bot (so the DM
  * shows up under that bot's chat — e.g., for per-bot rate-limit notifications).
+ * `replyTo` answers that message instead, and falls back to the DM.
  */
-async function notifyOwner(message: string, viaBot?: BotConfig) {
+async function notifyOwner(message: string, viaBot?: BotConfig, replyTo?: CommandRef) {
   if (!poolConfig.owner_id) return
 
   const token = viaBot?.token ?? bots.values().next().value?.config.token
   if (!token) return
+  if (replyTo && await sendReply(token, replyTo, message)) return
 
   try {
     const channel = await openDmChannel(token, poolConfig.owner_id)
@@ -519,6 +557,7 @@ const IDLE_TRANSCRIPT_SLACK_MS = 3000  // The transcript is still written just a
 // How much of a transcript's end is read, in turn, to find its newest turn
 export const TRANSCRIPT_TAIL_WINDOWS = [65_536, 524_288, 4_194_304] as const
 const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end the session
+const SETTINGS_IDLE_MS = 5000  // How long after a turn a saved model or effort may end the session
 // Failures a session cannot recover from by trying again.
 const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
 const FATAL_FAILURES = ['authentication_failed', ...ACCOUNT_FAILURES]
@@ -543,6 +582,7 @@ export interface TickInput {
   idleTimeoutMinutes: number
   turnEndedAt?: number
   stoppedAt?: number
+  promptedAt?: number  // When the last message started a turn
   transcriptMtime?: number  // When the transcript last showed activity: see transcriptActivityAt
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
@@ -553,9 +593,10 @@ export interface TickInput {
   failure?: { type: string; at: number }
   failureHandledAt: number
   noteDue: boolean  // A note is due and a wake for it can be made now
+  settingsAt?: number  // When the command whose saved setting waits for a new session arrived
 }
 
-export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'note' | 'timeout' | 'idle'
+export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'note' | 'settings' | 'timeout' | 'idle'
 
 export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
@@ -629,6 +670,14 @@ export function decideTick(i: TickInput): TickDecision {
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= NOTE_IDLE_GRACE_MS
   ) return { kill: 'note' }
+
+  // The turn that carried the command is over and nothing is in flight: the next
+  // message resumes the conversation with the new model or effort.
+  if (
+    i.settingsAt !== undefined && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined &&
+    i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
+    i.now - stoppedAt >= SETTINGS_IDLE_MS
+  ) return { kill: 'settings' }
 
   if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3_600_000) return { kill: 'timeout' }
 
@@ -2580,7 +2629,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
   ensurePrivateDir(runDir)
 
   // wake.txt goes too, so an old message is never replayed.
-  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt']) {
+  for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted']) {
     rmSync(join(runDir, name), { recursive: true, force: true })
   }
 
@@ -2815,6 +2864,266 @@ function createClient(botName: string, config: BotConfig): Client {
   return client
 }
 
+// ── Model and effort ──────────────────────────────────────────────────────────
+export type SettingKey = 'model' | 'effort'
+
+const MODEL_RE = /^(?:(?:fable|opus|sonnet|haiku)(?:\[1m\])?|opusplan|claude-[a-z0-9.-]{1,60}(?:\[1m\])?)$/
+const EFFORT_RE = /^(?:low|medium|high|xhigh|max)$/
+
+/** What "/model <text>" or "/effort <text>" asks for; null when it is no value. "default" removes the setting. */
+export function parseSettingValue(key: SettingKey, text: string): { value: string | null } | null {
+  const value = text.trim().toLowerCase()
+  if (value === 'default') return { value: null }
+  return (key === 'model' ? MODEL_RE : EFFORT_RE).test(value) ? { value } : null
+}
+
+/**
+ * Change one bot's model or effort in bots.json; null removes it. False, with
+ * nothing written, when the file cannot be rewritten with everything else kept.
+ */
+export function saveBotSetting(botName: string, key: SettingKey, value: string | null, botsFile = BOTS_FILE): boolean {
+  const refuse = (why: string) => {
+    log(`[${botName}] Could not save ${key} to bots.json: ${why}`)
+    return false
+  }
+  try {
+    const target = realpathSync(botsFile)  // A link stays a link
+    let inexact = false
+    let raw: any
+    try {
+      raw = JSON.parse(readFileSync(target, 'utf8'), (_, v) => {
+        if (Number.isInteger(v) && !Number.isSafeInteger(v)) inexact = true
+        return v
+      })
+    } catch {
+      return refuse('it cannot be read as JSON')  // Never the parser's message: it quotes the file
+    }
+    const isObject = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v)
+    if (!isObject(raw)) return refuse('it is not a JSON object')
+    // An unquoted Discord id would be written back as another number.
+    if (inexact) return refuse('it holds a number too long to keep; put ids in quotes')
+    if (botName === '_config' || !Object.hasOwn(raw, botName) || !isObject(raw[botName])) return refuse('it has no such bot')
+    if (value === null) delete raw[botName][key]
+    else raw[botName][key] = value
+    writePrivateFile(target, JSON.stringify(raw, null, 2) + '\n')
+    return true
+  } catch (err: any) {
+    return refuse(err.code ?? 'the file could not be written')
+  }
+}
+
+// ── Owner commands ────────────────────────────────────────────────────────────
+// Answered by the daemon, whether the bot is asleep or awake. bot-hook.sh keeps
+// the same list: for an awake bot it leaves them in run/<bot>/command.json.
+const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status', '/help': 'help' } as const
+type OwnerCommand = typeof OWNER_COMMANDS[keyof typeof OWNER_COMMANDS]
+const isOwnerCommand = (name: string): name is OwnerCommand => (Object.values(OWNER_COMMANDS) as string[]).includes(name)
+
+// The answer to /help, in this order: a line for every command of IDLE_COMMANDS but the alias /projects.
+const HELP_LINES: Record<Exclude<keyof typeof IDLE_COMMANDS, '/projects'>, string> = {
+  '/status': 'what the bot is doing, its model, context and pending notes',
+  '/model': 'show or change the model, e.g. /model sonnet',
+  '/effort': 'show or change the effort, e.g. /effort high',
+  '/new': 'start a new conversation',
+  '/continue': 'pick up the most recent other conversation in this folder',
+  '/project': 'list the projects, or switch with /project <name>',
+  '/notes': 'list pending notes; /notes clear cancels them',
+  '/sleep': 'end the session',
+  '/help': 'this list',
+}
+
+/** The answer to /help. /project is listed only for a bot that has projects. */
+function helpText(botName: string, config: BotConfig): string {
+  const projects = Object.keys(resolveProject(botName, config).projects).length > 0
+  return [
+    `**${config.label}** takes these commands:`,
+    ...Object.entries(HELP_LINES)
+      .filter(([command]) => command !== '/project' || projects)
+      .map(([command, what]) => `\`${command}\` ${what}`),
+    'Anything else you send is a normal message to the bot.',
+  ].join('\n')
+}
+
+type SavedSettings = Partial<Record<SettingKey, string | null>>
+/** A command of an awake bot's owner. `at` is the time of the file, epoch ms. */
+export interface CommandRequest extends CommandRef {
+  at: number
+  text: string
+}
+export type PendingCommand = CommandRequest & { saved: SavedSettings }
+export type Activity = 'working' | 'idle' | 'waiting on background work'
+
+const COMMAND_FILE_MAX = 64 * 1024  // Far more than 2000 characters take
+const SETTINGS_WAIT_MS = 10 * 60_000  // Without an idle moment by then, the setting waits for the next session
+
+const settingText = (key: string, value: string | null) => `${key} ${value ? `\`${value}\`` : "Claude Code's default"}`
+const changesText = (saved: SavedSettings) => Object.entries(saved).map(([key, value]) => settingText(key, value!)).join(', ')
+
+/** Read and remove run/<bot>/command.json. Undefined when there is none, or it is not a command of the owner. */
+function takeCommandRequest(botName: string, ownerId: string | undefined): CommandRequest | undefined {
+  const path = join(runDirFor(botName), 'command.json')
+  let stat: ReturnType<typeof statSync>
+  try { stat = statSync(path) } catch { return }
+  let why = 'it cannot be read'
+  try {
+    if (!stat.isFile() || stat.size > COMMAND_FILE_MAX) why = 'it is not a file of a command\'s size'
+    else {
+      const raw = JSON.parse(readFileSync(path, 'utf8'))
+      const id = (v: unknown): v is string => typeof v === 'string' && DM_CHANNEL_RE.test(v)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.text !== 'string') why = 'it is not a command'
+      else if (!ownerId || raw.user_id !== ownerId) why = 'it is not from the owner'
+      else if (!id(raw.chat_id) || !id(raw.message_id)) why = 'its ids are not Discord ids'
+      else return { at: stat.mtimeMs, chatId: raw.chat_id, messageId: raw.message_id, text: raw.text }
+    }
+  } catch {
+  } finally {
+    try { rmSync(path, { recursive: true, force: true }) } catch {}
+  }
+  log(`[${botName}] Dropped command.json: ${why}`)
+}
+
+/**
+ * The one place a command is run: an answer to give, or the setting it saved,
+ * which the caller announces once it knows when the setting applies.
+ */
+function runOwnerCommand(botName: string, state: BotState, name: OwnerCommand, rest: string): { answer: string } | { saved: SavedSettings } {
+  if (name === 'status') return { answer: statusText(botName, state) }
+  if (name === 'help') return { answer: helpText(botName, state.config) }
+  const { label } = state.config
+  const current = String(state.config[name] ?? '').toLowerCase() || null
+  const say = (key: string, vars: Record<string, string> = {}) => ({ answer: renderMessage(key, { label, ...vars }) })
+  if (!rest) return say(`${name}_usage`, { current: current ? `\`${current}\`` : "Claude Code's default" })
+  const parsed = parseSettingValue(name, rest)
+  if (!parsed) return say(`${name}_invalid`, { value: cleanProjectText(rest) })
+  if (parsed.value === current) return say('setting_same', { setting: settingText(name, current) })
+  if (!saveBotSetting(botName, name, parsed.value)) return say('setting_failed')
+  // A wake before the watcher reloads bots.json must already use it.
+  const config = { ...state.config }
+  if (parsed.value === null) delete config[name]
+  else config[name] = parsed.value
+  state.config = config
+  publishStatus()
+  return { saved: { [name]: parsed.value } }
+}
+
+/** Tell the owner, in reply to the command. Not awaited, as notifyBot. */
+function answerCommand(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, to: CommandRef, text: string) {
+  io.notify(text, state.config, { chatId: to.chatId, messageId: to.messageId })
+    .catch(err => log(`[${botName}] Notification failed: ${err.message}`))
+}
+
+/** Run a command a session's hook left. `awake`: that session is still there. */
+function handleCommandRequest(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, request: CommandRequest, awake: boolean) {
+  const command = parseIdleCommand(request.text)
+  if (!command || !isOwnerCommand(command.name)) return log(`[${botName}] Dropped command.json: not a command of the sentinel`)
+  const result = runOwnerCommand(botName, state, command.name, command.rest)
+  if ('answer' in result) return answerCommand(botName, state, io, request, result.answer)
+  if (awake) state.pendingCommand = { ...request, saved: { ...state.pendingCommand?.saved, ...result.saved } }
+  else answerCommand(botName, state, io, request, renderMessage('setting_saved', { label: state.config.label, changes: changesText(result.saved) }))
+}
+
+/** What the session is doing, or undefined when the files do not say. */
+function activityOf(i: TickInput): Activity | undefined {
+  if (i.transcriptMtime === undefined) return undefined
+  const stillSince = (end: number | undefined) => end !== undefined && i.transcriptMtime! <= end + IDLE_TRANSCRIPT_SLACK_MS
+  if (stillSince(i.stoppedAt)) return 'idle'
+  if (i.stoppedAt === undefined && stillSince(i.turnEndedAt)) return 'waiting on background work'
+  return 'working'
+}
+
+/** The command's turn left background work behind, or the session has had no idle moment for long. */
+function settingHasToWait(i: TickInput, commandAt: number): boolean {
+  const ended = i.turnEndedAt
+  // A missing stopped-at also means a newer turn is under way: then an idle moment
+  // may still come. The Stop hook writes turn-ended, then stopped-at: give it time.
+  const pending = ended !== undefined && ended >= commandAt && i.stoppedAt === undefined &&
+    !(i.promptedAt !== undefined && i.promptedAt > ended) &&
+    (i.transcriptMtime === undefined || i.transcriptMtime <= ended + IDLE_TRANSCRIPT_SLACK_MS) &&
+    i.now - ended >= SETTINGS_IDLE_MS
+  return pending || i.now - commandAt >= SETTINGS_WAIT_MS
+}
+
+const tokensText = (n: number) => n < 1000 ? String(n) : `${Math.round(n / 1000)}k`
+
+/** The answer to /status. What is not known is left out. */
+function statusText(botName: string, state: BotState, now = Date.now()): string {
+  const { config } = state
+  const lines = [`**${config.label}**`]
+  if (state.status !== 'active') lines.push('Asleep')
+  else {
+    const since = state.sessionStartedAt === undefined ? '' : `, started ${agoText(now - state.sessionStartedAt)}`
+    lines.push(`Awake${since}${state.activity ? ` · ${state.activity}` : ''}`)
+  }
+  const where = resolveProject(botName, config)
+  if (Object.keys(where.projects).length) lines.push(`Project: ${where.name}`)
+  lines.push(`Model: ${config.model || "Claude Code's default"} · effort: ${config.effort || "Claude Code's default"}`)
+  const pin = readSessionPin(runDirFor(botName))
+  const { context, compaction } = pin ? transcriptFacts(pin.transcriptPath) : {} as TranscriptFacts
+  if (context !== undefined) lines.push(`Context: ${tokensText(context)}`)
+  if (compaction) {
+    const { pre, post } = compaction
+    const size = pre !== undefined && post !== undefined ? `, ${tokensText(pre)} → ${tokensText(post)}` : ''
+    lines.push(`Last compaction: ${agoText(now - compaction.at)}${size}`)
+  }
+  const { notes } = readNotes(botName)
+  if (notes.length) lines.push(`Notes: ${notes.length} pending, next ${noteDueText(Math.min(...notes.map(n => n.due)), now)}`)
+  return lines.join('\n')
+}
+
+// ── What a transcript says about the conversation ─────────────────────────────
+export interface TranscriptFacts {
+  context?: number  // Tokens in the conversation now
+  compaction?: { at: number; pre?: number; post?: number }  // The newest one
+}
+
+/**
+ * The context size, from the newest assistant usage or from a newer compaction,
+ * and the newest compaction. Read from the end in growing windows.
+ */
+export function transcriptFacts(path: string): TranscriptFacts {
+  let facts: TranscriptFacts = {}
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const { size } = fstatSync(fd)
+      for (const window of TRANSCRIPT_TAIL_WINDOWS) {
+        const start = Math.max(0, size - window)
+        const tail = Buffer.alloc(size - start)
+        const read = readSync(fd, tail, 0, tail.length, start)
+        const lines = tail.toString('utf8', 0, read).split('\n')
+        if (start > 0) lines.shift()  // The read began inside it
+        facts = factsFrom(lines)
+        if ((facts.context !== undefined && facts.compaction) || start === 0) break
+      }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {}
+  return facts
+}
+
+/** Newest line first; the order in the file says which of usage and compaction is newer. */
+function factsFrom(lines: string[]): TranscriptFacts {
+  const facts: TranscriptFacts = {}
+  const count = (v: unknown) => typeof v === 'number' && v > 0 ? v : undefined
+  for (let i = lines.length - 1; i >= 0 && !(facts.context !== undefined && facts.compaction); i--) {
+    let record: any
+    try { record = JSON.parse(lines[i]) } catch { continue }
+    if (record?.type === 'system' && record.subtype === 'compact_boundary') {
+      const at = Date.parse(record.timestamp)
+      if (facts.compaction || Number.isNaN(at)) continue
+      facts.compaction = { at, pre: count(record.compactMetadata?.preTokens), post: count(record.compactMetadata?.postTokens) }
+      facts.context ??= facts.compaction.post
+    } else if (record?.type === 'assistant' && record.isSidechain !== true && facts.context === undefined && !facts.compaction) {
+      const usage = record.message?.usage
+      const sum = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
+        .reduce((total, name) => total + (count(usage?.[name]) ?? 0), 0)
+      if (sum > 0) facts.context = sum
+    }
+  }
+  return facts
+}
+
 // ── Waking ─────────────────────────────────────────────────────────────────────
 const SPAWN_COOLDOWN_MS = 15_000
 
@@ -2850,10 +3159,10 @@ export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegist
   claudeDir?: string  // Where the saved conversations are (tests)
 }
 
-/** A bot a restart would cost a DM: its session is starting, or has not answered. */
+/** A bot a restart would cost a DM: its session is starting, or has not answered, or an answer to a command is owed. */
 export function wakingBot(states: Map<string, BotState>): string | undefined {
   for (const [name, s] of states) {
-    if (s.status === 'spawning' || s.pendingWake) return name
+    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand) return name
   }
   return undefined
 }
@@ -2863,7 +3172,7 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
  * in any case, alone or followed by whitespace and more; `/newer` is not one.
  * Anything else, other /words too, wakes the bot.
  */
-const IDLE_COMMANDS = { '/new': 'new', '/continue': 'continue', '/sleep': 'sleep', '/project': 'project', '/projects': 'project', '/notes': 'notes' } as const
+export const IDLE_COMMANDS = { ...OWNER_COMMANDS, '/new': 'new', '/continue': 'continue', '/sleep': 'sleep', '/project': 'project', '/projects': 'project', '/notes': 'notes' } as const
 
 type IdleCommand = typeof IDLE_COMMANDS[keyof typeof IDLE_COMMANDS]
 
@@ -2931,18 +3240,24 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   if (state.status !== 'idle') return
 
   // Best-effort: a reply that fails changes nothing else.
-  const answer = async (key: string, vars: Record<string, string> = {}) => {
+  const say = async (text: string) => {
     try {
-      // state.config, not the config the client was created with: bots.json
-      // may have been reloaded since.
-      await io.reply(data, renderMessage(key, { label: state.config.label, ...vars }))
+      await io.reply(data, text)
     } catch (err: any) {
       log(`[${botName}] Could not answer a DM: ${err.message}`)
     }
   }
+  // state.config, not the config the client was created with: bots.json may have
+  // been reloaded since.
+  const answer = (key: string, vars: Record<string, string> = {}) =>
+    say(renderMessage(key, { label: state.config.label, ...vars }))
 
   // These start no session, so they neither start the wake cooldown nor wait for it.
   const command = parseIdleCommand(data.content ?? '')
+  if (command && isOwnerCommand(command.name)) {
+    const result = runOwnerCommand(botName, state, command.name, command.rest)
+    return 'answer' in result ? say(result.answer) : answer('setting_saved', { changes: changesText(result.saved) })
+  }
   if (command?.name === 'sleep') return answer('already_idle')
   if (command?.name === 'notes') return answerNotes(botName, state, data, command.rest, io)
   if (command?.name === 'new' && !command.rest) {
@@ -3304,7 +3619,7 @@ const WAKE_PENDING_MS = 30 * 60 * 1000  // Past this, a DM no longer counts as u
 export interface MonitorIO {
   listScreenIds: () => string[] | null
   captureScreen: (sessionId: string) => string | null | Promise<string | null>
-  notify: (message: string, viaBot: BotConfig) => Promise<void>
+  notify: (message: string, viaBot: BotConfig, replyTo?: CommandRef) => Promise<void>
   connect: (botName: string, state: BotState) => Promise<void>
   isRegistered: (botName: string, state: BotState) => boolean  // False once removed from bots.json
   claudeDir?: string  // Where the saved conversations are (tests)
@@ -3525,6 +3840,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
   const failedAt = during('failure.json')
   const failure = failedAt === undefined ? undefined : readFailure(join(runDir, 'failure.json'), failedAt)
   const turnEndedAt = during('turn-ended')
+  const promptedAt = during('prompted')
   // Not at ready: a session can die with its notes not dealt with.
   if (state.status === 'active' && state.noteLaunch && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
     deleteDeliveredNotes(botName, state)
@@ -3581,6 +3897,7 @@ function gatherTick(botName: string, state: BotState, sighting: ScreenSighting |
     idleTimeoutMinutes: Number(state.config.idle_timeout_minutes) || 0,
     turnEndedAt,
     stoppedAt,
+    promptedAt,
     transcriptMtime: pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined,
     sleepRequested: during('sleep') !== undefined,
     // Any `new` file counts, whatever its age: a request is never lost.
@@ -3634,6 +3951,9 @@ async function reclaimBot(
   // A note wake is never reported as a lost DM.
   if (notify === 'wake_lost' && (lostNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) notify = undefined
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
+  // Before the reset below forgets the one, and another launch removes the other.
+  const owed = state.pendingCommand
+  const unread = takeCommandRequest(botName, io.ownerId?.())
   const honoured = honourRequests(botName, state.config, ended, io.claudeDir)
   // The configuration may have changed during the session: an idle bot is always settled.
   const settled = settleProject(botName, state.config)
@@ -3651,6 +3971,12 @@ async function reclaimBot(
   // Said once the bot is back: the next message is the first of a new conversation, or of another project.
   announceHonoured(botName, state, honoured, io)
   if (settled.removed) notifyBot(botName, state, 'project_removed', io, { urgent: true, vars: { project: settled.removed } })
+  if (owed) {
+    const moved = honoured.reset || honoured.continued?.ok || honoured.switched?.ok || settled.removed
+    const vars = { label: state.config.label, changes: changesText(owed.saved), where: moved ? '' : ' in the same conversation' }
+    answerCommand(botName, state, io, owed, renderMessage('setting_applied', vars))
+  }
+  if (unread) handleCommandRequest(botName, state, io, unread, false)
 
   // Bounded retry: if reclaim keeps firing without ever transitioning to a
   // healthy 'idle' (login succeeded) or 'active' (session retook the lock),
@@ -3731,6 +4057,12 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     const looking = (state.status === 'idle' && !input.sessionActive) || (state.status === 'active' && input.sessionActive)
     const noteWake = looking ? noteWakeNow(botName, state, io) : undefined
     input.noteDue = state.status === 'active' && !!noteWake
+    const awake = state.status === 'active' && input.sessionActive
+    const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined
+    // /status says what the session was doing before the command's own turn.
+    if (request) handleCommandRequest(botName, state, io, request, true)
+    else if (awake) state.activity = activityOf(input)
+    input.settingsAt = state.pendingCommand?.at
     const { transition, kill, notify } = decideTick(input)
     // Asleep. Nothing has waited since the bot was seen idle.
     if (noteWake && state.status === 'idle' && !transition) return await wakeForNotes(botName, state, io, noteWake)
@@ -3752,6 +4084,11 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     } else if (transition === 'respawn-fresh') {
       await respawnFresh(botName, state, io)
     } else {
+      const owed = state.pendingCommand
+      if (awake && owed && !kill && settingHasToWait(input, owed.at)) {
+        state.pendingCommand = undefined
+        answerCommand(botName, state, io, owed, renderMessage('setting_later', { label: state.config.label, changes: changesText(owed.saved) }))
+      }
       const failed = notify?.startsWith('failure_') ? input.failure : undefined
       const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at
       // The last look before ending a session: is the lock's PID still it?
@@ -3795,7 +4132,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || kill === 'settings' || notify) state.pendingWake = undefined
         if (kill === 'new') state.newPending = true
         if (kill === 'continue') state.continuePending = true
         state.screenMisses = 0

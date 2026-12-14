@@ -76,6 +76,7 @@ function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; cu
     `If the user sends the command '/continue', written with its slash, with or without more text: reply with one short line saying that their next message picks up the most recently used other conversation in this folder (if they added text, ask them to send it again then), then run exactly: touch '${sentinelDir}/run/${BOT}/continue'`,
     'If the user asks in words to pick up or join a different conversation, such as one they have open in a terminal: tell them to send /continue. Do not run any command for that.',
     "The word 'continue' without the slash is never that command: 'continue', 'go on', 'keep going' or 'continue with the deploy' mean carry on with what you were doing, and nothing else.",
+    'If the user asks in words to change the model or the effort: tell them to send /model <name> or /effort <level>. Do not edit any file for that.',
     ...(projects ? [
       `Projects: ${projects.names.join(', ')}. This session works in: ${projects.current}.`,
       ...projects.names.map(name =>
@@ -4692,6 +4693,79 @@ describe('note.sh', () => {
   })
 })
 
+// ── bot-hook.sh: the sentinel's own commands ────────────────────────────────
+
+describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
+  const CHAT = '111222333444555666'
+  const MSG = '999888777666555001'
+  const OWNER = '100000000000000001'
+  const tag = (ids: Record<string, string> = {}, source = 'plugin:discord:discord') => {
+    const { chat_id = CHAT, message_id = MSG, user_id = OWNER } = ids
+    return `<channel source="${source}" chat_id="${chat_id}" message_id="${message_id}" user="tester" user_id="${user_id}" ts="2026-12-03T18:08:52.534Z">`
+  }
+  const wrapped = (text: string, first = tag()) => `${first}\n${text}\n</channel>`
+  const commandFile = () => join(runDir(), 'command.json')
+  const BLOCK = '[discord-sentinel] This one message is a command the sentinel handles itself, and it answers the owner: do not reply to it and run no tool for it. It changes nothing else. If you were in the middle of other work when it arrived, carry on and finish that work, with the Discord replies it needs. If not, end your turn now.\n'
+
+  // A curl that only records: reply_context must not be reached for a command.
+  function runPrompt(prompt: string, path?: string) {
+    const fakeBin = join(outer, 'fake-bin')
+    mkdirSync(fakeBin, { recursive: true })
+    writeFileSync(join(fakeBin, 'curl'), '#!/bin/bash\necho called >>"$FAKE_CURL_LOG"\n', { mode: 0o755 })
+    const curlLog = join(outer, 'curl')
+    rmSync(curlLog, { force: true })
+    const r = runHook(['prompt', BOT], { hook_event_name: 'UserPromptSubmit', prompt }, {
+      path: path ?? `${fakeBin}:${process.env.PATH ?? ''}`,
+      env: { SENTINEL_DISCORD_API: 'http://127.0.0.1:1/api/v10', DISCORD_BOT_TOKEN: 'test-reply-token', FAKE_CURL_LOG: curlLog },
+    })
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    return { stdout: r.stdout, curl: existsSync(curlLog) }
+  }
+  const request = () => JSON.parse(readFileSync(commandFile(), 'utf8'))
+
+  test('records the command for the daemon and tells the model to leave it', () => {
+    const before = Date.now()
+    expect(runPrompt(wrapped('/model Opus[1m]'))).toEqual({ stdout: BLOCK, curl: false })
+    const { at, ...rest } = request()
+    expect(rest).toEqual({ chat_id: CHAT, message_id: MSG, user_id: OWNER, text: '/model Opus[1m]' })
+    expect(Math.abs(Date.parse(at) - before)).toBeLessThan(10_000)
+    expect(mode(commandFile())).toBe(0o600)
+    expect(readdirSync(runDir())).toEqual(['command.json'])
+    expect(hookLog()).toContain(`hook=prompt bot=${BOT} command=recorded`)
+  })
+
+  test('takes each command in any case, with whatever follows it', () => {
+    for (const text of ['/status', '  /EFFORT max', '/Model', '/effort\nhigh', '/status $(touch pwned) "q" \\n %s']) {
+      expect(runPrompt(wrapped(text)).stdout).toBe(BLOCK)
+      expect(request().text).toBe(text)
+    }
+    expect(readdirSync(dir).sort()).toEqual(['bot-hook.sh', 'logs', 'run'])
+  })
+
+  test('keeps the first 2000 characters', () => {
+    runPrompt(wrapped('/model ' + 'é'.repeat(3000)))
+    expect([...request().text]).toHaveLength(2000)
+  })
+
+  test('leaves every other message alone', () => {
+    for (const prompt of [
+      wrapped('/modelx opus'), wrapped('/sleep'), wrapped('please /status'), wrapped('hello\n/status'), '/status',
+      wrapped('/status', tag({}, 'plugin:other:other')),
+      wrapped('/status', tag({ user_id: '42' })), wrapped('/status', tag({ chat_id: '12' })), wrapped('/status', tag({ message_id: 'x' })),
+      // Another message queued behind it must not be dropped with it.
+      `${wrapped('/status')}\n${wrapped('and this')}`,
+    ]) {
+      expect(runPrompt(prompt).stdout).not.toContain('sentinel handles')
+      expect(existsSync(commandFile())).toBe(false)
+    }
+  })
+
+  test('does nothing without jq', () => {
+    expect(runPrompt(wrapped('/status'), pathWithoutJq()).stdout).toBe('')
+    expect(existsSync(runDir())).toBe(false)
+  })
+})
+
 // ── bot-hook.sh: a helper's hooks are not the bot's ─────────────────────────
 
 describe('v24 bot-hook.sh helpers', () => {
@@ -4804,5 +4878,14 @@ describe('v24 bot-hook.sh helpers', () => {
     taken({ path: bin })
     // A chain longer than the walk goes.
     taken({ script: `f() { if [ "$1" -gt 0 ]; then ( f $(($1 - 1)); true ); else "$HOOK" session-start ${BOT}; true; fi; }; f 35` })
+  })
+
+  test('a prompt of the bot ends its idle state, whatever the prompt is', () => {
+    writeFileSync(join(runDir(), 'turn-ended'), '')
+    for (const prompt of ['typed text', '<channel source="plugin:other:other">\nx\n</channel>']) {
+      writeFileSync(join(runDir(), 'stopped-at'), '')
+      under('prompt', { before: 'echo $$ >"$LOCK"', input: { prompt } })
+      expect(readdirSync(runDir()).sort()).toEqual(['prompted', 'turn-ended', 'wake.txt'])
+    }
   })
 })

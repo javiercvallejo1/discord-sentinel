@@ -160,7 +160,7 @@ Run these inside Claude Code.
 
 ## Commands you can send a bot
 
-`/sleep`, `/new`, `/continue`, `/project` and `/notes` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status` and `/help` are different from the commands above: send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
@@ -171,10 +171,16 @@ Run these inside Claude Code.
 | `/continue some text` | The bot says that your next message picks up the other conversation and asks you to send the text again. The session ends, or stays if there is no other conversation, as for `/continue`. | Switches conversation, then wakes the bot with `some text`, like any other wake. If it cannot switch, you are told and the bot is not woken. Sent within 15 seconds of the previous wake, it is answered with a request to resend, and nothing is changed. |
 | `/notes` | The bot replies with its pending notes. The session goes on. | The bot lists its pending notes. No session starts. |
 | `/notes clear` | The bot cancels all its pending notes and confirms. The session goes on. | Cancels all pending notes and says how many. No session starts. |
+| `/model`, `/effort` | The daemon says what the bot uses and which values it takes. The session goes on. | The same. No session starts. |
+| `/model sonnet`, `/effort high` | The daemon saves the value in `bots.json` at once. When the turn is over and nothing is pending, it ends the session and tells you; your next message uses the value in the same conversation. With background work pending, or no idle moment in 10 minutes, it tells you that the value applies when the session next starts. | Saves the value and tells you. No session starts. |
+| `/status` | The daemon answers with what the bot is doing, its project, model and effort, context size, last compaction and pending notes. The session goes on. | The same, for a sleeping bot. No session starts. |
+| `/help` | The daemon lists the commands a bot takes (`/project` only for a bot with projects). The session goes on. | The same list. No session starts. |
 
 A sleeping bot answers any other text after `/notes` with the list too, without waking. See [Notes and follow-ups](#notes-and-follow-ups).
 
 `/continue` picks the most recently used conversation in the folder of the bot's current project, other than the one the bot has now. That can be one you had in a terminal there, or one of another bot that shares the folder. Sent right after `/new`, it goes back to the most recent conversation there. The age limit of `new_conversation_after_hours` does not apply to the wake that picks up the chosen conversation. Only the command with its slash does this: the plain word, as in "continue" or "continue with the deploy", is an ordinary message, and the bot carries on with what it was doing.
+
+`/model`, `/effort`, `/status` and `/help` are answered by the sentinel itself, not by the model. A model is `fable`, `opus`, `sonnet`, `haiku` or `opusplan` (each but `opusplan` also with `[1m]`), or a full `claude-…` id; an effort level is `low`, `medium`, `high`, `xhigh` or `max`; `default` removes the bot's setting. For an awake bot this needs `jq`: without it the message reaches the model like any other. `/status` leaves out what is not known.
 
 `/project` is for bots with [several projects](#one-bot-several-projects); `/projects` works the same.
 

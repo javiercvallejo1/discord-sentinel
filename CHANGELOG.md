@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.4.1] - 2026-12-14
+
+Updating from 2.4.0 needs nothing in `bots.json`: `/update`. It applies at once, also to sessions already running.
+
+### Added
+
+- **`/model` and `/effort`**, sent to a bot, show or change what it runs on: `/model sonnet`, `/effort high`, or `default` to go back to Claude Code's own setting. The value is saved in `bots.json`. A sleeping bot stays asleep and uses it from its next message; an awake one finishes what it is doing, ends the session and tells you, and your next message continues the same conversation with the new value.
+- **`/status`**, sent to a bot, says what it is doing, its project, model and effort, the size of its context, its last compaction and its pending notes. It does not wake the bot.
+- **`/help`**, sent to a bot, lists the commands it takes. It does not wake the bot.
+
+The sentinel answers these itself, so they cost no tokens on a sleeping bot and work only for the owner.
+
+### Fixed
+
+- A message that has started a turn now ends the bot's idle state at once, so a due note or the idle timeout no longer ends the session under it.
+
 ## [2.4.0] - 2026-12-14
 
 Updating from 2.3 needs nothing in `bots.json`: `/update`. It applies at once, also to sessions already running.

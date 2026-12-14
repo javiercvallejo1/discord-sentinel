@@ -214,7 +214,7 @@ Each line of the earlier message is quoted with `> `, so that nothing inside it 
 - A message without text shows as `> (no text)`, and text longer than 4000 characters is cut there.
 - If the message was deleted, the bot is told that you replied to an earlier message that is no longer available.
 
-For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`. This applies from a bot's next session: one already running when the daemon updates keeps its old settings until it ends.
+For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`. This applies from a bot's next session: one already running when the daemon updates keeps its old settings until it ends. A session started before 2.3.0 also has no hook for `/model`, `/effort`, `/status`, `/help` or a typed note: none reach it while it is awake (a due note restarts it once it is idle). `/sleep` and then a new message fix that, and the conversation is kept.
 
 ## Notes and follow-ups
 

@@ -636,6 +636,15 @@ has_screen() {
     awk -v want=".$1" 'index($1, ".") && substr($1, index($1, ".")) == want { found = 1 } END { exit !found }'
 }
 
+# A session keeps the hooks it was started with, from the settings file of its
+# launch. There is no prompt hook before 2.3.0.
+check_prompt_hook() {
+  local bot="$1"
+  jq -e '.hooks.UserPromptSubmit | any(.[].hooks[]; .command | contains("bot-hook.sh"))' \
+    "${SENTINEL_DIR}/run/${bot}/settings.json" >/dev/null 2>&1 && return
+  report WARN hooks "${bot}: its running session is from before 2.3.0, so /model, /effort, /status, /help and notes do not reach it while it is awake; send /sleep and then a new message: the conversation is kept"
+}
+
 check_lock() {
   local bot="$1" pid screen_up=false
   # `screen -ls` exits non-zero in normal cases, so judge it by what it prints.
@@ -651,6 +660,7 @@ check_lock() {
 
   if [ -n "$pid" ] && [ "$screen_up" = "true" ]; then
     report PASS lock "${bot}: session running (PID ${pid})"
+    check_prompt_hook "$bot"
   elif [ -n "$pid" ]; then
     report FAIL lock "${bot}: the lock holds live PID ${pid} but there is no screen claude-${bot}; if no session is running, delete locks/${bot}.lock"
   elif [ "$screen_up" = "true" ]; then

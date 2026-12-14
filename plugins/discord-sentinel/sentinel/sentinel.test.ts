@@ -8290,6 +8290,12 @@ describe('v242 the typed line on the screen', () => {
     expect(await typing({ before: quoted, after })).toEqual({ result: 'sent', sent: [NOTE_LINE, '\r'] })
   })
 
+  test('v242c conversation text with "to answer" above the input box does not hold it back', async () => {
+    const before = `⏺ I was not able to answer that yet.\n${empty}`
+    const after = before.replace('Try "fix the tests"', NOTE_LINE)
+    expect(await typing({ before, after })).toEqual({ result: 'sent', sent: [NOTE_LINE, '\r'] })
+  })
+
   test('types nothing into an attached screen, an unreadable one, or a known prompt', async () => {
     for (const opts of [{ flags: 'Attached' }, { flags: 'Multi, attached' }, { before: null },
       { before: "You've hit your limit\n /rate-limit-options" }]) {

@@ -595,7 +595,7 @@ export function dialogOpen(capture: string): boolean {
 }
 
 // Some lines up: what typing into a dialog opens goes below the dialog's footer.
-const dialogUnderTyping = (capture: string) => footHolds(capture, 8, /esc to cancel|to answer/i)
+const dialogUnderTyping = (capture: string) => footHolds(capture, 8, /esc to cancel|clear your message to answer/i)
 
 function footHolds(capture: string, lines: number, words: RegExp): boolean {
   return stripAnsi(capture).split('\n').filter(l => l.trim()).slice(-lines).some(l => words.test(l))
@@ -1753,7 +1753,6 @@ function noteGate(starts: number[], now: number, retryAt = 0): 'open' | 'too-soo
   return now < retryAt || within(NOTE_WAKE_SPACING_MS) ? 'too-soon' : 'open'
 }
 
-/** A turn of the session that received them ended cleanly: they are done with. */
 /**
  * A repeating note is done with, delivered or given up: move it to its next time, in
  * one step, keeping the rest. Returns it, or nothing when it does not repeat (or is
@@ -1782,6 +1781,7 @@ function rearmNote(botName: string, state: BotState, id: string): Note | undefin
   return { ...note, due }
 }
 
+/** A turn of the session that received them ended cleanly: they are done with. */
 function deleteDeliveredNotes(botName: string, state: BotState) {
   for (const { id } of state.noteLaunch?.notes ?? []) {
     state.noteAttempts?.delete(id)

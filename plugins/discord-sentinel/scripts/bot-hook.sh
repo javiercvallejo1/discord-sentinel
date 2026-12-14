@@ -222,6 +222,7 @@ If the user asks in words for a new conversation: tell them to send /new. Do not
 If the user sends the command '/continue', written with its slash, with or without more text: reply with one short line saying that their next message picks up the most recently used other conversation in this folder (if they added text, ask them to send it again then), then run exactly: touch $(shell_quote "${RUN_DIR}/continue")
 If the user asks in words to pick up or join a different conversation, such as one they have open in a terminal: tell them to send /continue. Do not run any command for that.
 The word 'continue' without the slash is never that command: 'continue', 'go on', 'keep going' or 'continue with the deploy' mean carry on with what you were doing, and nothing else.
+If the user asks in words to change the model or the effort: tell them to send /model <name> or /effort <level>. Do not edit any file for that.
 INSTRUCTIONS
   project_instructions
   cat <<INSTRUCTIONS

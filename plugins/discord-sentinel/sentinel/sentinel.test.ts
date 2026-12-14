@@ -350,6 +350,20 @@ const putNote = (dir: string, note: object & { id: string }, name = `${note.id}.
   writeFileSync(join(dir, 'notes', name), JSON.stringify(note), { mode: 0o600 })
 }
 
+/**
+ * Run the real hook as the bot would: with the process named in its lock above
+ * it. The test process stands in for the session meanwhile, so never tick inside.
+ */
+function asSessionHook<T>(lockPath: string, run: () => T): T {
+  const session = readFileSync(lockPath, 'utf8')
+  writeFileSync(lockPath, `${process.pid}\n`)
+  try {
+    return run()
+  } finally {
+    writeFileSync(lockPath, session)
+  }
+}
+
 const TRANSCRIPT_SESSION = '00000000-0000-4000-8000-000000000001'
 /** A conversation record as a turn writes it: it says when. */
 const turnRecord = (at: number, extra: object = {}) => JSON.stringify({
@@ -3780,7 +3794,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     const state = launched()
     const settings = buildBotSettings({ sentinelDir, botName: name, approval: false })
     const command = (settings.hooks.Stop as any[])[0].hooks[0].command
-    expect(spawnSync('bash', ['-c', command], { input: '{"background_tasks":[{}]}' }).status).toBe(0)
+    expect(asSessionHook(lock(), () => spawnSync('bash', ['-c', command], { input: '{"background_tasks":[{}]}' })).status).toBe(0)
     await ticks(state)
     expect(existsSync(join(run(), 'stopped-at'))).toBe(false)
     expect(state.pendingWake).toBeUndefined()
@@ -3798,7 +3812,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       liveSession()
       const state = launched()
       state.notifiedAt = { failure_rate_limit: Date.now() - ago }
-      expect(spawnSync('bash', ['-c', command], { input: '{}' }).status).toBe(0)
+      expect(asSessionHook(lock(), () => spawnSync('bash', ['-c', command], { input: '{}' })).status).toBe(0)
       await ticks(state, 2)
       expect(sent).toEqual([notice])
       expect(state.pendingWake).toBeUndefined()
@@ -4004,7 +4018,7 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
       copyFileSync(join(import.meta.dir, '..', 'scripts', 'bot-hook.sh'), join(sentinelDir, 'bot-hook.sh'))
       const hooks = buildBotSettings({ sentinelDir, botName: name, approval: false }).hooks as any
       const stopFailure = hooks.StopFailure.find((e: any) => e.matcher === 'rate_limit').hooks[0].command
-      const hook = (command: string) => expect(spawnSync('bash', ['-c', command], { input: '{}' }).status).toBe(0)
+      const hook = (command: string) => expect(asSessionHook(lock(), () => spawnSync('bash', ['-c', command], { input: '{}' })).status).toBe(0)
       const time = (file: string) => statSync(join(run(), file)).mtimeMs
 
       liveSession()

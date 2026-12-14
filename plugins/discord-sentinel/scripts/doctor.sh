@@ -874,14 +874,16 @@ read_note() {
   jq -ces --arg id "${name%.json}" "$(note_jq_defs)"'
     def time: type == "number" and . == floor and . >= 0 and . <= 253402300799999;
     select(length == 1) | .[0]
-    | select(type == "object" and keys == ["created", "due", "from", "id", "origin", "text"])
+    | select(type == "object" and ((keys - ["every"]) == ["created", "due", "from", "id", "origin", "text"]))
+    | select((has("every") | not) or ((.every | type) == "string"
+        and (.every | test("\\A(day|weekday) ([01][0-9]|2[0-3]):[0-5][0-9]\\z"))))
     | select(.id == $id and (.due | time) and (.created | time)
         and (.from == "bot" or .from == "local")
         and (.origin | type) == "string" and (.text | type) == "string")
     | .text |= clean
     | select((.text | length) >= 1 and (.text | length) <= 2000)
     | if .origin | test("\\A[A-Za-z0-9._ -]{0,40}\\z") then . else .origin = "" end
-    | {id, due, created, from, origin, text}
+    | {id, due, created, from, origin, text} + (if has("every") then {every} else {} end)
   ' "$file" 2>/dev/null
 }
 

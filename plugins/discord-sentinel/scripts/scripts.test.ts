@@ -6,7 +6,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 // What the hook writes has to be what the daemon reads back.
-import { readSessionPin, sameFolder } from '../sentinel/sentinel.ts'
+import { readNotes, readSessionPin, sameFolder } from '../sentinel/sentinel.ts'
 
 const BOT = 'test-agent'
 const SESSION_ID = '0d0dc3f5-cf26-4e5d-8c47-7830a3f792c9'
@@ -95,7 +95,7 @@ function sessionInstructions(sentinelDir = dir, projects?: { names: string[]; cu
 function noteInstructions(sentinelDir: string, bot = BOT): string[] {
   const note = `'${sentinelDir}/note' '${bot}'`
   return [
-    `You can come back to something later on your own. To be woken with a note at a later time, run exactly: ${note} '<when>' --from-bot '<what to do then>' with <when> as +30m, +2h or +1d counted from now, or a time of day such as 15:00 only when the user named a clock time. The command answers with the time it understood: check it. The note wakes you even if this session has ended by then. Write it so that it makes sense on its own: by then you may be in another conversation or project. Do this when the user asks to be reminded or told later, or when you said you would check back, and say in your reply that you set it and for when. Do not set one just to stay active.`,
+    `You can come back to something later on your own. To be woken with a note at a later time, run exactly: ${note} '<when>' --from-bot '<what to do then>' with <when> as +30m, +2h or +1d counted from now, or a time of day such as 15:00 only when the user named a clock time. The command answers with the time it understood: check it. The note wakes you even if this session has ended by then. Write it so that it makes sense on its own: by then you may be in another conversation or project. Do this when the user asks to be reminded or told later, or when you said you would check back, and say in your reply that you set it and for when. Do not set one just to stay active. For something regular, do not set it again each time: run once, exactly: ${note} '<HH:MM>' --from-bot --every day '<what to do then>' (or --every weekday, for Monday to Friday). It then comes back by itself, /notes shows it, and it is cancelled like any note.`,
     `If the user sends '/notes': run exactly: ${note} --list and reply with what it prints. If the user sends '/notes clear': run exactly: ${note} --cancel all and confirm.`,
     'Other Claude Code sessions of the same owner may be running on this computer. If you have the ListAgents and SendMessage tools, use them when the user asks about their sessions, asks you to pass something on, or asks you to keep several of them working toward one goal.',
     "ListAgents shows each session's name and whether it is busy or idle, and the name you are listed under yourself. SendMessage with a session's name reaches it; add notify_when_idle to hear when it finishes.",
@@ -1842,6 +1842,23 @@ describe('discord-approve.sh', () => {
         expect(r.code).toBe(0)
         expect(r.calls).toEqual([])
       })
+    }
+
+    test('v242b a repeating note in the documented form passes', () => {
+      for (const every of ['day', 'weekday']) {
+        const r = runApprove(bash(`${note()} '08:00' --from-bot --every ${every} 'force'`), asBot)
+        expect([r.code, r.calls]).toEqual([0, []])
+      }
+    })
+
+    for (const rest of [
+      `'+30m' --from-bot --every day 'force'`, `'now' --from-bot --every day 'force'`,
+      `'08:00' --from-bot --every month 'force'`, `'08:00' --from-bot --every day; rm -rf x 'force'`,
+      `'08:00' --from-bot --every 'force'`,
+    ]) {
+      test(`v242b asks about ${rest}`, () => {
+        expect(runApprove(bash(`${note()} ${rest}`), asBot).calls).not.toEqual([])
+      }, 15_000)
     }
 
     for (const [name, command] of [
@@ -4677,6 +4694,69 @@ describe('note.sh', () => {
       expect(files()).toEqual([`${ID(1)}.json`])
     })
   }
+
+  describe('v242b repeating notes', () => {
+    const add = (args: string[], now = '2027-01-01T08:00:00Z', TZ = 'UTC') =>
+      note([NOTE_BOT, ...args], { env: { TZ, SENTINEL_NOTE_TEST_NOW_MS: String(Date.parse(now)) } })
+    const iso = () => new Date(only().due).toISOString().slice(0, 16)
+
+    // 2027-01-01 is a Friday.
+    for (const [name, args, now, due] of [
+      ['daily, the time just reached', ['08:00', '--from-bot', '--every', 'day', 'x'], undefined, '2027-01-02T08:00'],
+      ['weekdays, over a weekend', ['08:00', '--every', 'weekday', '--from-bot', 'x'], undefined, '2027-01-04T08:00'],
+      ['one digit, later today', ['9:00', '--origin', 'a', '--every', 'day', 'x'], undefined, '2027-01-01T09:00'],
+    ] as const) {
+      test(name, () => {
+        const r = add([...args], now)
+        expect(r.code).toBe(0)
+        expect(iso()).toBe(due)
+        const every = args.includes('weekday') ? 'weekday' : 'day'
+        expect(only().every).toBe(`${every} ${args[0].padStart(5, '0')}`)
+        expect(r.stdout).toContain(`, then every ${every}.`)
+        expect(add(['--list']).stdout).toContain(`, every ${every}  `)
+      })
+    }
+
+    test('a weekday note across the autumn change', () => {
+      expect(add(['08:00', '--every', 'weekday', 'x'], '2027-11-05T13:00:00Z', 'America/New_York').code).toBe(0)
+      expect(iso()).toBe('2027-11-08T13:00')
+    })
+
+    for (const args of [
+      ['now', '--every', 'day', 'x'], ['+1h', '--every', 'day', 'x'], ['08:00', '--every', 'week', 'x'],
+      ['08:00', '--every'], ['08:00', '--every', 'day', '--every', 'day', 'x'],
+    ]) {
+      test(`refuses ${args.join(' ')}`, () => {
+        refused(add(args), 2)
+        expect(files()).toEqual([])
+      })
+    }
+
+    test('it counts once, and is cancelled like any note', () => {
+      add(['08:00', '--every', 'day', 'x'])
+      expect(add(['--cancel', only().id]).stdout).toBe(`Cancelled 1 note(s) for ${NOTE_BOT}.\n`)
+      expect(files()).toEqual([])
+    })
+
+    test('the daemon, note and doctor take and refuse the same files', () => {
+      const good = [{}, { every: 'day 08:00' }, { every: 'weekday 23:59' }, { every: 'day 00:00' }]
+      const bad = [
+        { every: null }, { every: '' }, { every: 8 }, { every: 'day' }, { every: 'day 8:00' }, { every: 'day 24:00' },
+        { every: 'day 08:60' }, { every: 'Day 08:00' }, { every: 'month 08:00' }, { every: 'day 08:00 ' },
+        { every: 'day 08:00\n' }, { every: 'day 08:00', extra: 1 }, { evry: 'day 08:00' },
+      ]
+      const samples = [...good, ...bad]
+      samples.forEach((extra, i) => place(ID(i), extra))
+      const wanted = good.map((_, i) => ID(i))
+      expect(readNotes(NOTE_BOT, target).notes.map(n => n.id).sort()).toEqual(wanted)
+      expect(add(['--list']).stdout.trim().split('\n').map(l => l.split(' ')[0]).sort()).toEqual(wanted)
+      const reader = (script: string) =>
+        ['note_jq_defs', 'read_note'].map(fn =>
+          readFileSync(join(import.meta.dir, script), 'utf8').match(new RegExp(`^ *${fn}\\(\\) \\{\\n[\\s\\S]*?^\\}$`, 'm'))![0]).join('\n')
+      const doctor = Bun.spawnSync(['bash', '-c', `${reader('doctor.sh')}\nfor f in "$1"/*.json; do read_note "$f" >/dev/null && basename "$f" .json; done; true`, '_', notesDir()])
+      expect(doctor.stdout.toString().trim().split('\n').sort()).toEqual(wanted)
+    })
+  })
 
   test('the manifest deploys it as note, executable, last', () => {
     const lines = readFileSync(join(import.meta.dir, '..', 'sentinel', 'runtime-files.txt'), 'utf8').trimEnd().split('\n')

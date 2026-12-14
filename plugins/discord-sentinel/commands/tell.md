@@ -6,7 +6,7 @@ argument-hint: "<bot> <text>"
 
 # Tell a Bot
 
-Leave a note for a bot. It is due now: a sleeping bot wakes up for it and tells the owner in Discord, and an awake bot gets it once it has been idle for a minute.
+Leave a note for a bot. It is due now: a sleeping bot wakes up for it and tells the owner in Discord, and an awake bot gets it in its running session.
 
 The arguments are: $ARGUMENTS
 

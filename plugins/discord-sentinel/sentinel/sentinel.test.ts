@@ -7817,6 +7817,8 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
   /** The prompt hook, run by the bot's session. */
   const fromBot = (hook: string, text: string) => asSessionHook(lock(), () => spawnSync('bash', [hook, 'prompt', name], {
     input: JSON.stringify({ prompt: `<channel source="plugin:discord:discord" chat_id="${CHAT}" message_id="${MSG}" user="o" user_id="${OWNER}" ts="t">\n${text}\n</channel>` }),
+    // Never the environment this runs in: a bot's token there would send a request.
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.SENTINEL_DIR!, SENTINEL_DISCORD_API: 'http://127.0.0.1:1/api/v10' },
   }).stdout.toString())
   /** A message that starts a turn, through the real hook; `record`: seconds ago the transcript got it. */
   const followUp = (record: number) => {

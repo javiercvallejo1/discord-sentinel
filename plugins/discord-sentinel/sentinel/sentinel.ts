@@ -586,6 +586,21 @@ export function noteLineTyped(before: string, after: string, line: string): bool
   return /^.{0,2}[ \u00a0\ufffd]$/u.test(last.slice(0, at)) && /^[ \u00a0]*$/.test(last.slice(at + line.length))
 }
 
+/**
+ * A dialog waits for an answer: its footer is at the foot of the screen. Typing
+ * would choose in it, so this is asked before anything is typed.
+ */
+export function dialogOpen(capture: string): boolean {
+  return footHolds(capture, 4, /esc to cancel/i)
+}
+
+// Some lines up: what typing into a dialog opens goes below the dialog's footer.
+const dialogUnderTyping = (capture: string) => footHolds(capture, 8, /esc to cancel|to answer/i)
+
+function footHolds(capture: string, lines: number, words: RegExp): boolean {
+  return stripAnsi(capture).split('\n').filter(l => l.trim()).slice(-lines).some(l => words.test(l))
+}
+
 export interface TypeIO {
   list: () => string  // The raw output of `screen -ls`
   capture: (screenId: string) => Promise<string | null>
@@ -618,11 +633,11 @@ export async function typeLine(screenId: string, line: string, io: TypeIO = scre
     const entry = io.list().split('\n').find(l => l.trim().split(/\s+/)[0] === screenId)
     if (!entry || !/\((?:Multi, )?detached\)/i.test(entry)) return 'not-now'
     const before = await io.capture(screenId)
-    if (before === null || classifyScreen(before)) return 'not-now'
+    if (before === null || classifyScreen(before) || dialogOpen(before)) return 'not-now'
     io.stuff(screenId, line)
     await io.settle()
     const after = await io.capture(screenId)
-    if (after === null || !noteLineTyped(before, after, line)) {
+    if (after === null || dialogUnderTyping(after) || !noteLineTyped(before, after, line)) {
       clear()
       return 'not-now'
     }

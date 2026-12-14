@@ -57,6 +57,7 @@ import {
   IDLE_COMMANDS,
   NOTE_LINE,
   noteLineTyped,
+  dialogOpen,
   nextRepeat,
   typeLine,
   parseSettingValue,
@@ -8261,6 +8262,32 @@ describe('v242 the typed line on the screen', () => {
       expect(await typing({ after })).toEqual({ result: 'not-now', sent: [NOTE_LINE, '\u0015'] })
     }
     expect(await typing({ fail: true })).toEqual({ result: 'not-now', sent: ['\u0015'] })
+  })
+
+  const permission = ' Do you want to proceed?\n ❯ 1. Yes\n   4. No\n tab to amend · ctrl+x r to report unwanted prompt · Esc to cancel\n'
+  const question = ' Which one?\n ❯ 1. Red\n   3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n'
+  // Typing opens a message box under a permission dialog: the line is there, and Enter would send it.
+  const boxUnder = `${permission}  Send or clear your message to answer · ctrl+s to stash\no\u00a0${NOTE_LINE}\n`
+  const quoted = `⏺ press esc to cancel, and reply to answer\n⏺ one\n⏺ two\n⏺ three\n⏺ four\n⏺ five\n${empty}`
+
+  test('v242c types nothing while a dialog is open', async () => {
+    for (const before of [permission, question, `${permission}\n\n  \n`]) {
+      expect(dialogOpen(before)).toBe(true)
+      expect(await typing({ before })).toEqual({ result: 'not-now', sent: [] })
+    }
+  })
+
+  test('v242c no Enter when the screen turns out to hold a dialog', async () => {
+    expect(noteLineTyped(permission, boxUnder, NOTE_LINE)).toBe(true)  // The line alone looks fine
+    for (const after of [boxUnder, `Send or clear your message to answer\no\u00a0${NOTE_LINE}\n`, `  esc to cancel\no\u00a0${NOTE_LINE}\n`]) {
+      expect(await typing({ after })).toEqual({ result: 'not-now', sent: [NOTE_LINE, '\u0015'] })
+    }
+  })
+
+  test('v242c the words further up in the conversation do not hold it back', async () => {
+    const after = quoted.replace('Try "fix the tests"', NOTE_LINE)
+    expect(dialogOpen(quoted)).toBe(false)
+    expect(await typing({ before: quoted, after })).toEqual({ result: 'sent', sent: [NOTE_LINE, '\r'] })
   })
 
   test('types nothing into an attached screen, an unreadable one, or a known prompt', async () => {

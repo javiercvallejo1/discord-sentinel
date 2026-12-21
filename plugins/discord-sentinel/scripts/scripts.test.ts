@@ -2439,6 +2439,30 @@ describe('doctor.sh', () => {
       })
     }
 
+    const settings = (content: string) => put(inTarget('run/test-one/settings.json'), content)
+    const promptHook = JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ command: "'/s/bot-hook.sh' prompt 'test-one'" }] }] } })
+    const oldSession = (r: ReturnType<typeof doctor>) => r.lines.filter(l => l.includes('from before 2.3.0'))
+    for (const [name, content, awake, warns] of [
+      ['awake with the prompt hook', promptHook, true, false],
+      ['awake without it', JSON.stringify({ hooks: { Stop: [] } }), true, true],
+      ['awake with no settings file', null, true, true],
+      ['awake with one that is not JSON', '{', true, true],
+      ['asleep without it', '{}', false, false],
+    ] as const) {
+      test(`v243 a bot ${name} ${warns ? 'is warned about' : 'says nothing'}`, () => {
+        if (awake) put(inTarget('locks/test-one.lock'), `${process.pid}\n`)
+        if (content !== null) settings(content)
+        screens(...(awake ? ['claude-test-one'] : []))
+        const r = doctor()
+        expect(oldSession(r)).toHaveLength(warns ? 1 : 0)
+        if (warns) {
+          expect(oldSession(r)[0]).toStartWith('WARN hooks — test-one: ')
+          for (const word of ['/model, /effort, /status, /help', 'notes', '/sleep', 'conversation']) expect(oldSession(r)[0]).toContain(word)
+        }
+        expect(r.code).toBe(0)
+      })
+    }
+
     test('a screen listing that fails only warns', () => {
       put(inTarget('locks/test-one.lock'), String(process.pid))
       fake('screen', 'exit 1')

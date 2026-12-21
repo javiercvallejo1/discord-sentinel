@@ -8378,13 +8378,37 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
     signal('ready', 3600)
     turnOver(600)
     putNote(run(), note())
+    // As the launch of this session wrote it.
+    launchedWith(buildBotSettings({ sentinelDir: process.env.SENTINEL_DIR!, botName: name, approval: false }))
   })
+  const launchedWith = (settings: unknown) =>
+    writeFileSync(join(run(), 'settings.json'), typeof settings === 'string' ? settings : JSON.stringify(settings))
   afterEach(() => {
     try { process.kill(pid, 'SIGKILL') } catch {}
     rmSync(lock(), { force: true })
     rmSync(run(), { recursive: true, force: true })
   })
   const running = () => existsSync(lock())
+
+  const hook = (command: string) => ({ hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command }] }] } })
+  for (const [what, settings] of [
+    ['without the prompt hook, as before 2.3.0', { hooks: { SessionStart: [{ hooks: [{ command: "'/x/bot-hook.sh' session-start 'a'" }] }] } }],
+    ['with another prompt hook only', hook('/x/remember.sh')],
+    ['that is missing', null],
+    ['that is not JSON', '{"hooks":'],
+    ['of another shape', { hooks: { UserPromptSubmit: 'bot-hook.sh' } }],
+  ] as const) {
+    test(`v243 types nothing with a settings file ${what}, and restarts the session only when idle`, async () => {
+      if (settings === null) rmSync(join(run(), 'settings.json'))
+      else launchedWith(settings)
+      busy()
+      await tick(2)
+      expect([typed.length, running(), existsSync(join(run(), 'note.txt'))]).toEqual([0, true, false])
+      turnOver(61)
+      await tick()
+      expect([typed.length, running()]).toEqual([0, false])
+    })
+  }
 
   test('types the fixed line into a working bot, once, with the note beside it and no notice', async () => {
     busy()

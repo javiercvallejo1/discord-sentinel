@@ -587,6 +587,20 @@ export function noteLineTyped(before: string, after: string, line: string): bool
 }
 
 /**
+ * Whether the session now running was started with the hook that answers a typed
+ * line: settings.json is written at launch only, and a session keeps the hooks it
+ * started with. There is no prompt hook before 2.3.0.
+ */
+function hasPromptHook(botName: string): boolean {
+  try {
+    const { hooks } = JSON.parse(readFileSync(join(runDirFor(botName), 'settings.json'), 'utf8'))
+    return hooks.UserPromptSubmit.some((entry: any) => entry.hooks.some((h: any) => String(h.command).includes('bot-hook.sh')))
+  } catch {
+    return false
+  }
+}
+
+/**
  * A dialog waits for an answer: its footer is at the foot of the screen. Typing
  * would choose in it, so this is asked before anything is typed.
  */
@@ -4300,7 +4314,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     const noteWake = looking && !state.typedNote ? noteWakeNow(botName, state, io) : undefined
     input.noteDue = state.status === 'active' && !!noteWake
     if (input.noteDue) {
-      const typable = !!io.typeLine && !noteWake!.notes.some(n => state.noteByKill?.has(n.id))
+      const typable = !!io.typeLine && hasPromptHook(botName) && !noteWake!.notes.some(n => state.noteByKill?.has(n.id))
       const blocked = state.noteTypeBlockedSince !== undefined && input.now - state.noteTypeBlockedSince >= NOTE_TYPE_BLOCKED_MS
       input.noteByTyping = typable && input.readyAt !== undefined && !blocked
       // One delivery at a time: noteLaunch holds the notes of one.

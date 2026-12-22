@@ -1561,10 +1561,14 @@ var NOTE_TYPE_RETRY_MS = 60000;
 var NOTE_TYPE_BLOCKED_MS = 10 * 60000;
 var NOTE_RECEIPT_MS = 60000;
 var SETTINGS_IDLE_MS = 5000;
+var GOAL_STALL_MS = 10 * 60000;
 var ACCOUNT_FAILURES = ["oauth_org_not_allowed", "account_on_hold"];
 var FATAL_FAILURES = ["authentication_failed", ...ACCOUNT_FAILURES];
 function lastTurnFailed(i) {
   return !!i.failure && (i.turnEndedAt === undefined || i.failure.at >= i.turnEndedAt);
+}
+function goalHolds(i) {
+  return !!i.goalActive && i.transcriptMtime !== undefined && i.now - i.transcriptMtime < GOAL_STALL_MS;
 }
 function stuckAtLimit(i) {
   const failed = lastTurnFailed(i);
@@ -1613,13 +1617,13 @@ function decideTick(i) {
     return FATAL_FAILURES.includes(i.failure.type) ? { notify, kill: "auth" } : { notify };
   }
   const { sessionStartedAt: started, stoppedAt } = i;
-  if (i.noteDue && !i.noteByTyping && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= NOTE_IDLE_GRACE_MS)
+  if (i.noteDue && !i.noteByTyping && !goalHolds(i) && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= NOTE_IDLE_GRACE_MS)
     return { kill: "note" };
-  if (i.settingsAt !== undefined && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= SETTINGS_IDLE_MS)
+  if (i.settingsAt !== undefined && !goalHolds(i) && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= SETTINGS_IDLE_MS)
     return { kill: "settings" };
   if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3600000)
     return { kill: "timeout" };
-  if (i.idleTimeoutMinutes > 0 && stoppedAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= i.idleTimeoutMinutes * 60000)
+  if (i.idleTimeoutMinutes > 0 && !goalHolds(i) && stoppedAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= i.idleTimeoutMinutes * 60000)
     return { kill: "idle" };
   if (i.noteDue && i.typeNote && i.readyAt !== undefined && !lastTurnFailed(i) && i.screen === null && i.settingsAt === undefined) {
     return { type: "note" };
@@ -2750,6 +2754,8 @@ function gatherTick(botName, state, sighting, claudeDir) {
     state.pendingWake = undefined;
   const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined;
   const turnOver = [stoppedAt, turnEndedAt].filter((at) => at !== undefined).sort((a, b) => a - b)[0];
+  const activityAt = pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined;
+  const resting = activityAt !== undefined && activityAt <= Math.max(stoppedAt ?? 0, turnEndedAt ?? 0) + IDLE_TRANSCRIPT_SLACK_MS;
   let screen = null;
   let transcriptStill = false;
   if (sighting && sessionActive && state.status === "active") {
@@ -2790,7 +2796,8 @@ function gatherTick(botName, state, sighting, claudeDir) {
     turnEndedAt,
     stoppedAt,
     promptedAt,
-    transcriptMtime: pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined,
+    transcriptMtime: activityAt,
+    goalActive: resting && goalFacts(pin.transcriptPath)?.state === "active",
     sleepRequested: during("sleep") !== undefined,
     newRequested: newRequestExists(botName),
     switchRequested,
@@ -3874,6 +3881,7 @@ export {
   hasResumableSession,
   handleWake,
   goalFacts,
+  gatherTick,
   forgetDmChannels,
   dialogOpen,
   decideTick,

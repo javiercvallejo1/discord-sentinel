@@ -1,9 +1,10 @@
 // What a transcript says about the goal a session works towards.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { goalFacts, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
+import { gatherTick, goalFacts, newBotState, runDirFor, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
+import { minute, pinConversation, t0, tick } from './test-helpers.ts'
 
 describe('v26 goalFacts', () => {
   let dir: string
@@ -96,5 +97,52 @@ describe('v26 activity after a manual compaction', () => {
       '<command-name>/goal</command-name>', '<command-name>/compacted</command-name>',
       'what is <local-command-stdout>?', [{ type: 'tool_result', content: 'x' }], undefined,
     ]) expect(activity(user(40, content))).toBe(stop + 40_000)
+  })
+})
+
+describe('v26 decideTick with an active goal', () => {
+  const rested = (still: number) => ({ stoppedAt: t0, turnEndedAt: t0, transcriptMtime: t0, now: t0 + still * minute, goalActive: true })
+  const rules = {
+    note: { noteDue: true },
+    settings: { settingsAt: t0 - 1000 },
+    idle: { idleTimeoutMinutes: 1 },
+  }
+
+  test('ends no session for a note, a setting or the idle time until the goal has stalled', () => {
+    for (const [kill, rule] of Object.entries(rules)) {
+      expect(tick({ ...rested(9), ...rule })).toEqual({})
+      expect(tick({ ...rested(9), ...rule, goalActive: false })).toEqual({ kill: kill as any })
+      expect(tick({ ...rested(10), ...rule })).toEqual({ kill: kill as any })
+    }
+  })
+
+  test('does what it is asked, and still types a note', () => {
+    expect(tick({ ...rested(1), sleepRequested: true })).toEqual({ kill: 'sleep' })
+    expect(tick({ ...rested(1), newRequested: true })).toEqual({ kill: 'new' })
+    expect(tick({ ...rested(1), noteDue: true, noteByTyping: true, typeNote: true })).toEqual({ type: 'note' })
+  })
+})
+
+describe.skipIf(!process.env.SENTINEL_DIR)('v26 gatherTick and the goal', () => {
+  const name = `test-goal-${process.pid}`
+  afterEach(() => { rmSync(runDirFor(name), { recursive: true, force: true }) })
+
+  test('says a goal is active once the transcript rests', () => {
+    const stopped = new Date(Date.now() - 60_000)
+    const goal = (fields: object) => JSON.stringify({ type: 'attachment', timestamp: stopped.toISOString(), attachment: { type: 'goal_status', ...fields } })
+    const state = newBotState({ token: 't', label: 'G' })
+    state.status = 'active'
+    mkdirSync(runDirFor(name), { recursive: true })
+    const stop = join(runDirFor(name), 'stopped-at')
+    writeFileSync(stop, '')
+    utimesSync(stop, stopped, stopped)
+    const gathered = (...lines: string[]) => {
+      const path = pinConversation(name, lines)
+      utimesSync(path, stopped, stopped)
+      return gatherTick(name, state, undefined).goalActive
+    }
+    expect(gathered(goal({ met: false, sentinel: true, condition: 'invented goal' }))).toBe(true)
+    expect(gathered(goal({ met: true, sentinel: true }))).toBe(false)
+    expect(gathered('{}')).toBe(false)
   })
 })

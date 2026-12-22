@@ -157,6 +157,7 @@ export {
 } from './claude/transcript.ts'
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
+export { gatherTick } from './monitor-inputs.ts'
 export { parseRegistry, usableBots, type RegistryIO, applyRegistry } from './registry.ts'
 export { idleActivityFor } from './presence.ts'
 

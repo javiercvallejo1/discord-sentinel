@@ -945,7 +945,7 @@ Send **/sleep** to end the session.`,
   note_given_up: "\u26A0\uFE0F **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.",
   note_repeat_given_up: `\u26A0\uFE0F **{label}** did not get through a repeating note in 3 tries: {what}
 It is due again {when}.`,
-  note_waiting: "\u23F3 **{label}** has not taken {what}, due more than 30 minutes ago. It is waiting and nothing is lost. Send **/sleep** to end the session: the bot then wakes for it.",
+  note_waiting: "\u23F3 **{label}** has not taken {what}, due more than 30 minutes ago. It is waiting. Send **/sleep** to end the session: what is waiting then wakes the bot.",
   notes_held: "\u26A0\uFE0F **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.",
   notes_list: "**{label}** has {n} pending:",
   notes_none: "**{label}** has no notes pending.",

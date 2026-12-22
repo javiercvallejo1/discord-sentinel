@@ -55,6 +55,8 @@ const helpText = (label: string, projects: boolean) => [
   '`/effort` show or change the effort, e.g. /effort high',
   '`/new` start a new conversation',
   '`/continue` pick up the most recent other conversation in this folder',
+  '`/compact` shorten the conversation by summarizing it',
+  '`/goal` work until a goal is met: /goal <text>; /goal shows it, /goal clear ends it',
   ...(projects ? ['`/project` list the projects, or switch with /project <name>'] : []),
   '`/notes` list pending notes; /notes clear cancels them',
   '`/sleep` end the session',

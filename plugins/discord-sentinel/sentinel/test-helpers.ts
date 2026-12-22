@@ -159,3 +159,20 @@ export function pinConversation(name: string, lines?: string[]) {
   writeFileSync(join(run, 'session.json'), JSON.stringify({ session_id: UUID, transcript_path: transcript }))
   return transcript
 }
+
+// ── 2.6: screen captures ───────────────────────────────────────────────────────
+/** What captureScreen reads of a screen: hardcopy writes the low byte of each character. */
+export const hardcopy = (text: string) =>
+  Buffer.from(Array.from(text, c => c.codePointAt(0)! > 0xffff ? 0xfd : c.codePointAt(0)! & 0xff)).toString('utf8')
+// Shaped as real captures: the box sits between two rules, the upper one with
+// the session's name in it, and a rule arrives as a run of NULs.
+export const RULE = '\u2500'.repeat(80)
+export const TOP = `${'\u2500'.repeat(57)} bot-test-x \u2500`
+export const FOOTER = '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+export const MARK = '❯\u00a0'
+/** `text` in the prompt box, wrapped as Claude Code does. */
+export const box = (text: string, above: string[] = ['⏺ some work', ''], below: string[] = [FOOTER]) => {
+  const chars = [...text]
+  const rows = Array.from({ length: Math.max(1, Math.ceil(chars.length / 76)) }, (_, i) => chars.slice(i * 76, i * 76 + 76).join(''))
+  return hardcopy([...above, TOP, ...rows.map((row, i) => (i ? '  ' : MARK) + row), RULE, ...below].join('\n') + '\n')
+}

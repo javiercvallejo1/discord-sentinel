@@ -71,7 +71,7 @@ describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
   })
 
   test('takes each command in any case, with whatever follows it', () => {
-    for (const text of ['/status', '  /EFFORT max', '/Model', '/effort\nhigh', '/status $(touch pwned) "q" \\n %s']) {
+    for (const text of ['/status', '  /EFFORT max', '/Model', '/effort\nhigh', '/status $(touch pwned) "q" \\n %s', '/compact', '/Goal ship it', '/goal clear']) {
       expect(runPrompt(wrapped(text)).stdout).toBe(BLOCK)
       expect(request().text).toBe(text)
     }
@@ -85,7 +85,7 @@ describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
 
   test('leaves every other message alone', () => {
     for (const prompt of [
-      wrapped('/modelx opus'), wrapped('/sleep'), wrapped('please /status'), wrapped('hello\n/status'), '/status',
+      wrapped('/modelx opus'), wrapped('/goalx'), wrapped('/compacted'), wrapped('/sleep'), wrapped('please /status'), wrapped('hello\n/status'), '/status',
       wrapped('/status', tag({}, 'plugin:other:other')),
       wrapped('/status', tag({ user_id: '42' })), wrapped('/status', tag({ chat_id: '12' })), wrapped('/status', tag({ message_id: 'x' })),
       // Another message queued behind it must not be dropped with it.
@@ -268,5 +268,45 @@ describe('v242 bot-hook.sh prompt (typed note)', () => {
     runHook(['prompt', BOT], { prompt: LINE, agent_id: 'agent-1' })
     expect(existsSync(file('note.txt'))).toBe(true)
     expect(existsSync(file('note.taken'))).toBe(false)
+  })
+})
+
+// ── bot-hook.sh: a goal typed into an awake bot ─────────────────────────────
+
+describe.skipIf(!Bun.which('jq'))('v26 bot-hook.sh prompt (typed goal)', () => {
+  const CHAT = '200000000000000002'
+  const LINE = '/goal ship "it" $(touch pwned) %s \\n — año'
+  const file = (name: string) => join(runDir(), name)
+  const goalFile = (value: unknown = { line: LINE, chat_id: CHAT }) =>
+    writeFileSync(file('goal.json'), typeof value === 'string' ? value : JSON.stringify(value))
+  const prompt = (text: string) => runHook(['prompt', BOT], { prompt: text })
+  beforeEach(() => { mkdirSync(runDir(), { recursive: true }) })
+
+  test('tells the bot to report to that chat, once', () => {
+    goalFile()
+    const r = prompt(LINE)
+    expect([r.code, r.stderr]).toEqual([0, ''])
+    expect(r.stdout).toBe(`[discord-sentinel] The owner set this goal from Discord. When it is met, or as soon as you find that it cannot be, tell them the result with the Discord reply tool, chat_id ${CHAT}.\n`)
+    expect(existsSync(file('goal.json'))).toBe(false)
+    expect(existsSync(file('goal.taken'))).toBe(true)
+    expect(hookLog()).toContain('goal=delivered')
+    expect(prompt(LINE).stdout).toBe('')
+  })
+
+  test('says nothing for a goal the sentinel did not type', () => {
+    expect(prompt(LINE).stdout).toBe('')  // Typed at the terminal: no file
+    goalFile()
+    for (const text of ['/goal something else', `${LINE} and more`, `say ${LINE}`, `<channel source="plugin:discord:discord">\n${LINE}\n</channel>`]) {
+      expect(prompt(text).stdout).not.toContain('set this goal')
+    }
+    expect(existsSync(file('goal.json'))).toBe(true)
+  })
+
+  test('nor for a file that is not one, or a chat id that is none', () => {
+    for (const value of ['{', { line: LINE }, { line: LINE, chat_id: 'x\ny' }, { line: LINE, chat_id: 12 }]) {
+      goalFile(value)
+      const r = prompt(LINE)
+      expect([r.code, r.stderr, r.stdout]).toEqual([0, '', ''])
+    }
   })
 })

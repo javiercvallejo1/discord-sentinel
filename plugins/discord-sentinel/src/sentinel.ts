@@ -58,7 +58,18 @@ export {
   captureScreen,
   dialogOpen,
 } from './claude/prompts.ts'
-export { NOTE_LINE, type TypeResult, noteLineTyped, type TypeIO, typeLine } from './claude/typing.ts'
+export {
+  NOTE_LINE,
+  type TypeResult,
+  noteLineTyped,
+  type TypeIO,
+  typeLine,
+  GOAL_MAX,
+  goalText,
+  stuffChunks,
+  commandTyped,
+  typeCommand,
+} from './claude/typing.ts'
 export { type TickInput, type KillReason, type TickDecision, decideTick } from './tick.ts'
 export {
   type RuntimeFile,
@@ -162,6 +173,7 @@ export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { gatherTick } from './monitor-inputs.ts'
 export { parseRegistry, usableBots, type RegistryIO, applyRegistry } from './registry.ts'
 export { idleActivityFor } from './presence.ts'
+export { COMMAND_TIMEOUT_MS, type TypedCommand, typedRequest, goalReport } from './typed-command.ts'
 
 // ── Graceful shutdown ──────────────────────────────────────────────────────────
 async function shutdown() {

@@ -16,12 +16,13 @@ import { resolveProject, cleanProjectText } from './projects.ts'
 import type { BotConfig, BotState } from './state.ts'
 import { publishStatus } from './status-file.ts'
 import { goalHolds, type TickInput, IDLE_TRANSCRIPT_SLACK_MS, SETTINGS_IDLE_MS } from './tick.ts'
+import { type TypedRequest, typedRequest, requestTyped, asleepAnswer, goalReport, goalStatusLine } from './typed-command.ts'
 import type { WakeIO } from './wake.ts'
 
 // ── Owner commands ────────────────────────────────────────────────────────────
 // Answered by the daemon, whether the bot is asleep or awake. bot-hook.sh keeps
 // the same list: for an awake bot it leaves them in run/<bot>/command.json.
-const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status', '/help': 'help' } as const
+const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status', '/help': 'help', '/compact': 'compact', '/goal': 'goal' } as const
 type OwnerCommand = typeof OWNER_COMMANDS[keyof typeof OWNER_COMMANDS]
 export const isOwnerCommand = (name: string): name is OwnerCommand => (Object.values(OWNER_COMMANDS) as string[]).includes(name)
 
@@ -32,6 +33,8 @@ const HELP_LINES: Record<Exclude<keyof typeof IDLE_COMMANDS, '/projects'>, strin
   '/effort': 'show or change the effort, e.g. /effort high',
   '/new': 'start a new conversation',
   '/continue': 'pick up the most recent other conversation in this folder',
+  '/compact': 'shorten the conversation by summarizing it',
+  '/goal': 'work until a goal is met: /goal <text>; /goal shows it, /goal clear ends it',
   '/project': 'list the projects, or switch with /project <name>',
   '/notes': 'list pending notes; /notes clear cancels them',
   '/sleep': 'end the session',
@@ -92,10 +95,15 @@ export function takeCommandRequest(botName: string, ownerId: string | undefined)
  * The one place a command is run: an answer to give, or the setting it saved,
  * which the caller announces once it knows when the setting applies.
  */
-export function runOwnerCommand(botName: string, state: BotState, name: OwnerCommand, rest: string): { answer: string } | { saved: SavedSettings } {
+export function runOwnerCommand(botName: string, state: BotState, name: OwnerCommand, rest: string): { answer: string } | { saved: SavedSettings } | { typed: TypedRequest } {
   if (name === 'status') return { answer: statusText(botName, state) }
   if (name === 'help') return { answer: helpText(botName, state.config) }
   const { label } = state.config
+  if (name === 'compact' || name === 'goal') {
+    const asked = typedRequest(label, name, rest)
+    if (asked === 'show') return { answer: goalReport(botName, label, state.status !== 'active') }
+    return 'answer' in asked ? asked : { typed: asked }
+  }
   const current = String(state.config[name] ?? '').toLowerCase() || null
   const say = (key: string, vars: Record<string, string> = {}) => ({ answer: renderMessage(key, { label, ...vars }) })
   if (!rest) return say(`${name}_usage`, { current: current ? `\`${current}\`` : "Claude Code's default" })
@@ -124,6 +132,10 @@ export function handleCommandRequest(botName: string, state: BotState, io: Pick<
   if (!command || !isOwnerCommand(command.name)) return log(`[${botName}] Dropped command.json: not a command of the sentinel`)
   const result = runOwnerCommand(botName, state, command.name, command.rest)
   if ('answer' in result) return answerCommand(botName, state, io, request, result.answer)
+  if ('typed' in result) {
+    if (awake) return requestTyped(botName, state, io, result.typed, request, request.at)
+    return answerCommand(botName, state, io, request, asleepAnswer(botName, state.config.label, result.typed))
+  }
   if (awake) state.pendingCommand = { ...request, saved: { ...state.pendingCommand?.saved, ...result.saved } }
   else answerCommand(botName, state, io, request, renderMessage('setting_saved', { label: state.config.label, changes: changesText(result.saved) }))
 }
@@ -150,7 +162,7 @@ export function settingHasToWait(i: TickInput, commandAt: number): boolean {
   return pending || i.now - commandAt >= SETTINGS_WAIT_MS
 }
 
-const tokensText = (n: number) => n < 1000 ? String(n) : `${Math.round(n / 1000)}k`
+export const tokensText = (n: number) => n < 1000 ? String(n) : `${Math.round(n / 1000)}k`
 
 /** The answer to /status. What is not known is left out. */
 function statusText(botName: string, state: BotState, now = Date.now()): string {
@@ -172,6 +184,8 @@ function statusText(botName: string, state: BotState, now = Date.now()): string 
     const size = pre !== undefined && post !== undefined ? `, ${tokensText(pre)} → ${tokensText(post)}` : ''
     lines.push(`Last compaction: ${agoText(now - compaction.at)}${size}`)
   }
+  const goal = goalStatusLine(botName)
+  if (goal) lines.push(goal)
   const { notes } = readNotes(botName)
   if (notes.length) lines.push(`Notes: ${notes.length} pending, next ${noteDueText(Math.min(...notes.map(n => n.due)), now)}`)
   return lines.join('\n')

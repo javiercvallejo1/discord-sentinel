@@ -49,6 +49,20 @@ export const MESSAGES: Record<string, string> = {
   setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
   setting_later: '**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.',
   setting_failed: '⚠️ **{label}** could not save that to bots.json. Nothing was changed. Run /doctor.',
+  compact_done: '**{label}** compacted its conversation: {sizes}.',
+  compact_done_unsized: '**{label}** compacted its conversation.',
+  compact_asleep: '**{label}** is asleep, nothing done: Claude Code compacts long conversations by itself.',
+  compact_words: '**{label}**: **/compact** takes no words. Nothing was done.',
+  goal_set: '**{label}**: goal set.',
+  goal_cleared: '**{label}**: goal cleared.',
+  goal_none: '**{label}** has no goal.',
+  goal_asleep_clear: '**{label}** is asleep and its goal is still set: it carries on at the next message. Send **/goal clear** then.',
+  goal_too_long: '**{label}**: a goal can be at most about {max} characters (emoji and other wide ones count twice). Send the details as a normal message first, then /goal with a short line.',
+  command_replaced: '**{label}**: your earlier {command} had not taken effect; the newer command replaces it.',
+  command_busy: '**{label}** is still waiting for your {command} to take effect. Send that again after it.',
+  command_unconfirmed: '⚠️ **{label}**: {command} was typed 10 minutes ago, but nothing shows that it took effect.',
+  command_not_typed: '⚠️ **{label}**: {command} could not be typed into its session for 10 minutes. It was not done.',
+  command_lost: '⚠️ **{label}**: the session ended before {command} took effect. It was not done.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */

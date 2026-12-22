@@ -117,7 +117,7 @@ describe('plugin manifests', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
     const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
     expect(section).toBeDefined()
-    expect(['/sleep', '/new', '/continue', '/project', '/notes', '/notes clear'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
+    expect(['/sleep', '/new', '/continue', '/project', '/notes', '/notes clear', '/compact', '/goal'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
   })
 
   test('the README has a section on limiting a bot\'s plugins', () => {

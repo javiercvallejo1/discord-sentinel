@@ -11,6 +11,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'fs'
 import { tmpdir } from 'os'
@@ -54,6 +55,26 @@ describe('decideSync', () => {
 
   test('updates when the deployed version cannot be read', () => {
     expect(decideSync('2.0.0', null)).toBe('update')
+  })
+
+  // semver.org precedence: each is lower than every one after it.
+  test('orders pre-releases below their release, both ways', () => {
+    const ordered = [
+      '2.4.3', '2.5.0-1', '2.5.0-alpha', '2.5.0-alpha.1', '2.5.0-beta.1', '2.5.0-beta.2', '2.5.0-beta.10',
+      '2.5.0-beta.x', '2.5.0-rc.1', '2.5.0', '2.5.1-beta.1',
+    ]
+    for (const [i, lower] of ordered.entries()) {
+      for (const higher of ordered.slice(i + 1)) {
+        expect([higher, lower, decideSync(higher, lower)]).toEqual([higher, lower, 'update'])
+        expect([lower, higher, decideSync(lower, higher)]).toEqual([lower, higher, 'skip'])
+      }
+    }
+  })
+
+  test('reconciles equal pre-releases and ignores build metadata', () => {
+    expect(decideSync('2.5.0-beta.1', '2.5.0-beta.1')).toBe('reconcile')
+    expect(decideSync('2.5.0-beta.1+b2', '2.5.0-beta.1+b1')).toBe('reconcile')
+    expect(decideSync('2.5.0+b2', '2.5.0')).toBe('reconcile')
   })
 })
 
@@ -514,6 +535,23 @@ describe('runPluginSync', () => {
     expect([...state.loggedSkips]).toEqual(['1.2.4'])
   })
 
+  test('replaces a deployed pre-release with its release', async () => {
+    deploy('2.5.0-beta.1')
+    fakePlugin(source, '2.5.0')
+    await sync()
+    expect(JSON.parse(read('package.json')).version).toBe('2.5.0')
+    expect(read('sentinel.ts')).toBe('sentinel/sentinel.ts 2.5.0\n')
+    expect(restarts).toBe(1)
+  })
+
+  test('skips a pre-release of the release that is deployed', async () => {
+    deploy('2.5.0')
+    fakePlugin(source, '2.5.0-beta.2')
+    await sync()
+    expect(read('sentinel.ts')).toBe('sentinel/sentinel.ts 2.5.0\n')
+    expect([installs, restarts]).toEqual([0, 0])
+  })
+
   test('copies nothing from a source whose manifest is unsafe or does not deploy the daemon', async () => {
     deploy('1.2.4')
     fakePlugin(source, '2.0.0')
@@ -546,6 +584,19 @@ describe('runPluginSync', () => {
     publish(join(root, 'gone'))
     await sync()
     expect(read('sentinel.ts')).toContain('2.1.0')
+  })
+
+  test('takes the release over its pre-releases in the plugin cache, whatever their age', async () => {
+    deploy('1.2.4')
+    const cache = join(root, 'cache', 'discord-sentinel', 'discord-sentinel')
+    for (const [age, version] of ['2.5.0', '2.5.0-beta.10', '2.5.0-beta.2'].entries()) {
+      fakePlugin(join(cache, version), version)
+      const at = new Date(Date.parse('2026-12-01T00:00:00Z') + age * 1000)  // the release is the oldest
+      utimesSync(join(cache, version), at, at)
+    }
+    publish(join(root, 'gone'))
+    await sync()
+    expect(read('sentinel.ts')).toBe('sentinel/sentinel.ts 2.5.0\n')
   })
 
   test('does nothing when there is no plugin source at all', async () => {

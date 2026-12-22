@@ -91,22 +91,35 @@ export function pickInstallPath(installedPluginsJson: string, key = PLUGIN_KEY):
   }
 }
 
+type Semver = { core: number[]; pre: string[] }
+
 /**
- * Parse a SemVer string into a numeric triple. Pre-release / build metadata
- * is ignored — only major.minor.patch participate in comparisons.
+ * Parse a SemVer string; build metadata (+x) is ignored. Returns null when the
+ * string isn't parseable (e.g. a commit hash).
  */
-function parseSemver(v: string | null): [number, number, number] | null {
+function parseSemver(v: string | null): Semver | null {
   if (!v) return null
-  const m = v.match(/^(\d+)\.(\d+)\.(\d+)/)
+  const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/)
   if (!m) return null
-  return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)]
+  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4]?.split('.') ?? [] }
 }
 
-function semverCompare(a: [number, number, number], b: [number, number, number]): number {
+/** semver.org precedence. */
+function semverCompare(a: Semver, b: Semver): number {
   for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i]
+    if (a.core[i] !== b.core[i]) return a.core[i] - b.core[i]
   }
-  return 0
+  // A release is above its pre-releases.
+  if (!a.pre.length || !b.pre.length) return b.pre.length - a.pre.length
+  for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i], y = b.pre[i]
+    if (x === y) continue
+    const xNumber = /^\d+$/.test(x), yNumber = /^\d+$/.test(y)
+    if (xNumber && yNumber) return Number(x) - Number(y)
+    if (xNumber !== yNumber) return xNumber ? -1 : 1  // Numbers are below text
+    return x < y ? -1 : 1
+  }
+  return a.pre.length - b.pre.length
 }
 
 export function decideSync(sourceVersion: string | null, deployedVersion: string | null): 'update' | 'reconcile' | 'skip' {
@@ -136,7 +149,7 @@ const pluginManifest = (root: string) => join(root, '.claude-plugin', 'plugin.js
  * mtimes move on benign refreshes, so mtime alone would downgrade us.
  */
 function findCachedPlugin(cacheDir: string): string | null {
-  let best: { path: string; semver: [number, number, number]; mtimeMs: number } | null = null
+  let best: { path: string; semver: Semver; mtimeMs: number } | null = null
   let names: string[]
   try { names = readdirSync(cacheDir) } catch { return null }
   for (const name of names) {

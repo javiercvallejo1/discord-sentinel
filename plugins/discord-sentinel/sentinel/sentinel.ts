@@ -3386,17 +3386,30 @@ function pickInstallPath(installedPluginsJson, key = PLUGIN_KEY) {
 function parseSemver(v) {
   if (!v)
     return null;
-  const m = v.match(/^(\d+)\.(\d+)\.(\d+)/);
+  const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
   if (!m)
     return null;
-  return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4]?.split(".") ?? [] };
 }
 function semverCompare(a, b) {
   for (let i = 0;i < 3; i++) {
-    if (a[i] !== b[i])
-      return a[i] - b[i];
+    if (a.core[i] !== b.core[i])
+      return a.core[i] - b.core[i];
   }
-  return 0;
+  if (!a.pre.length || !b.pre.length)
+    return b.pre.length - a.pre.length;
+  for (let i = 0;i < Math.min(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i], y = b.pre[i];
+    if (x === y)
+      continue;
+    const xNumber = /^\d+$/.test(x), yNumber = /^\d+$/.test(y);
+    if (xNumber && yNumber)
+      return Number(x) - Number(y);
+    if (xNumber !== yNumber)
+      return xNumber ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return a.pre.length - b.pre.length;
 }
 function decideSync(sourceVersion, deployedVersion) {
   const source = parseSemver(sourceVersion);

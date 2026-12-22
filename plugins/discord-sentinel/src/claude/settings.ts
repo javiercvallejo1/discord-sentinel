@@ -3,23 +3,6 @@
 import { readFileSync, join } from '../external.ts'
 import { PLUGINS_DIR, runDirFor } from '../paths.ts'
 
-// ── Session resume detection ───────────────────────────────────────────────────
-// Claude Code keeps per-project conversation logs at
-//   ~/.claude/projects/<slug>/<session-id>.jsonl
-// where <slug> is the project path with every non-alphanumeric character
-// replaced by '-' (e.g. /a/b_c.d -> -a-b-c-d), not just slashes. Mirror that
-// exactly or paths containing '_', '.' or spaces never match their real session
-// dir and --continue is silently skipped on every relaunch. Trailing slashes are
-// stripped because Claude resolves cwd without them before encoding.
-//
-// `claude --continue` needs one of those .jsonl files to exist. It is missing on
-// a fresh project, and it goes missing again on a long-idle one: Claude sweeps
-// session logs after `cleanupPeriodDays` (30 by default), so a bot that sat
-// quiet for a month comes back to an empty dir. Either way claude exits within
-// seconds ("No conversation found to continue"), the sentinel sees a dead PID
-// and falls back to idle, and the bot looks like it is silently ignoring DMs.
-// Only ask for --continue when there is actually something to continue.
-
 /** Escape single quotes for safe interpolation inside a single-quoted shell string. */
 export const sq = (s: string) => s.replace(/'/g, "'\\''")
 

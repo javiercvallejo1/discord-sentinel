@@ -933,6 +933,72 @@ function chooseResume(i) {
   return { kind: "pinned", sessionId: i.pin.sessionId };
 }
 
+// src/dm-channel.ts
+var DM_CHANNEL_RE = /^\d{17,20}$/;
+var DM_LOOKUP_RETRY_MS = 60000;
+var DM_LOOKUP_LOG_MS = 10 * 60000;
+var dmChannelFile = (botName) => join(runDirFor(botName), "dm-channel");
+function rememberDmChannel(botName, state, id, owner) {
+  state.dmChannel = { id, owner };
+  try {
+    ensurePrivateDir(RUN_DIR);
+    ensurePrivateDir(runDirFor(botName));
+    writePrivateFile(dmChannelFile(botName), `${id}
+`);
+  } catch (err) {
+    log(`[${botName}] Could not save the DM channel: ${err.message}`);
+  }
+}
+function knownDmChannel(botName, state, owner) {
+  if (state.dmChannel?.owner === owner)
+    return state.dmChannel.id;
+  try {
+    const id = readFileSync(dmChannelFile(botName), "utf8").split(`
+`)[0];
+    if (!DM_CHANNEL_RE.test(id))
+      return;
+    state.dmChannel = { id, owner };
+    return id;
+  } catch {
+    return;
+  }
+}
+function forgetDmChannels(botNames, owner) {
+  if (owner === null)
+    return;
+  let previous = "";
+  try {
+    previous = readFileSync(join(SENTINEL_DIR, ".owner"), "utf8").trim();
+  } catch {}
+  if (previous === owner)
+    return;
+  for (const name of botNames)
+    rmSync(dmChannelFile(name), { force: true });
+}
+function lookUpDmChannel(botName, state, io, owner) {
+  if (!io.openDm || state.dmLookup || Date.now() - (state.dmLookupFailedAt ?? 0) < DM_LOOKUP_RETRY_MS)
+    return;
+  state.dmLookup = true;
+  const { token } = state.config;
+  const failed = (why) => {
+    state.dmLookupFailedAt = Date.now();
+    if (Date.now() - (state.dmLookupLoggedAt ?? 0) < DM_LOOKUP_LOG_MS)
+      return;
+    state.dmLookupLoggedAt = Date.now();
+    log(`[${botName}] Could not look up the owner's DM channel, so notes wait: ${why}`);
+  };
+  io.openDm(state.config, owner).then((id) => {
+    if (state.config.token !== token || io.ownerId?.() !== owner)
+      return;
+    if (id && DM_CHANNEL_RE.test(id))
+      rememberDmChannel(botName, state, id, owner);
+    else
+      failed("Discord returned no channel");
+  }).catch((err) => failed(err.message)).finally(() => {
+    state.dmLookup = false;
+  });
+}
+
 // src/screen.ts
 var screenNameFor = (botName) => `claude-${botName}`;
 function matchScreenSessions(lsOutput, screenName) {
@@ -1039,58 +1105,6 @@ function dropStaleLock(botName) {
 var listsScreen = (ids, botName) => ids.some((id) => id.slice(id.indexOf(".") + 1) === screenNameFor(botName));
 function adoptionVerdict(screenIds, botName) {
   return screenIds && !listsScreen(screenIds, botName) ? "stale" : "adopt";
-}
-
-// src/discord-api.ts
-var DISCORD_API = "https://discord.com/api/v10";
-var DISCORD_TIMEOUT_MS = 1e4;
-async function openDmChannel(token, ownerId) {
-  const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
-    method: "POST",
-    headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ recipient_id: ownerId }),
-    signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
-  });
-  const dm = await res.json();
-  return typeof dm?.id === "string" && dm.id ? dm.id : null;
-}
-async function sendReply(token, to, content) {
-  try {
-    const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
-      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
-    });
-    if (!res.ok)
-      log(`Reply failed: HTTP ${res.status}`);
-    return res.ok;
-  } catch (err) {
-    log(`Reply failed: ${err.message}`);
-    return false;
-  }
-}
-async function notifyOwner(message, viaBot, replyTo) {
-  if (!poolConfig.owner_id)
-    return;
-  const token = viaBot?.token ?? bots.values().next().value?.config.token;
-  if (!token)
-    return;
-  if (replyTo && await sendReply(token, replyTo, message))
-    return;
-  try {
-    const channel = await openDmChannel(token, poolConfig.owner_id);
-    if (!channel)
-      return;
-    await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: message }),
-      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
-    });
-  } catch (err) {
-    log(`Health notification failed: ${err.message}`);
-  }
 }
 
 // src/wake.ts
@@ -2987,70 +3001,56 @@ function pruneOldLogs() {
     log(`Pruned ${removed.length} log file(s) older than ${LOG_KEEP_DAYS} days`);
 }
 
-// src/dm-channel.ts
-var DM_CHANNEL_RE = /^\d{17,20}$/;
-var DM_LOOKUP_RETRY_MS = 60000;
-var DM_LOOKUP_LOG_MS = 10 * 60000;
-var dmChannelFile = (botName) => join(runDirFor(botName), "dm-channel");
-function rememberDmChannel(botName, state, id, owner) {
-  state.dmChannel = { id, owner };
-  try {
-    ensurePrivateDir(RUN_DIR);
-    ensurePrivateDir(runDirFor(botName));
-    writePrivateFile(dmChannelFile(botName), `${id}
-`);
-  } catch (err) {
-    log(`[${botName}] Could not save the DM channel: ${err.message}`);
-  }
-}
-function knownDmChannel(botName, state, owner) {
-  if (state.dmChannel?.owner === owner)
-    return state.dmChannel.id;
-  try {
-    const id = readFileSync(dmChannelFile(botName), "utf8").split(`
-`)[0];
-    if (!DM_CHANNEL_RE.test(id))
-      return;
-    state.dmChannel = { id, owner };
-    return id;
-  } catch {
-    return;
-  }
-}
-function forgetDmChannels(botNames, owner) {
-  if (owner === null)
-    return;
-  let previous = "";
-  try {
-    previous = readFileSync(join(SENTINEL_DIR, ".owner"), "utf8").trim();
-  } catch {}
-  if (previous === owner)
-    return;
-  for (const name of botNames)
-    rmSync(dmChannelFile(name), { force: true });
-}
-function lookUpDmChannel(botName, state, io, owner) {
-  if (!io.openDm || state.dmLookup || Date.now() - (state.dmLookupFailedAt ?? 0) < DM_LOOKUP_RETRY_MS)
-    return;
-  state.dmLookup = true;
-  const { token } = state.config;
-  const failed = (why) => {
-    state.dmLookupFailedAt = Date.now();
-    if (Date.now() - (state.dmLookupLoggedAt ?? 0) < DM_LOOKUP_LOG_MS)
-      return;
-    state.dmLookupLoggedAt = Date.now();
-    log(`[${botName}] Could not look up the owner's DM channel, so notes wait: ${why}`);
-  };
-  io.openDm(state.config, owner).then((id) => {
-    if (state.config.token !== token || io.ownerId?.() !== owner)
-      return;
-    if (id && DM_CHANNEL_RE.test(id))
-      rememberDmChannel(botName, state, id, owner);
-    else
-      failed("Discord returned no channel");
-  }).catch((err) => failed(err.message)).finally(() => {
-    state.dmLookup = false;
+// src/discord-api.ts
+var DISCORD_API = "https://discord.com/api/v10";
+var DISCORD_TIMEOUT_MS = 1e4;
+async function openDmChannel(token, ownerId) {
+  const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
+    method: "POST",
+    headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ recipient_id: ownerId }),
+    signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
   });
+  const dm = await res.json();
+  return typeof dm?.id === "string" && dm.id ? dm.id : null;
+}
+async function sendReply(token, to, content) {
+  try {
+    const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
+      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
+    });
+    if (!res.ok)
+      log(`Reply failed: HTTP ${res.status}`);
+    return res.ok;
+  } catch (err) {
+    log(`Reply failed: ${err.message}`);
+    return false;
+  }
+}
+async function notifyOwner(message, viaBot, replyTo) {
+  if (!poolConfig.owner_id)
+    return;
+  const token = viaBot?.token ?? bots.values().next().value?.config.token;
+  if (!token)
+    return;
+  if (replyTo && await sendReply(token, replyTo, message))
+    return;
+  try {
+    const channel = await openDmChannel(token, poolConfig.owner_id);
+    if (!channel)
+      return;
+    await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: message }),
+      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
+    });
+  } catch (err) {
+    log(`Health notification failed: ${err.message}`);
+  }
 }
 
 // src/channels.ts
@@ -3112,6 +3112,137 @@ function provisionChannel(botName, config, owner, previousOwner) {
   mkdirSync(join(channelDir, "approved"), { recursive: true });
   mkdirSync(join(channelDir, "inbox"), { recursive: true });
   log(`[${botName}] Channel config provisioned at ${channelDir}`);
+}
+
+// src/registry.ts
+function parseRegistry(text, defaults) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return null;
+  const { _config, ...botEntries } = raw;
+  const owner = _config?.owner_id;
+  const config = {
+    owner_id: typeof owner === "string" ? owner : "",
+    default_project: typeof _config?.default_project === "string" && _config.default_project || defaults.default_project
+  };
+  if (owner !== undefined && owner !== null && typeof owner !== "string")
+    config.owner_id_malformed = true;
+  return { config, bots: botEntries };
+}
+function loadBots() {
+  let text;
+  try {
+    text = readFileSync(BOTS_FILE, "utf8");
+  } catch {
+    log("No bots.json found \u2014 empty registry");
+    return { config: DEFAULT_POOL, bots: {} };
+  }
+  return parseRegistry(text, DEFAULT_POOL);
+}
+function usableBots(entries) {
+  const bots2 = {};
+  const problems = [];
+  for (const [name, entry] of Object.entries(entries)) {
+    if (!isValidBotName(name)) {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`);
+    } else if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.token !== "string") {
+      problems.push(`Skipping bot ${JSON.stringify(name)}: it needs to be an object with a "token" string`);
+    } else {
+      bots2[name] = entry;
+    }
+  }
+  return { bots: bots2, problems };
+}
+var registryIO = {
+  stopMonitor: stopLockMonitor,
+  disconnect: disconnectBot,
+  connectAndMonitor: (botName, state) => connectAndMonitor(botName, state),
+  removed: (botName, state, project) => notifyBot(botName, state, "project_removed", { notify: notifyOwner }, { urgent: true, vars: { project } })
+};
+async function applyRegistry(registry, running, io = registryIO) {
+  for (const [name, state] of running) {
+    if (!(name in registry)) {
+      log(`[${name}] Removed from registry \u2014 disconnecting`);
+      io.stopMonitor(state);
+      await io.disconnect(name, state);
+      running.delete(name);
+    }
+  }
+  for (const [name, config] of Object.entries(registry)) {
+    const existing = running.get(name);
+    if (!existing) {
+      const state = newBotState(config);
+      running.set(name, state);
+      await io.connectAndMonitor(name, state);
+    } else if (existing.config.token !== config.token) {
+      existing.config = config;
+      existing.dmChannel = undefined;
+      rmSync(dmChannelFile(name), { force: true });
+      settleIdle(name, existing, io);
+      log(`[${name}] Token changed \u2014 reconnecting`);
+      io.stopMonitor(existing);
+      await io.disconnect(name, existing);
+      await io.connectAndMonitor(name, existing);
+    } else {
+      existing.config = config;
+      settleIdle(name, existing, io);
+    }
+  }
+}
+function settleIdle(botName, state, io) {
+  if (state.status === "active" || state.status === "spawning")
+    return;
+  const settled = settleProject(botName, state.config);
+  if (settled.removed)
+    io.removed?.(botName, state, settled.removed);
+}
+async function syncBots() {
+  const loaded = loadBots();
+  if (!loaded) {
+    log("bots.json is not valid JSON \u2014 keeping the current bots until it is fixed");
+    return;
+  }
+  const { config } = loaded;
+  const { bots: registry, problems } = usableBots(loaded.bots);
+  for (const problem of problems)
+    log(problem);
+  for (const [name, bot] of Object.entries(registry)) {
+    for (const problem of parseProjects(bot.projects).problems)
+      log(`[${name}] ${problem}`);
+    const ignored = sessionMessagesProblem(name, bot.session_messages);
+    if (ignored)
+      log(ignored);
+  }
+  setPoolConfig(config);
+  if (poolConfig.owner_id_malformed)
+    log("owner_id must be a quoted string in bots.json \u2014 DMs are ignored until it is");
+  else if (!poolConfig.owner_id)
+    log("owner_id is not set in bots.json \u2014 DMs are ignored until it is");
+  try {
+    if (statSync(BOTS_FILE).mode & 63)
+      chmodSync(BOTS_FILE, 384);
+  } catch {}
+  provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id);
+  await applyRegistry(registry, bots);
+  publishStatus();
+}
+var reloadDebounce = null;
+function watchRegistry() {
+  watch(SENTINEL_DIR, (_, filename) => {
+    if (filename === "bots.json") {
+      if (reloadDebounce)
+        clearTimeout(reloadDebounce);
+      reloadDebounce = setTimeout(() => {
+        log("bots.json changed \u2014 reloading");
+        syncBots().catch((err) => log(`Reload error: ${err.message}`));
+      }, 500);
+    }
+  });
 }
 
 // src/sync.ts
@@ -3435,135 +3566,6 @@ function selfCheckDaemon(cwd, file) {
 }
 
 // src/sentinel.ts
-function parseRegistry(text, defaults) {
-  let raw;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw))
-    return null;
-  const { _config, ...botEntries } = raw;
-  const owner = _config?.owner_id;
-  const config = {
-    owner_id: typeof owner === "string" ? owner : "",
-    default_project: typeof _config?.default_project === "string" && _config.default_project || defaults.default_project
-  };
-  if (owner !== undefined && owner !== null && typeof owner !== "string")
-    config.owner_id_malformed = true;
-  return { config, bots: botEntries };
-}
-function loadBots() {
-  let text;
-  try {
-    text = readFileSync(BOTS_FILE, "utf8");
-  } catch {
-    log("No bots.json found \u2014 empty registry");
-    return { config: DEFAULT_POOL, bots: {} };
-  }
-  return parseRegistry(text, DEFAULT_POOL);
-}
-function usableBots(entries) {
-  const bots2 = {};
-  const problems = [];
-  for (const [name, entry] of Object.entries(entries)) {
-    if (!isValidBotName(name)) {
-      problems.push(`Skipping bot ${JSON.stringify(name)}: names must match ${BOT_NAME_RE.source}`);
-    } else if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.token !== "string") {
-      problems.push(`Skipping bot ${JSON.stringify(name)}: it needs to be an object with a "token" string`);
-    } else {
-      bots2[name] = entry;
-    }
-  }
-  return { bots: bots2, problems };
-}
-var registryIO = {
-  stopMonitor: stopLockMonitor,
-  disconnect: disconnectBot,
-  connectAndMonitor: (botName, state) => connectAndMonitor(botName, state),
-  removed: (botName, state, project) => notifyBot(botName, state, "project_removed", { notify: notifyOwner }, { urgent: true, vars: { project } })
-};
-async function applyRegistry(registry, running, io = registryIO) {
-  for (const [name, state] of running) {
-    if (!(name in registry)) {
-      log(`[${name}] Removed from registry \u2014 disconnecting`);
-      io.stopMonitor(state);
-      await io.disconnect(name, state);
-      running.delete(name);
-    }
-  }
-  for (const [name, config] of Object.entries(registry)) {
-    const existing = running.get(name);
-    if (!existing) {
-      const state = newBotState(config);
-      running.set(name, state);
-      await io.connectAndMonitor(name, state);
-    } else if (existing.config.token !== config.token) {
-      existing.config = config;
-      existing.dmChannel = undefined;
-      rmSync(dmChannelFile(name), { force: true });
-      settleIdle(name, existing, io);
-      log(`[${name}] Token changed \u2014 reconnecting`);
-      io.stopMonitor(existing);
-      await io.disconnect(name, existing);
-      await io.connectAndMonitor(name, existing);
-    } else {
-      existing.config = config;
-      settleIdle(name, existing, io);
-    }
-  }
-}
-function settleIdle(botName, state, io) {
-  if (state.status === "active" || state.status === "spawning")
-    return;
-  const settled = settleProject(botName, state.config);
-  if (settled.removed)
-    io.removed?.(botName, state, settled.removed);
-}
-async function syncBots() {
-  const loaded = loadBots();
-  if (!loaded) {
-    log("bots.json is not valid JSON \u2014 keeping the current bots until it is fixed");
-    return;
-  }
-  const { config } = loaded;
-  const { bots: registry, problems } = usableBots(loaded.bots);
-  for (const problem of problems)
-    log(problem);
-  for (const [name, bot] of Object.entries(registry)) {
-    for (const problem of parseProjects(bot.projects).problems)
-      log(`[${name}] ${problem}`);
-    const ignored = sessionMessagesProblem(name, bot.session_messages);
-    if (ignored)
-      log(ignored);
-  }
-  setPoolConfig(config);
-  if (poolConfig.owner_id_malformed)
-    log("owner_id must be a quoted string in bots.json \u2014 DMs are ignored until it is");
-  else if (!poolConfig.owner_id)
-    log("owner_id is not set in bots.json \u2014 DMs are ignored until it is");
-  try {
-    if (statSync(BOTS_FILE).mode & 63)
-      chmodSync(BOTS_FILE, 384);
-  } catch {}
-  provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id);
-  await applyRegistry(registry, bots);
-  publishStatus();
-}
-var reloadDebounce = null;
-function watchRegistry() {
-  watch(SENTINEL_DIR, (_, filename) => {
-    if (filename === "bots.json") {
-      if (reloadDebounce)
-        clearTimeout(reloadDebounce);
-      reloadDebounce = setTimeout(() => {
-        log("bots.json changed \u2014 reloading");
-        syncBots().catch((err) => log(`Reload error: ${err.message}`));
-      }, 500);
-    }
-  });
-}
 async function shutdown() {
   log("Shutting down...");
   setPublishStatus(() => {});

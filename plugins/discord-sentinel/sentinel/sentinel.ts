@@ -209,6 +209,70 @@ function buildBotSettings(i) {
   return settings;
 }
 
+// src/claude/typing.ts
+var NOTE_LINE = "[discord-sentinel] A note is due.";
+var TYPE_SETTLE_MS = 500;
+function noteLineTyped(before, after, line) {
+  const holding = (text) => stripAnsi(text).split(`
+`).filter((l) => l.includes(line));
+  const now = holding(after);
+  if (now.length <= holding(before).length)
+    return false;
+  const last = now.at(-1);
+  const at = last.indexOf(line);
+  return /^.{0,2}[ \u00a0\ufffd]$/u.test(last.slice(0, at)) && /^[ \u00a0]*$/.test(last.slice(at + line.length));
+}
+function hasPromptHook(botName) {
+  try {
+    const { hooks } = JSON.parse(readFileSync(join(runDirFor(botName), "settings.json"), "utf8"));
+    return hooks.UserPromptSubmit.some((entry) => entry.hooks.some((h) => String(h.command).includes("bot-hook.sh")));
+  } catch {
+    return false;
+  }
+}
+var screenTypeIO = {
+  list: () => {
+    try {
+      return execFileSync("screen", ["-ls"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+    } catch (err) {
+      return err.code || err.signal ? "" : err.stdout?.toString() ?? "";
+    }
+  },
+  capture: captureScreen,
+  stuff: (screenId, text) => {
+    execFileSync("screen", ["-S", screenId, "-p", "0", "-X", "stuff", text], { timeout: 5000, stdio: "ignore" });
+  },
+  settle: () => pause(TYPE_SETTLE_MS)
+};
+async function typeLine(screenId, line, io = screenTypeIO) {
+  const clear = () => {
+    try {
+      io.stuff(screenId, "\x15");
+    } catch {}
+  };
+  try {
+    const entry = io.list().split(`
+`).find((l) => l.trim().split(/\s+/)[0] === screenId);
+    if (!entry || !/\((?:Multi, )?detached\)/i.test(entry))
+      return "not-now";
+    const before = await io.capture(screenId);
+    if (before === null || classifyScreen(before) || dialogOpen(before))
+      return "not-now";
+    io.stuff(screenId, line);
+    await io.settle();
+    const after = await io.capture(screenId);
+    if (after === null || dialogUnderTyping(after) || !noteLineTyped(before, after, line)) {
+      clear();
+      return "not-now";
+    }
+    io.stuff(screenId, "\r");
+    return "sent";
+  } catch {
+    clear();
+    return "not-now";
+  }
+}
+
 // src/messages.ts
 var MESSAGES = {
   wake_ack: `Waking **{label}**\u2026 I'll answer your message as soon as I'm up.
@@ -476,68 +540,6 @@ async function notifyOwner(message, viaBot, replyTo) {
     });
   } catch (err) {
     log(`Health notification failed: ${err.message}`);
-  }
-}
-var NOTE_LINE = "[discord-sentinel] A note is due.";
-var TYPE_SETTLE_MS = 500;
-function noteLineTyped(before, after, line) {
-  const holding = (text) => stripAnsi(text).split(`
-`).filter((l) => l.includes(line));
-  const now = holding(after);
-  if (now.length <= holding(before).length)
-    return false;
-  const last = now.at(-1);
-  const at = last.indexOf(line);
-  return /^.{0,2}[ \u00a0\ufffd]$/u.test(last.slice(0, at)) && /^[ \u00a0]*$/.test(last.slice(at + line.length));
-}
-function hasPromptHook(botName) {
-  try {
-    const { hooks } = JSON.parse(readFileSync(join(runDirFor(botName), "settings.json"), "utf8"));
-    return hooks.UserPromptSubmit.some((entry) => entry.hooks.some((h) => String(h.command).includes("bot-hook.sh")));
-  } catch {
-    return false;
-  }
-}
-var screenTypeIO = {
-  list: () => {
-    try {
-      return execFileSync("screen", ["-ls"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
-    } catch (err) {
-      return err.code || err.signal ? "" : err.stdout?.toString() ?? "";
-    }
-  },
-  capture: captureScreen,
-  stuff: (screenId, text) => {
-    execFileSync("screen", ["-S", screenId, "-p", "0", "-X", "stuff", text], { timeout: 5000, stdio: "ignore" });
-  },
-  settle: () => pause(TYPE_SETTLE_MS)
-};
-async function typeLine(screenId, line, io = screenTypeIO) {
-  const clear = () => {
-    try {
-      io.stuff(screenId, "\x15");
-    } catch {}
-  };
-  try {
-    const entry = io.list().split(`
-`).find((l) => l.trim().split(/\s+/)[0] === screenId);
-    if (!entry || !/\((?:Multi, )?detached\)/i.test(entry))
-      return "not-now";
-    const before = await io.capture(screenId);
-    if (before === null || classifyScreen(before) || dialogOpen(before))
-      return "not-now";
-    io.stuff(screenId, line);
-    await io.settle();
-    const after = await io.capture(screenId);
-    if (after === null || dialogUnderTyping(after) || !noteLineTyped(before, after, line)) {
-      clear();
-      return "not-now";
-    }
-    io.stuff(screenId, "\r");
-    return "sent";
-  } catch {
-    clear();
-    return "not-now";
   }
 }
 var NOT_READY_AFTER_MS = 2 * 60000;

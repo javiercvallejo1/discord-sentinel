@@ -133,6 +133,82 @@ function footHolds(capture, lines, words) {
 `).filter((l) => l.trim()).slice(-lines).some((l) => words.test(l));
 }
 
+// src/claude/settings.ts
+var sq = (s) => s.replace(/'/g, "'\\''");
+var FAILURE_TYPES = [
+  "rate_limit",
+  "authentication_failed",
+  "oauth_org_not_allowed",
+  "account_on_hold",
+  "billing_error",
+  "invalid_request",
+  "model_not_found",
+  "server_error",
+  "max_output_tokens",
+  "cloud_credential_error",
+  "unknown"
+];
+function validPlugins(value) {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string") ? value : null;
+}
+function sessionMessages(value) {
+  return value === "accept" || value === "refuse" ? value : null;
+}
+function sessionMessagesProblem(botName, value) {
+  if (value === undefined || value === null || sessionMessages(value))
+    return null;
+  return `[${botName}] session_messages must be "accept" or "refuse" \u2014 ignored`;
+}
+var ALWAYS_KEPT_PLUGIN_IDS = ["discord@claude-plugins-official", "remember@claude-plugins-official"];
+function readInstalledPluginIds(path = join(PLUGINS_DIR, "installed_plugins.json")) {
+  try {
+    const plugins = JSON.parse(readFileSync(path, "utf8"))?.plugins;
+    if (!plugins || typeof plugins !== "object" || Array.isArray(plugins))
+      return null;
+    return Object.keys(plugins).sort();
+  } catch {
+    return null;
+  }
+}
+function resolvePlugins(plugins, installed) {
+  const entries = plugins.filter((entry) => typeof entry === "string");
+  const matches = (entry, id) => entry.includes("@") ? entry === id : entry === id.split("@")[0];
+  return {
+    disabled: installed.filter((id) => !ALWAYS_KEPT_PLUGIN_IDS.includes(id) && !entries.some((entry) => matches(entry, id))),
+    unmatched: entries.filter((entry) => !installed.some((id) => matches(entry, id)))
+  };
+}
+function buildBotSettings(i) {
+  const script = (name) => `'${sq(join(i.sentinelDir, name))}'`;
+  const run = (command) => [{ type: "command", command }];
+  const botHook = (event, type) => run(`${script("bot-hook.sh")} ${event} '${sq(i.botName)}'${type ? ` ${type}` : ""}`);
+  const hooks = {
+    SessionStart: [{ matcher: "", hooks: botHook("session-start") }],
+    Stop: [{ hooks: botHook("stop") }],
+    StopFailure: FAILURE_TYPES.map((type) => ({ matcher: type, hooks: botHook("stop-failure", type) })),
+    UserPromptSubmit: [{ hooks: [{ ...botHook("prompt")[0], timeout: 15 }] }]
+  };
+  if (i.approval) {
+    hooks.PreToolUse = [{
+      matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit",
+      hooks: [{ type: "command", command: script("discord-approve.sh"), timeout: 300 }]
+    }];
+  }
+  const runDir = runDirFor(i.botName, i.sentinelDir);
+  const allow = [
+    ...["sleep", "new", "continue"].map((name) => `Bash(touch '${sq(join(runDir, name))}')`),
+    ...(i.projectNames ?? []).map((name) => `Bash(touch '${sq(join(runDir, "switch", name))}')`),
+    `Bash(${script("note")} '${sq(i.botName)}' *)`
+  ];
+  const inbound = sessionMessages(i.sessionMessages);
+  const settings = { permissions: { allow }, hooks, ...inbound ? { crossSessionInbound: inbound } : {} };
+  if (i.plugins && i.installedPlugins) {
+    const { disabled } = resolvePlugins(i.plugins, i.installedPlugins);
+    return { ...settings, enabledPlugins: Object.fromEntries(disabled.map((id) => [id, false])) };
+  }
+  return settings;
+}
+
 // src/messages.ts
 var MESSAGES = {
   wake_ack: `Waking **{label}**\u2026 I'll answer your message as soon as I'm up.
@@ -1034,7 +1110,6 @@ var listsScreen = (ids, botName) => ids.some((id) => id.slice(id.indexOf(".") + 
 function adoptionVerdict(screenIds, botName) {
   return screenIds && !listsScreen(screenIds, botName) ? "stale" : "adopt";
 }
-var sq = (s) => s.replace(/'/g, "'\\''");
 function projectSessionsDir(projectDir, claudeDir = join(homedir(), ".claude")) {
   const slug = projectDir.replace(/\/+$/, "").replace(/[^a-zA-Z0-9]/g, "-");
   return join(claudeDir, "projects", slug);
@@ -1408,79 +1483,6 @@ function lookUpDmChannel(botName, state, io, owner) {
   }).catch((err) => failed(err.message)).finally(() => {
     state.dmLookup = false;
   });
-}
-var FAILURE_TYPES = [
-  "rate_limit",
-  "authentication_failed",
-  "oauth_org_not_allowed",
-  "account_on_hold",
-  "billing_error",
-  "invalid_request",
-  "model_not_found",
-  "server_error",
-  "max_output_tokens",
-  "cloud_credential_error",
-  "unknown"
-];
-function validPlugins(value) {
-  return Array.isArray(value) && value.every((entry) => typeof entry === "string") ? value : null;
-}
-function sessionMessages(value) {
-  return value === "accept" || value === "refuse" ? value : null;
-}
-function sessionMessagesProblem(botName, value) {
-  if (value === undefined || value === null || sessionMessages(value))
-    return null;
-  return `[${botName}] session_messages must be "accept" or "refuse" \u2014 ignored`;
-}
-var ALWAYS_KEPT_PLUGIN_IDS = ["discord@claude-plugins-official", "remember@claude-plugins-official"];
-function readInstalledPluginIds(path = join(PLUGINS_DIR, "installed_plugins.json")) {
-  try {
-    const plugins = JSON.parse(readFileSync(path, "utf8"))?.plugins;
-    if (!plugins || typeof plugins !== "object" || Array.isArray(plugins))
-      return null;
-    return Object.keys(plugins).sort();
-  } catch {
-    return null;
-  }
-}
-function resolvePlugins(plugins, installed) {
-  const entries = plugins.filter((entry) => typeof entry === "string");
-  const matches = (entry, id) => entry.includes("@") ? entry === id : entry === id.split("@")[0];
-  return {
-    disabled: installed.filter((id) => !ALWAYS_KEPT_PLUGIN_IDS.includes(id) && !entries.some((entry) => matches(entry, id))),
-    unmatched: entries.filter((entry) => !installed.some((id) => matches(entry, id)))
-  };
-}
-function buildBotSettings(i) {
-  const script = (name) => `'${sq(join(i.sentinelDir, name))}'`;
-  const run = (command) => [{ type: "command", command }];
-  const botHook = (event, type) => run(`${script("bot-hook.sh")} ${event} '${sq(i.botName)}'${type ? ` ${type}` : ""}`);
-  const hooks = {
-    SessionStart: [{ matcher: "", hooks: botHook("session-start") }],
-    Stop: [{ hooks: botHook("stop") }],
-    StopFailure: FAILURE_TYPES.map((type) => ({ matcher: type, hooks: botHook("stop-failure", type) })),
-    UserPromptSubmit: [{ hooks: [{ ...botHook("prompt")[0], timeout: 15 }] }]
-  };
-  if (i.approval) {
-    hooks.PreToolUse = [{
-      matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit",
-      hooks: [{ type: "command", command: script("discord-approve.sh"), timeout: 300 }]
-    }];
-  }
-  const runDir = runDirFor(i.botName, i.sentinelDir);
-  const allow = [
-    ...["sleep", "new", "continue"].map((name) => `Bash(touch '${sq(join(runDir, name))}')`),
-    ...(i.projectNames ?? []).map((name) => `Bash(touch '${sq(join(runDir, "switch", name))}')`),
-    `Bash(${script("note")} '${sq(i.botName)}' *)`
-  ];
-  const inbound = sessionMessages(i.sessionMessages);
-  const settings = { permissions: { allow }, hooks, ...inbound ? { crossSessionInbound: inbound } : {} };
-  if (i.plugins && i.installedPlugins) {
-    const { disabled } = resolvePlugins(i.plugins, i.installedPlugins);
-    return { ...settings, enabledPlugins: Object.fromEntries(disabled.map((id) => [id, false])) };
-  }
-  return settings;
 }
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function readSessionPin(runDir) {

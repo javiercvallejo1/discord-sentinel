@@ -74,6 +74,8 @@ bun run deploy:test ~/.claude/discord-sentinel-test
 
 ## A pull request needs
 
+One approving review, and:
+
 - A test written first, that fails without your change.
 - A line in [CHANGELOG.md](CHANGELOG.md), under the version in progress. Its heading must match the version in `package.json` and `.claude-plugin/plugin.json`.
 - A built `sentinel/sentinel.ts`.

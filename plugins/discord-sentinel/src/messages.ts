@@ -35,6 +35,7 @@ export const MESSAGES: Record<string, string> = {
   note_wake_lost: '⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.',
   note_given_up: '⚠️ **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.',
   note_repeat_given_up: '⚠️ **{label}** did not get through a repeating note in 3 tries: {what}\nIt is due again {when}.',
+  note_waiting: '⏳ **{label}** has not taken {what}, due more than 30 minutes ago. It is waiting and nothing is lost. Send **/sleep** to end the session: the bot then wakes for it.',
   notes_held: '⚠️ **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.',
   notes_list: '**{label}** has {n} pending:',
   notes_none: '**{label}** has no notes pending.',

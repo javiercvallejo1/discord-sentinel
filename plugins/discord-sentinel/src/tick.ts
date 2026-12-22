@@ -11,6 +11,7 @@ const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end t
 export const NOTE_TYPE_RETRY_MS = 60_000
 export const NOTE_TYPE_BLOCKED_MS = 10 * 60_000  // Not typed for this long: the session may be restarted for the note
 export const NOTE_RECEIPT_MS = 60_000  // The prompt hook runs at once, also in the middle of a turn
+export const NOTE_OVERDUE_MS = 30 * 60_000  // A note an awake bot has not taken by then: the owner is told
 export const SETTINGS_IDLE_MS = 5000  // How long after a turn a saved model or effort may end the session
 // A goal's loop can stall with the goal still set, so it holds a session only this long
 export const GOAL_STALL_MS = 10 * 60_000

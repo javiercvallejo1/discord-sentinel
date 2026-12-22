@@ -82,9 +82,10 @@ export interface BotState {
   noteWakes?: number[]  // Starts of the note wakes of the last 24 hours
   noteRetryAt?: number  // After a note wake that did not get through: no other before this
   noteAttempts?: Map<string, number>  // Note id → wakes that carried it and never became ready
-  noteByKill?: Set<string>  // Note ids typed with no receipt: the session is restarted for them instead
+  noteByKill?: Map<string, number>  // Note id → when its typed line got no receipt: restart for it if idle
   noteNext?: Map<string, number>  // Repeating notes that could not be rewritten → not before this
   notesHeldAt?: number  // When the owner was last told that notes are held back
+  noteWaitingTold?: Set<string>  // "<id>@<due>" of the notes the owner was told are waiting
 }
 
 export function newBotState(config: BotConfig): BotState {

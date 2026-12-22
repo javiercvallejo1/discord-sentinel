@@ -19,7 +19,7 @@ import { listsScreen, dropStaleLock, killSession } from './locks.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'
 import { checkScreen, gatherTick } from './monitor-inputs.ts'
-import { settleTypedNote, deliverByTyping } from './note-delivery.ts'
+import { settleTypedNote, deliverByTyping, reportWaitingNotes } from './note-delivery.ts'
 import { notifyBot } from './notify.ts'
 import { runDirFor } from './paths.ts'
 import {
@@ -98,11 +98,15 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     const noteWake = looking && !state.typedNote ? noteWakeNow(botName, state, io) : undefined
     input.noteDue = state.status === 'active' && !!noteWake
     if (input.noteDue) {
-      const typable = !!io.typeLine && hasPromptHook(botName) && !noteWake!.notes.some(n => state.noteByKill?.has(n.id))
+      const typable = !!io.typeLine && hasPromptHook(botName)
+      const lostAt = Math.max(...noteWake!.notes.map(n => state.noteByKill?.get(n.id) ?? -Infinity))
+      const lost = lostAt > -Infinity
       const blocked = state.noteTypeBlockedSince !== undefined && input.now - state.noteTypeBlockedSince >= NOTE_TYPE_BLOCKED_MS
-      input.noteByTyping = typable && input.readyAt !== undefined && !blocked
+      input.noteByTyping = typable && !lost && input.readyAt !== undefined && !blocked
+      // After a lost receipt an idle session is restarted; one that is not idle is typed at again in time.
+      const again = !lost || (input.now - lostAt >= NOTE_TYPE_BLOCKED_MS && activityOf(input) !== 'idle')
       // One delivery at a time: noteLaunch holds the notes of one.
-      input.typeNote = typable && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
+      input.typeNote = typable && again && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
     }
     const awake = state.status === 'active' && input.sessionActive
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined
@@ -195,6 +199,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         if (answersWake) state.pendingWake = undefined
       }
       if (type === 'note') await deliverByTyping(botName, state, io, noteWake!)
+      if (awake && !kill) reportWaitingNotes(botName, state, io, input.now)
     }
   } finally {
     state.tickRunning = false

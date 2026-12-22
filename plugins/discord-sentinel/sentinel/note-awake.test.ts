@@ -224,6 +224,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
     if (state.noteTypeRetryAt !== undefined) state.noteTypeRetryAt -= ms
     if (state.noteTypeBlockedSince !== undefined) state.noteTypeBlockedSince -= ms
     if (state.noteRetryAt !== undefined) state.noteRetryAt -= ms
+    for (const [id, at] of state.noteByKill ?? []) state.noteByKill!.set(id, at - ms)
     state.noteWakes = state.noteWakes?.map(at => at - ms)
   }
 
@@ -369,14 +370,99 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
     expect(sent).toEqual([])
     later(2000)
     await tick()
-    expect(sent).toEqual([msg('note_wake_lost', { what: 'a note left on this computer' })])
+    const what = { what: 'a note left on this computer' }
+    expect(sent).toEqual([msg('note_wake_lost', what), msg('note_waiting', what)])
     expect([existsSync(join(run(), 'note.txt')), state.noteAttempts?.get(note().id), left()]).toEqual([false, 1, 1])
     later(16 * 60_000)
+    turnOver(61)
+    await tick()
+    expect([typed.length, running()]).toEqual([1, false])
+  })
+
+  /** As while a helper runs: the turn is over, but the session never says it is idle. */
+  const helperOpen = () => rmSync(join(run(), 'stopped-at'))
+  const loseReceipt = async () => { later(61_000); await tick() }
+
+  test('v26 types again for a session that is never idle, up to the limit of tries', async () => {
+    helperOpen()
+    await tick()
+    for (let tries = 1; tries <= 3; tries++) {
+      expect([typed.length, running(), left()]).toEqual([tries, true, 1])
+      await loseReceipt()
+      later(16 * 60_000)
+      await tick()
+    }
+    expect([typed.length, running(), left()]).toEqual([3, true, 0])
+    expect(existsSync(join(run(), 'notes', `${note().id}.json.failed`))).toBe(true)
+  })
+
+  test('v26 does not type again within ten minutes of the lost receipt', async () => {
+    helperOpen()
+    await tick()
+    await loseReceipt()
+    state.noteRetryAt = undefined  // The spacing of wakes is longer: without it
+    later(9 * 60_000)
+    await tick()
+    expect(typed).toHaveLength(1)
+    later(60_000)
+    await tick()
+    expect(typed).toHaveLength(2)
+  })
+
+  test('v26 restarts rather than types again when the session has gone idle', async () => {
+    busy()
+    await tick()
+    await loseReceipt()
+    later(16 * 60_000)
+    turnOver(30)  // Idle, but not yet for long enough to be ended
     await tick()
     expect([typed.length, running()]).toEqual([1, true])
     turnOver(61)
     await tick()
     expect([typed.length, running()]).toEqual([1, false])
+  })
+
+  const waiting = () => sent.filter(m => m === msg('note_waiting', { what: 'a note left on this computer' }))
+  const dueAgo = (minutes: number) => putNote(run(), noteOf(1, { due: Date.now() - minutes * 60_000 }))
+
+  test('v26 tells the owner once that a note is waiting, and ends nothing', async () => {
+    answer = 'not-now'
+    helperOpen()
+    dueAgo(29)
+    await tick(2)
+    expect(sent).toEqual([])
+    dueAgo(31)
+    await tick(3)
+    later(16 * 60_000)
+    await tick()
+    expect([sent.length, waiting().length, running(), left()]).toEqual([1, 1, true, 1])
+    dueAgo(32)  // Due at another time, as a repeating note is
+    await tick(2)
+    expect(waiting()).toHaveLength(2)
+  })
+
+  test('v26 counts the half hour from the start of the session', async () => {
+    answer = 'not-now'
+    helperOpen()
+    state.sessionStartedAt = Date.now() - 29 * 60_000
+    signal('ready', 60)
+    await tick(2)
+    expect(sent).toEqual([])
+  })
+
+  test('v26 says nothing of a note on its way', async () => {
+    helperOpen()
+    await tick(2)
+    receipt(1)
+    await tick(2)
+    expect([typed.length, sent]).toEqual([1, []])
+  })
+
+  test('v26 says nothing more when the notes are held for the limit', async () => {
+    helperOpen()
+    state.noteWakes = Array.from({ length: 6 }, () => Date.now() - 5 * 60_000)
+    await tick(2)
+    expect(sent).toEqual([msg('notes_held')])
   })
 
   test('after a daemon restart the note is still there, and is typed once more', async () => {
@@ -400,7 +486,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
 
   test('v242b a delivered repeating note is due again, not deleted', async () => {
     putNote(run(), daily())
-    state.noteByKill = new Set([])
+    state.noteByKill = new Map()
     await tick()
     receipt(20)
     turnOver(6)

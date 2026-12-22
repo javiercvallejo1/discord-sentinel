@@ -945,6 +945,7 @@ Send **/sleep** to end the session.`,
   note_given_up: "\u26A0\uFE0F **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.",
   note_repeat_given_up: `\u26A0\uFE0F **{label}** did not get through a repeating note in 3 tries: {what}
 It is due again {when}.`,
+  note_waiting: "\u23F3 **{label}** has not taken {what}, due more than 30 minutes ago. It is waiting and nothing is lost. Send **/sleep** to end the session: the bot then wakes for it.",
   notes_held: "\u26A0\uFE0F **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.",
   notes_list: "**{label}** has {n} pending:",
   notes_none: "**{label}** has no notes pending.",
@@ -1560,6 +1561,7 @@ var NOTE_IDLE_GRACE_MS = 60000;
 var NOTE_TYPE_RETRY_MS = 60000;
 var NOTE_TYPE_BLOCKED_MS = 10 * 60000;
 var NOTE_RECEIPT_MS = 60000;
+var NOTE_OVERDUE_MS = 30 * 60000;
 var SETTINGS_IDLE_MS = 5000;
 var GOAL_STALL_MS = 10 * 60000;
 var ACCOUNT_FAILURES = ["oauth_org_not_allowed", "account_on_hold"];
@@ -2658,9 +2660,9 @@ function settleTypedNote(botName, state, io, i) {
     } else if (i.sessionActive && i.now - typed.at >= NOTE_RECEIPT_MS) {
       state.typedNote = undefined;
       rmSync10(join17(runDirFor(botName), "note.txt"), { force: true });
-      state.noteByKill ??= new Set;
+      state.noteByKill ??= new Map;
       for (const { id } of typed.wake.notes)
-        state.noteByKill.add(id);
+        state.noteByKill.set(id, i.now);
       lostNoteWake(botName, state, io, typed.wake);
     }
   }
@@ -2670,6 +2672,18 @@ function settleTypedNote(botName, state, io, i) {
   if (!i.sessionActive || activityOf(i) !== "working" && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS) {
     deleteDeliveredNotes(botName, state);
   }
+}
+function reportWaitingNotes(botName, state, io, now) {
+  if (state.typedNote || state.noteLaunch)
+    return;
+  const since = state.sessionStartedAt ?? now;
+  const waiting = pendingNotes(botName).filter((n) => now - Math.max(n.due, since) >= NOTE_OVERDUE_MS && now >= (state.noteNext?.get(n.id) ?? 0) && !state.noteWaitingTold?.has(`${n.id}@${n.due}`));
+  if (!waiting.length || noteGate(state.noteWakes ?? [], now) === "limit")
+    return;
+  state.noteWaitingTold ??= new Set;
+  for (const { id, due } of waiting)
+    state.noteWaitingTold.add(`${id}@${due}`);
+  notifyBot(botName, state, "note_waiting", io, { urgent: true, vars: { what: noteWhat(waiting) } });
 }
 
 // src/monitor-inputs.ts
@@ -2947,10 +2961,13 @@ async function monitorTick(botName, state, io = monitorIO) {
     const noteWake = looking && !state.typedNote ? noteWakeNow(botName, state, io) : undefined;
     input.noteDue = state.status === "active" && !!noteWake;
     if (input.noteDue) {
-      const typable = !!io.typeLine && hasPromptHook(botName) && !noteWake.notes.some((n) => state.noteByKill?.has(n.id));
+      const typable = !!io.typeLine && hasPromptHook(botName);
+      const lostAt = Math.max(...noteWake.notes.map((n) => state.noteByKill?.get(n.id) ?? -Infinity));
+      const lost = lostAt > -Infinity;
       const blocked = state.noteTypeBlockedSince !== undefined && input.now - state.noteTypeBlockedSince >= NOTE_TYPE_BLOCKED_MS;
-      input.noteByTyping = typable && input.readyAt !== undefined && !blocked;
-      input.typeNote = typable && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0);
+      input.noteByTyping = typable && !lost && input.readyAt !== undefined && !blocked;
+      const again = !lost || input.now - lostAt >= NOTE_TYPE_BLOCKED_MS && activityOf(input) !== "idle";
+      input.typeNote = typable && again && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0);
     }
     const awake = state.status === "active" && input.sessionActive;
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined;
@@ -3044,6 +3061,8 @@ async function monitorTick(botName, state, io = monitorIO) {
       }
       if (type === "note")
         await deliverByTyping(botName, state, io, noteWake);
+      if (awake && !kill)
+        reportWaitingNotes(botName, state, io, input.now);
     }
   } finally {
     state.tickRunning = false;

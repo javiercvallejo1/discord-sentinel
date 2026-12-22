@@ -111,6 +111,7 @@ var isNotesWake = (wake) => ("kind" in wake);
 
 // src/log.ts
 var LOG_KEEP_DAYS = 30;
+var HOUR_MS = 60 * 60000;
 var DAY_MS = 24 * 60 * 60 * 1000;
 var TOKEN_SHAPE_RE = /[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/g;
 function redactSecrets(text, knownSecrets = []) {
@@ -1976,7 +1977,6 @@ var NOTE_WAKE_SPACING_MS = 60000;
 var NOTE_RETRY_AFTER_MS = 900000;
 var NOTE_WAKES_PER_HOUR = 6;
 var NOTE_WAKES_PER_DAY = 24;
-var HOUR_MS = 60 * 60000;
 function notesForOneWake(due) {
   let total = 0;
   let count = 0;

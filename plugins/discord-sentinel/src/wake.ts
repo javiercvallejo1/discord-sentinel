@@ -15,7 +15,7 @@ import {
 } from './commands.ts'
 import { DM_CHANNEL_RE, rememberDmChannel, knownDmChannel, lookUpDmChannel } from './dm-channel.ts'
 import { killSession, getLockPath } from './locks.ts'
-import { log, DAY_MS } from './log.ts'
+import { log, DAY_MS, HOUR_MS } from './log.ts'
 import { renderMessage } from './messages.ts'
 import type { MonitorIO } from './monitor.ts'
 import {
@@ -29,7 +29,6 @@ import {
   noteWhat,
   pendingNotes,
   noteGate,
-  HOUR_MS,
   notesForOneWake,
 } from './notes.ts'
 import { notifyBot } from './notify.ts'

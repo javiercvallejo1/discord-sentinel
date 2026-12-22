@@ -7,6 +7,7 @@ import { bots } from './state.ts'
 
 // Daily logs older than this are deleted at boot and then once a day.
 const LOG_KEEP_DAYS = 30
+export const HOUR_MS = 60 * 60_000
 export const DAY_MS = 24 * 60 * 60 * 1000
 
 // ── Logging ────────────────────────────────────────────────────────────────────

@@ -1,9 +1,9 @@
-// A bot's notes: reading them, when they are due, and delivering them.
+// A bot's notes: their files, the texts about them, when they are due and the limits on note wakes.
 
 import { readFileSync, writeFileSync, unlinkSync, readdirSync, lstatSync, rmSync, renameSync } from 'fs'
 import { join } from 'path'
 import { noteSource } from './claude/wake-text.ts'
-import { log, DAY_MS } from './log.ts'
+import { log, DAY_MS, HOUR_MS } from './log.ts'
 import { renderMessage } from './messages.ts'
 import { SENTINEL_DIR, runDirFor } from './paths.ts'
 import type { BotState } from './state.ts'
@@ -185,7 +185,6 @@ const NOTE_WAKE_SPACING_MS = 60_000
 export const NOTE_RETRY_AFTER_MS = 900_000
 const NOTE_WAKES_PER_HOUR = 6
 const NOTE_WAKES_PER_DAY = 24
-export const HOUR_MS = 60 * 60_000
 
 /** The notes one wake carries: the due ones in order, up to either limit, and always one. */
 export function notesForOneWake(due: Note[]): Note[] {

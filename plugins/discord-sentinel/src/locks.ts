@@ -89,10 +89,3 @@ export const listsScreen = (ids: string[], botName: string) =>
 export function adoptionVerdict(screenIds: string[] | null, botName: string): 'adopt' | 'stale' {
   return screenIds && !listsScreen(screenIds, botName) ? 'stale' : 'adopt'
 }
-
-function removeLock(botName: string) {
-  try {
-    unlinkSync(getLockPath(botName))
-    log(`[${botName}] Lock removed`)
-  } catch {}
-}

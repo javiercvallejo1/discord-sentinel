@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.6.0-beta.1] - 2026-12-22
+
+A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands also reach sessions that are already running.
+
+### Added
+
+- **`/compact` from Discord** compacts an awake bot's conversation and answers with the size before and after, such as `117k → 35k`.
+- **`/goal <text>` from Discord** keeps a bot working until the goal is met; the bot then tells you the result. It wakes a sleeping bot. `/goal` shows the goal and the last check, `/goal clear` ends it, and `/status` shows an active one. A goal outlives `/sleep`: the next message carries it on.
+- When a note has been due for 30 minutes and an awake bot has not taken it, you are told, once.
+
+### Fixed
+
+- **A note no longer waits for ever for a busy bot.** After a typed line that got no answer, the sentinel types it again later instead of only waiting for the bot to be idle, which one with a helper open never was.
+- A bot working towards a goal is no longer ended between two turns for a note, a changed setting or the idle timeout, unless it has been still for 10 minutes or Claude Code has paused the goal. A note it has taken no longer holds back the next one.
+- A `/compact` typed in the session no longer makes the bot look busy until its next message.
+- Nothing is typed over a panel that says "esc to close".
+
 ## [2.5.0] - 2026-12-23
 
 Updating from 2.4 needs nothing in `bots.json`: `/update`. The bots behave as in 2.4.3: this release changes how the daemon is built, not what it does.

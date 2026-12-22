@@ -933,72 +933,6 @@ function chooseResume(i) {
   return { kind: "pinned", sessionId: i.pin.sessionId };
 }
 
-// src/dm-channel.ts
-var DM_CHANNEL_RE = /^\d{17,20}$/;
-var DM_LOOKUP_RETRY_MS = 60000;
-var DM_LOOKUP_LOG_MS = 10 * 60000;
-var dmChannelFile = (botName) => join(runDirFor(botName), "dm-channel");
-function rememberDmChannel(botName, state, id, owner) {
-  state.dmChannel = { id, owner };
-  try {
-    ensurePrivateDir(RUN_DIR);
-    ensurePrivateDir(runDirFor(botName));
-    writePrivateFile(dmChannelFile(botName), `${id}
-`);
-  } catch (err) {
-    log(`[${botName}] Could not save the DM channel: ${err.message}`);
-  }
-}
-function knownDmChannel(botName, state, owner) {
-  if (state.dmChannel?.owner === owner)
-    return state.dmChannel.id;
-  try {
-    const id = readFileSync(dmChannelFile(botName), "utf8").split(`
-`)[0];
-    if (!DM_CHANNEL_RE.test(id))
-      return;
-    state.dmChannel = { id, owner };
-    return id;
-  } catch {
-    return;
-  }
-}
-function forgetDmChannels(botNames, owner) {
-  if (owner === null)
-    return;
-  let previous = "";
-  try {
-    previous = readFileSync(join(SENTINEL_DIR, ".owner"), "utf8").trim();
-  } catch {}
-  if (previous === owner)
-    return;
-  for (const name of botNames)
-    rmSync(dmChannelFile(name), { force: true });
-}
-function lookUpDmChannel(botName, state, io, owner) {
-  if (!io.openDm || state.dmLookup || Date.now() - (state.dmLookupFailedAt ?? 0) < DM_LOOKUP_RETRY_MS)
-    return;
-  state.dmLookup = true;
-  const { token } = state.config;
-  const failed = (why) => {
-    state.dmLookupFailedAt = Date.now();
-    if (Date.now() - (state.dmLookupLoggedAt ?? 0) < DM_LOOKUP_LOG_MS)
-      return;
-    state.dmLookupLoggedAt = Date.now();
-    log(`[${botName}] Could not look up the owner's DM channel, so notes wait: ${why}`);
-  };
-  io.openDm(state.config, owner).then((id) => {
-    if (state.config.token !== token || io.ownerId?.() !== owner)
-      return;
-    if (id && DM_CHANNEL_RE.test(id))
-      rememberDmChannel(botName, state, id, owner);
-    else
-      failed("Discord returned no channel");
-  }).catch((err) => failed(err.message)).finally(() => {
-    state.dmLookup = false;
-  });
-}
-
 // src/screen.ts
 var screenNameFor = (botName) => `claude-${botName}`;
 function matchScreenSessions(lsOutput, screenName) {
@@ -1105,6 +1039,58 @@ function dropStaleLock(botName) {
 var listsScreen = (ids, botName) => ids.some((id) => id.slice(id.indexOf(".") + 1) === screenNameFor(botName));
 function adoptionVerdict(screenIds, botName) {
   return screenIds && !listsScreen(screenIds, botName) ? "stale" : "adopt";
+}
+
+// src/discord-api.ts
+var DISCORD_API = "https://discord.com/api/v10";
+var DISCORD_TIMEOUT_MS = 1e4;
+async function openDmChannel(token, ownerId) {
+  const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
+    method: "POST",
+    headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ recipient_id: ownerId }),
+    signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
+  });
+  const dm = await res.json();
+  return typeof dm?.id === "string" && dm.id ? dm.id : null;
+}
+async function sendReply(token, to, content) {
+  try {
+    const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
+      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
+    });
+    if (!res.ok)
+      log(`Reply failed: HTTP ${res.status}`);
+    return res.ok;
+  } catch (err) {
+    log(`Reply failed: ${err.message}`);
+    return false;
+  }
+}
+async function notifyOwner(message, viaBot, replyTo) {
+  if (!poolConfig.owner_id)
+    return;
+  const token = viaBot?.token ?? bots.values().next().value?.config.token;
+  if (!token)
+    return;
+  if (replyTo && await sendReply(token, replyTo, message))
+    return;
+  try {
+    const channel = await openDmChannel(token, poolConfig.owner_id);
+    if (!channel)
+      return;
+    await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: message }),
+      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
+    });
+  } catch (err) {
+    log(`Health notification failed: ${err.message}`);
+  }
 }
 
 // src/wake.ts
@@ -3001,56 +2987,131 @@ function pruneOldLogs() {
     log(`Pruned ${removed.length} log file(s) older than ${LOG_KEEP_DAYS} days`);
 }
 
-// src/discord-api.ts
-var DISCORD_API = "https://discord.com/api/v10";
-var DISCORD_TIMEOUT_MS = 1e4;
-async function openDmChannel(token, ownerId) {
-  const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
-    method: "POST",
-    headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ recipient_id: ownerId }),
-    signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
-  });
-  const dm = await res.json();
-  return typeof dm?.id === "string" && dm.id ? dm.id : null;
-}
-async function sendReply(token, to, content) {
+// src/dm-channel.ts
+var DM_CHANNEL_RE = /^\d{17,20}$/;
+var DM_LOOKUP_RETRY_MS = 60000;
+var DM_LOOKUP_LOG_MS = 10 * 60000;
+var dmChannelFile = (botName) => join(runDirFor(botName), "dm-channel");
+function rememberDmChannel(botName, state, id, owner) {
+  state.dmChannel = { id, owner };
   try {
-    const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
-      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
-    });
-    if (!res.ok)
-      log(`Reply failed: HTTP ${res.status}`);
-    return res.ok;
+    ensurePrivateDir(RUN_DIR);
+    ensurePrivateDir(runDirFor(botName));
+    writePrivateFile(dmChannelFile(botName), `${id}
+`);
   } catch (err) {
-    log(`Reply failed: ${err.message}`);
-    return false;
+    log(`[${botName}] Could not save the DM channel: ${err.message}`);
   }
 }
-async function notifyOwner(message, viaBot, replyTo) {
-  if (!poolConfig.owner_id)
-    return;
-  const token = viaBot?.token ?? bots.values().next().value?.config.token;
-  if (!token)
-    return;
-  if (replyTo && await sendReply(token, replyTo, message))
-    return;
+function knownDmChannel(botName, state, owner) {
+  if (state.dmChannel?.owner === owner)
+    return state.dmChannel.id;
   try {
-    const channel = await openDmChannel(token, poolConfig.owner_id);
-    if (!channel)
+    const id = readFileSync(dmChannelFile(botName), "utf8").split(`
+`)[0];
+    if (!DM_CHANNEL_RE.test(id))
       return;
-    await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
-      method: "POST",
-      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: message }),
-      signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
-    });
-  } catch (err) {
-    log(`Health notification failed: ${err.message}`);
+    state.dmChannel = { id, owner };
+    return id;
+  } catch {
+    return;
   }
+}
+function forgetDmChannels(botNames, owner) {
+  if (owner === null)
+    return;
+  let previous = "";
+  try {
+    previous = readFileSync(join(SENTINEL_DIR, ".owner"), "utf8").trim();
+  } catch {}
+  if (previous === owner)
+    return;
+  for (const name of botNames)
+    rmSync(dmChannelFile(name), { force: true });
+}
+function lookUpDmChannel(botName, state, io, owner) {
+  if (!io.openDm || state.dmLookup || Date.now() - (state.dmLookupFailedAt ?? 0) < DM_LOOKUP_RETRY_MS)
+    return;
+  state.dmLookup = true;
+  const { token } = state.config;
+  const failed = (why) => {
+    state.dmLookupFailedAt = Date.now();
+    if (Date.now() - (state.dmLookupLoggedAt ?? 0) < DM_LOOKUP_LOG_MS)
+      return;
+    state.dmLookupLoggedAt = Date.now();
+    log(`[${botName}] Could not look up the owner's DM channel, so notes wait: ${why}`);
+  };
+  io.openDm(state.config, owner).then((id) => {
+    if (state.config.token !== token || io.ownerId?.() !== owner)
+      return;
+    if (id && DM_CHANNEL_RE.test(id))
+      rememberDmChannel(botName, state, id, owner);
+    else
+      failed("Discord returned no channel");
+  }).catch((err) => failed(err.message)).finally(() => {
+    state.dmLookup = false;
+  });
+}
+
+// src/channels.ts
+function updateAllowlist(allowFrom, owner, previousOwner) {
+  if (!owner && !previousOwner)
+    return null;
+  const current = Array.isArray(allowFrom) ? allowFrom : [];
+  const next = current.filter((id) => id === owner || !previousOwner || id !== previousOwner);
+  if (owner && !next.includes(owner))
+    next.push(owner);
+  return next.length === current.length && next.every((id, i) => id === current[i]) ? null : next;
+}
+function allowOwner(botName, accessFile, owner, previousOwner) {
+  try {
+    const access = JSON.parse(readFileSync(accessFile, "utf8"));
+    const allowFrom = updateAllowlist(access.allowFrom, owner, previousOwner);
+    if (!allowFrom)
+      return;
+    writePrivateFile(accessFile, JSON.stringify({ ...access, allowFrom }, null, 2));
+    log(`[${botName}] Updated the owner in access.json`);
+  } catch (err) {
+    log(`[${botName}] Left access.json as it is: ${err.message}`);
+  }
+}
+function provisionChannels(registry, owner) {
+  const entries = Object.entries(registry);
+  if (!entries.length)
+    return;
+  const record = join(SENTINEL_DIR, ".owner");
+  let previousOwner = "";
+  try {
+    previousOwner = readFileSync(record, "utf8").trim();
+  } catch {}
+  for (const [name, config] of entries)
+    provisionChannel(name, config, owner, previousOwner);
+  forgetDmChannels(entries.map(([name]) => name), owner);
+  if (owner !== null)
+    writePrivateFile(record, `${owner}
+`);
+}
+function provisionChannel(botName, config, owner, previousOwner) {
+  const channelDir = join(CHANNELS_DIR, `discord-${botName}`);
+  mkdirSync(channelDir, { recursive: true, mode: 448 });
+  const envFile = join(channelDir, ".env");
+  writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}
+`);
+  const accessFile = join(channelDir, "access.json");
+  if (existsSync(accessFile)) {
+    if (owner !== null)
+      allowOwner(botName, accessFile, owner, previousOwner);
+  } else if (owner) {
+    writePrivateFile(accessFile, JSON.stringify({
+      dmPolicy: "allowlist",
+      allowFrom: [owner],
+      groups: {},
+      pending: {}
+    }, null, 2));
+  }
+  mkdirSync(join(channelDir, "approved"), { recursive: true });
+  mkdirSync(join(channelDir, "inbox"), { recursive: true });
+  log(`[${botName}] Channel config provisioned at ${channelDir}`);
 }
 
 // src/sync.ts
@@ -3374,65 +3435,6 @@ function selfCheckDaemon(cwd, file) {
 }
 
 // src/sentinel.ts
-function updateAllowlist(allowFrom, owner, previousOwner) {
-  if (!owner && !previousOwner)
-    return null;
-  const current = Array.isArray(allowFrom) ? allowFrom : [];
-  const next = current.filter((id) => id === owner || !previousOwner || id !== previousOwner);
-  if (owner && !next.includes(owner))
-    next.push(owner);
-  return next.length === current.length && next.every((id, i) => id === current[i]) ? null : next;
-}
-function allowOwner(botName, accessFile, owner, previousOwner) {
-  try {
-    const access = JSON.parse(readFileSync(accessFile, "utf8"));
-    const allowFrom = updateAllowlist(access.allowFrom, owner, previousOwner);
-    if (!allowFrom)
-      return;
-    writePrivateFile(accessFile, JSON.stringify({ ...access, allowFrom }, null, 2));
-    log(`[${botName}] Updated the owner in access.json`);
-  } catch (err) {
-    log(`[${botName}] Left access.json as it is: ${err.message}`);
-  }
-}
-function provisionChannels(registry, owner) {
-  const entries = Object.entries(registry);
-  if (!entries.length)
-    return;
-  const record = join(SENTINEL_DIR, ".owner");
-  let previousOwner = "";
-  try {
-    previousOwner = readFileSync(record, "utf8").trim();
-  } catch {}
-  for (const [name, config] of entries)
-    provisionChannel(name, config, owner, previousOwner);
-  forgetDmChannels(entries.map(([name]) => name), owner);
-  if (owner !== null)
-    writePrivateFile(record, `${owner}
-`);
-}
-function provisionChannel(botName, config, owner, previousOwner) {
-  const channelDir = join(CHANNELS_DIR, `discord-${botName}`);
-  mkdirSync(channelDir, { recursive: true, mode: 448 });
-  const envFile = join(channelDir, ".env");
-  writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}
-`);
-  const accessFile = join(channelDir, "access.json");
-  if (existsSync(accessFile)) {
-    if (owner !== null)
-      allowOwner(botName, accessFile, owner, previousOwner);
-  } else if (owner) {
-    writePrivateFile(accessFile, JSON.stringify({
-      dmPolicy: "allowlist",
-      allowFrom: [owner],
-      groups: {},
-      pending: {}
-    }, null, 2));
-  }
-  mkdirSync(join(channelDir, "approved"), { recursive: true });
-  mkdirSync(join(channelDir, "inbox"), { recursive: true });
-  log(`[${botName}] Channel config provisioned at ${channelDir}`);
-}
 function parseRegistry(text, defaults) {
   let raw;
   try {

@@ -20,9 +20,6 @@ import {
   GatewayIntentBits,
   GatewayDispatchEvents,
   Partials,
-  ChannelType,
-} from 'discord.js'
-import {
   readFileSync,
   writeFileSync,
   mkdirSync,
@@ -42,10 +39,13 @@ import {
   rmSync,
   renameSync,
   realpathSync,
-} from 'fs'
-import { execFile, execFileSync } from 'child_process'
-import { homedir } from 'os'
-import { isAbsolute, join, resolve } from 'path'
+  execFile,
+  execFileSync,
+  homedir,
+  isAbsolute,
+  join,
+  resolve,
+} from './external.ts'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
 /** SENTINEL_DIR as an absolute path; unset or empty means the default install. */

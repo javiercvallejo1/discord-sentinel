@@ -3053,7 +3053,7 @@ async function notifyOwner(message, viaBot, replyTo) {
   }
 }
 
-// src/sentinel.ts
+// src/sync.ts
 var PLUGIN_SYNC_INTERVAL_MS = 60000;
 var SYNC_RETRY_AFTER_MS = 60 * 60000;
 var INSTALL_TIMEOUT_MS = 120000;
@@ -3372,6 +3372,8 @@ function selfCheckDaemon(cwd, file) {
     execFile(process.execPath, [file, "--selfcheck"], { cwd, timeout: SELFCHECK_TIMEOUT_MS }, (err) => err ? reject(err) : resolve2());
   });
 }
+
+// src/sentinel.ts
 function updateAllowlist(allowFrom, owner, previousOwner) {
   if (!owner && !previousOwner)
     return null;

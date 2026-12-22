@@ -152,6 +152,8 @@ export {
   type TranscriptFacts,
   transcriptFacts,
   transcriptActivityAt,
+  type GoalFacts,
+  goalFacts,
 } from './claude/transcript.ts'
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'

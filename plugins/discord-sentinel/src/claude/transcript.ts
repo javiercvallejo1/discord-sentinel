@@ -61,6 +61,76 @@ function factsFrom(lines: string[]): TranscriptFacts {
   return facts
 }
 
+// ── The goal a session is working towards ────────────────────────────────────
+export interface GoalFacts {
+  state: 'active' | 'met' | 'cleared'
+  at: number
+  condition?: string
+  iterations?: number
+  reason?: string
+}
+
+/** The last answer per transcript, and the file time and size it was for. */
+const goalMemo = new Map<string, { mtime: number; size: number; goal: GoalFacts | undefined }>()
+
+/**
+ * The newest goal record, read from the end in growing windows. The record that
+ * clears a goal and some judgements say no condition: an earlier record of the
+ * same goal does.
+ */
+export function goalFacts(path: string): GoalFacts | undefined {
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const { size, mtimeMs: mtime } = fstatSync(fd)
+      const known = goalMemo.get(path)
+      if (known && known.mtime === mtime && known.size === size) return known.goal && { ...known.goal }
+      let goal: GoalFacts | undefined
+      for (const window of TRANSCRIPT_TAIL_WINDOWS) {
+        const start = Math.max(0, size - window)
+        const tail = Buffer.alloc(size - start)
+        const read = readSync(fd, tail, 0, tail.length, start)
+        const lines = tail.toString('utf8', 0, read).split('\n')
+        if (start > 0) lines.shift()  // The read began inside it
+        const found = goalFrom(lines)
+        goal = found.goal
+        if (found.complete || start === 0) break
+      }
+      goalMemo.set(path, { mtime, size, goal })
+      return goal && { ...goal }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/** `complete` says that reading further back could not add anything. */
+function goalFrom(lines: string[]): { goal?: GoalFacts; complete: boolean } {
+  let goal: GoalFacts | undefined
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"goal_status"')) continue
+    let record: any
+    try { record = JSON.parse(lines[i]) } catch { continue }
+    const status = record?.type === 'attachment' ? record.attachment : undefined
+    if (status?.type !== 'goal_status' || typeof status.met !== 'boolean') continue
+    const condition = typeof status.condition === 'string' && status.condition ? status.condition : undefined
+    if (!goal) {
+      const at = Date.parse(record.timestamp)
+      if (Number.isNaN(at)) continue
+      goal = { state: !status.met ? 'active' : status.sentinel === true ? 'cleared' : 'met', at }
+      if (typeof status.iterations === 'number') goal.iterations = status.iterations
+      if (typeof status.reason === 'string') goal.reason = status.reason
+    } else if (status.met) {
+      return { goal, complete: true }  // An earlier goal ends here
+    }
+    if (condition) return { goal: { ...goal, condition }, complete: true }
+    if (status.sentinel === true && !status.met) return { goal, complete: true }  // Where it was set
+  }
+  return { goal, complete: false }
+}
+
 /** The last answer per transcript, and the file time and stop it was for. */
 const transcriptActivityMemo = new Map<string, { mtime: number; since: number; at: number }>()
 

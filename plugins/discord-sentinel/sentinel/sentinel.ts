@@ -1682,6 +1682,72 @@ function factsFrom(lines) {
   }
   return facts;
 }
+var goalMemo = new Map;
+function goalFacts(path) {
+  try {
+    const fd = openSync2(path, "r");
+    try {
+      const { size, mtimeMs: mtime } = fstatSync2(fd);
+      const known = goalMemo.get(path);
+      if (known && known.mtime === mtime && known.size === size)
+        return known.goal && { ...known.goal };
+      let goal;
+      for (const window of TRANSCRIPT_TAIL_WINDOWS) {
+        const start = Math.max(0, size - window);
+        const tail = Buffer.alloc(size - start);
+        const read = readSync(fd, tail, 0, tail.length, start);
+        const lines = tail.toString("utf8", 0, read).split(`
+`);
+        if (start > 0)
+          lines.shift();
+        const found = goalFrom(lines);
+        goal = found.goal;
+        if (found.complete || start === 0)
+          break;
+      }
+      goalMemo.set(path, { mtime, size, goal });
+      return goal && { ...goal };
+    } finally {
+      closeSync2(fd);
+    }
+  } catch {
+    return;
+  }
+}
+function goalFrom(lines) {
+  let goal;
+  for (let i = lines.length - 1;i >= 0; i--) {
+    if (!lines[i].includes('"goal_status"'))
+      continue;
+    let record;
+    try {
+      record = JSON.parse(lines[i]);
+    } catch {
+      continue;
+    }
+    const status = record?.type === "attachment" ? record.attachment : undefined;
+    if (status?.type !== "goal_status" || typeof status.met !== "boolean")
+      continue;
+    const condition = typeof status.condition === "string" && status.condition ? status.condition : undefined;
+    if (!goal) {
+      const at = Date.parse(record.timestamp);
+      if (Number.isNaN(at))
+        continue;
+      goal = { state: !status.met ? "active" : status.sentinel === true ? "cleared" : "met", at };
+      if (typeof status.iterations === "number")
+        goal.iterations = status.iterations;
+      if (typeof status.reason === "string")
+        goal.reason = status.reason;
+    } else if (status.met) {
+      return { goal, complete: true };
+    }
+    if (condition)
+      return { goal: { ...goal, condition }, complete: true };
+    if (status.sentinel === true && !status.met)
+      return { goal, complete: true };
+  }
+  return { goal, complete: false };
+}
 var transcriptActivityMemo = new Map;
 function transcriptActivityAt(path, mtime, since) {
   if (mtime === undefined)
@@ -3802,6 +3868,7 @@ export {
   idleActivityFor,
   hasResumableSession,
   handleWake,
+  goalFacts,
   forgetDmChannels,
   dialogOpen,
   decideTick,

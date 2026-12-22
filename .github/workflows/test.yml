@@ -3,9 +3,10 @@ name: test
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
 
 jobs:
+  # main requires a check with this name.
   test:
     runs-on: ubuntu-latest
     defaults:
@@ -14,7 +15,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
       - run: sudo apt-get update && sudo apt-get install -y screen
       - run: shellcheck -S warning scripts/*.sh
       - run: bun install --frozen-lockfile
-      - run: SENTINEL_DIR=$(mktemp -d) bun test
+      - name: The committed daemon matches its sources
+        run: |
+          bun run build
+          if ! git diff --exit-code --stat -- sentinel/sentinel.ts; then
+            echo "::error::sentinel/sentinel.ts is not what src/ builds. Run \"bun run build\" with bun $(cat ../../.bun-version) and commit the result."
+            exit 1
+          fi
+      # TypeScript is fetched here only: a dev dependency would be downloaded by every install.
+      - name: Type check
+        run: bunx -p typescript@5.9.3 tsc -p tsconfig.json
+      - run: bun run test

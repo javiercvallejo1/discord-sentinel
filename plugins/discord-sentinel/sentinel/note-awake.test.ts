@@ -441,6 +441,15 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
     expect(waiting()).toHaveLength(2)
   })
 
+  // One live bot sat like this for a week: a session from before 2.3.0, with a helper open.
+  test('v26 tells the owner of a note that a session without the prompt hook can never take', async () => {
+    launchedWith({ hooks: { SessionStart: [{ hooks: [{ command: "'/x/bot-hook.sh' session-start 'a'" }] }] } })
+    helperOpen()
+    dueAgo(31)
+    await tick(3)
+    expect([typed.length, waiting().length, running(), left()]).toEqual([0, 1, true, 1])
+  })
+
   test('v26 counts the half hour from the start of the session', async () => {
     answer = 'not-now'
     helperOpen()

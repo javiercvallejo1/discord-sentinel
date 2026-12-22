@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [2.6.0-beta.1] - 2026-12-22
 
-A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands also reach sessions that are already running.
+A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands also reach a running session, if it was started by 2.3.0 or later.
 
 ### Added
 
@@ -14,7 +14,7 @@ A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands 
 
 ### Fixed
 
-- **A note no longer waits for ever for a busy bot.** After a typed line that got no answer, the sentinel types it again later instead of only waiting for the bot to be idle, which one with a helper open never was.
+- **A note no longer waits for ever for a busy bot.** After a typed line that got no answer, the sentinel types it again later instead of only waiting for the bot to be idle, which one with a helper open never was. A session from before 2.3.0 cannot be typed to at all: there you get the notice above.
 - A bot working towards a goal is no longer ended between two turns for a note, a changed setting or the idle timeout, unless it has been still for 10 minutes or Claude Code has paused the goal. A note it has taken no longer holds back the next one.
 - A `/compact` typed in the session no longer makes the bot look busy until its next message.
 - Nothing is typed over a panel that says "esc to close".

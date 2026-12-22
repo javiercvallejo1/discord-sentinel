@@ -1,6 +1,10 @@
 // Typing /goal and /compact at a session's prompt.
 import { describe, expect, test } from 'bun:test'
-import { commandTyped, dialogOpen, goalText, GOAL_MAX, stuffChunks, typeCommand } from './sentinel.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { commandTyped, dialogOpen, goalText, GOAL_MAX, listScreenIds, stuffChunks, typeCommand } from './sentinel.ts'
 import { box, FOOTER, hardcopy, MARK, RULE, TOP } from './test-helpers.ts'
 
 const empty = box('')
@@ -144,4 +148,29 @@ describe('v26 typing a command', () => {
     const words = goal('make esc to cancel work')
     expect((await typing([empty, box(words + ' ')], { typed: words })).result).toBe('sent')
   })
+})
+
+// The owner's text goes through `screen -X stuff`. A screen that read "^M" or "\\015"
+// in it as a key would press Enter before the box is looked at.
+describe('v26 a real screen', () => {
+  test('types every character of a goal as it is', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-stuff-'))
+    const name = `test-stuff-${process.pid}`
+    const got = join(dir, 'got')
+    const line = goal('a^Mb ^C ^[ \\015 \\r \\\\ $HOME ${PATH} `id` "q" \'s\' 100% # ; é … ✅')
+    try {
+      execFileSync('screen', ['-dmS', name, 'bash', '-c', `stty raw -echo; echo up; exec cat > '${got}'`])
+      const read = () => { try { return readFileSync(got, 'utf8') } catch { return undefined } }
+      for (let i = 0; i < 100 && read() === undefined; i++) await Bun.sleep(50)
+      const id = listScreenIds()!.find(id => id.endsWith(`.${name}`))!
+      expect(await typeCommand(id, line)).toBe('not-now')  // No prompt box here
+      const typed = `${line} `
+      for (let i = 0; i < 100 && (read() ?? '').length < typed.length; i++) await Bun.sleep(50)
+      expect(read()!.slice(0, typed.length)).toBe(typed)
+      expect(read()!.slice(typed.length)).toMatch(/^\u0015*$/)  // Then only ^U, no Enter
+    } finally {
+      try { execFileSync('screen', ['-S', name, '-X', 'quit'], { stdio: 'ignore' }) } catch {}
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30000)
 })

@@ -34,8 +34,10 @@ describe('note.sh', () => {
     }))
   })
 
-  function note(args: string[], opts: { stdin?: string; env?: Record<string, string> } = {}) {
-    const r = Bun.spawnSync([join(target, 'note'), ...args], {
+  function note(args: string[], opts: { stdin?: string; env?: Record<string, string>; direct?: boolean } = {}) {
+    // One test runs it directly, for the shebang and the mode.
+    const script = join(target, 'note')
+    const r = Bun.spawnSync([...(opts.direct ? [] : ['/bin/bash']), script, ...args], {
       stdin: Buffer.from(opts.stdin ?? ''),
       env: { PATH: process.env.PATH ?? '', HOME: join(outer, 'h'), SENTINEL_DIR: target, TZ: 'UTC', ...opts.env },
       cwd: outer,
@@ -68,7 +70,7 @@ describe('note.sh', () => {
 
   test('writes one private note with exactly the contract keys', () => {
     const before = Date.now()
-    const r = note([NOTE_BOT, 'now', 'check', 'the build'])
+    const r = note([NOTE_BOT, 'now', 'check', 'the build'], { direct: true })
     const after = Date.now()
     expect(r.code).toBe(0)
     const n = only()

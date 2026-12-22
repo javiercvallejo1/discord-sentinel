@@ -1,8 +1,8 @@
 // bot-hook.sh prompt: reply context.
 import { describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { BOT, outer, dir, runHook, pathWithoutJq, hookLog, useSentinelDir } from './test-helpers.ts'
+import { BOT, outer, dir, runHook, pathWithoutJq, hookLog, useSentinelDir, standIn } from './test-helpers.ts'
 
 useSentinelDir()
 
@@ -56,7 +56,7 @@ exit "$FAKE_EXIT"
   function runPrompt(prompt: unknown, env: Record<string, string> = {}, opts: { stdin?: string; path?: string } = {}) {
     const fakeBin = join(outer, 'fake-bin')
     mkdirSync(fakeBin, { recursive: true })
-    writeFileSync(join(fakeBin, 'curl'), REPLY_CURL, { mode: 0o755 })
+    standIn(join(fakeBin, 'curl'), REPLY_CURL)
     const log = join(outer, 'curl')
     const r = runHook(['prompt', BOT], opts.stdin ?? { hook_event_name: 'UserPromptSubmit', prompt }, {
       path: opts.path ?? `${fakeBin}:${process.env.PATH ?? ''}`,

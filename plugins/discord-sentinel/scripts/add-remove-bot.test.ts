@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { outer, mode, useSentinelDir } from './test-helpers.ts'
+import { outer, mode, useSentinelDir, standIn } from './test-helpers.ts'
 
 useSentinelDir()
 
@@ -30,17 +30,16 @@ describe('add-bot.sh and remove-bot.sh', () => {
     for (const d of [home, target, fakes]) mkdirSync(d, { recursive: true })
     writeFileSync(join(target, 'bots.json'), '{"_config":{"owner_id":"1"}}\n', { mode: 0o600 })
     // No real screen session is ever listed or quit by these tests.
-    writeFileSync(join(fakes, 'screen'),
-      `#!/bin/bash\necho "$*" >>'${join(outer, 'screen.log')}'\n`, { mode: 0o755 })
+    standIn(join(fakes, 'screen'), `#!/bin/bash\necho "$*" >>"\${0%/*}/../screen.log"\n`)
   })
 
-  /** The only way these tests run the two scripts: all four switches set. */
+  /** The only way these tests run the two scripts: all four switches set. `direct`: by its shebang. */
   function run(script: 'add-bot' | 'remove-bot', args: string[],
-    opts: { stdin?: string; env?: Record<string, string> } = {}) {
+    opts: { stdin?: string; env?: Record<string, string>; direct?: boolean } = {}) {
     const copy = join(outer, `${script}.sh`)
     copyFileSync(join(import.meta.dir, `${script}.sh`), copy)
     chmodSync(copy, 0o755)
-    const r = Bun.spawnSync([copy, ...args], {
+    const r = Bun.spawnSync([...(opts.direct ? [] : ['/bin/bash']), copy, ...args], {
       stdin: Buffer.from(opts.stdin ?? ''),
       env: {
         PATH: `${fakes}:${process.env.PATH ?? ''}`,
@@ -70,7 +69,7 @@ describe('add-bot.sh and remove-bot.sh', () => {
   for (const good of ['test-agent', '1test', 'test_' + 'x'.repeat(59)]) {
     test(`add-bot accepts ${good}`, () => {
       const project = join(outer, 'project')
-      const r = run('add-bot', [good, TOKEN, project, 'sonnet'])
+      const r = run('add-bot', [good, TOKEN, project, 'sonnet'], { direct: good === 'test-agent' })
       expect(r.code).toBe(0)
       expect(registry()[good]).toEqual({ token: TOKEN, label: good, project, model: 'sonnet' })
       expect(existsSync(project)).toBe(true)
@@ -99,8 +98,8 @@ describe('add-bot.sh and remove-bot.sh', () => {
 
   /** A jq that records its arguments and then does the real work. */
   const spyJq = () => {
-    writeFileSync(join(fakes, 'jq'),
-      `#!/bin/bash\nprintf '%s\\n' "$*" >>'${join(outer, 'jq.args')}'\nexec '${Bun.which('jq')}' "$@"\n`, { mode: 0o755 })
+    standIn(join(fakes, 'jq'),
+      `#!/bin/bash\nprintf '%s\\n' "$*" >>"\${0%/*}/../jq.args"\nexec '${Bun.which('jq')}' "$@"\n`)
   }
   const jqArgs = () => readFileSync(join(outer, 'jq.args'), 'utf8')
   const tokenFile = (content: string) => {
@@ -191,7 +190,7 @@ describe('add-bot.sh and remove-bot.sh', () => {
 
   test('remove-bot removes the entry, run state and lock, and keeps the personality', () => {
     seed()
-    const r = run('remove-bot', ['test-agent'])
+    const r = run('remove-bot', ['test-agent'], { direct: true })
     expect(r.code).toBe(0)
     expect(Object.keys(registry())).toEqual(['_config', 'test-agent-2'])
     expect(existsSync(join(target, 'run', 'test-agent'))).toBe(false)

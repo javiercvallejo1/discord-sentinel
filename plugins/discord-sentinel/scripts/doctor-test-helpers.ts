@@ -2,7 +2,7 @@
 import { expect, beforeEach } from 'bun:test'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { outer } from './test-helpers.ts'
+import { outer, standIn } from './test-helpers.ts'
 
 export const REPO_PLUGIN = join(import.meta.dir, '..')
 // Deliberately not token-shaped: only reading bots.json can reveal it.
@@ -21,7 +21,8 @@ export const put = (path: string, text: string, fileMode = 0o600) => {
   chmodSync(path, fileMode)
 }
 export const inTarget = (path: string) => join(target, path)
-export const fake = (name: string, body: string) => put(join(fakes, name), `#!/bin/bash\n${body}\n`, 0o755)
+/** A stand-in tool. A body that needs a file of the test finds it beside its own folder: "${0%/*}/..". */
+export const fake = (name: string, body: string) => standIn(join(fakes, name), `#!/bin/bash\n${body}\n`)
 export const sibling = (name: string) => join(outer, name)
 
 export type Bot = Record<string, unknown>
@@ -58,8 +59,10 @@ export const screens = (...names: string[]) => {
     : `echo 'No Sockets found in /tmp/x.'; exit 1`)
 }
 
-export function doctor(args: string[] = [], opts: { env?: Record<string, string>; script?: string; path?: string } = {}) {
-  const r = Bun.spawnSync([opts.script ?? inTarget('doctor'), ...args], {
+export function doctor(args: string[] = [], opts: { env?: Record<string, string>; script?: string; path?: string; direct?: boolean } = {}) {
+  // One test runs it directly, for the shebang and the mode.
+  const script = opts.script ?? inTarget('doctor')
+  const r = Bun.spawnSync([...(opts.direct ? [] : ['/bin/bash']), script, ...args], {
     env: {
       PATH: `${fakes}:${opts.path ?? process.env.PATH ?? ''}`,
       HOME: home,
@@ -94,10 +97,10 @@ export function useDoctorInstall() {
     put(inTarget('package.json'), '{"version":"2.0.0"}')
     put(inTarget('sentinel.ts'), '')
     for (const tool of ['claude', 'launchctl', 'systemctl']) {
-      fake(tool, `echo "${tool} $*" >>'${sibling('tripped.log')}'`)
+      fake(tool, `echo "${tool} $*" >>"\${0%/*}/../tripped.log"`)
     }
     // Records arguments and stdin apart; answers with the status in the environment.
-    fake('curl', `printf '%s\\n' "$*" >>'${sibling('curl.args')}'\ncat >>'${sibling('curl.stdin')}'\nprintf '%s' "\${FAKE_HTTP:-200}"\nexit "\${FAKE_CURL_EXIT:-0}"`)
+    fake('curl', `printf '%s\\n' "$*" >>"\${0%/*}/../curl.args"\ncat >>"\${0%/*}/../curl.stdin"\nprintf '%s' "\${FAKE_HTTP:-200}"\nexit "\${FAKE_CURL_EXIT:-0}"`)
     screens()
     oneBot()
     put(inTarget('personalities/test-one.md'), 'me\n')

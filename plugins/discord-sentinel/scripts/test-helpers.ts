@@ -1,8 +1,9 @@
 // Shared by the script tests (the *.test.ts files beside this one).
-import { beforeEach, afterEach } from 'bun:test'
+import { beforeEach, afterEach, afterAll } from 'bun:test'
 import {
   chmodSync,
   copyFileSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,10 +30,34 @@ export function deployHook(target: string) {
   chmodSync(join(target, 'bot-hook.sh'), 0o755)
 }
 
+// macOS checks every newly created executable the first time it runs, which takes many times as
+// long as the run, and under load the checks queue up. So the tests run a copied script as
+// `/bin/bash <script>`, and a stand-in tool is written once and hard-linked into place.
+const standIns = new Map<string, string>()
+let standInDir: string | undefined
+
+/**
+ * Put an executable with this content at `path`, replacing what is there. The file is shared:
+ * to change it, call this again; never write to `path`. Content that must differ between tests
+ * finds its files from "${0%/*}", its own folder, so that it stays the same text.
+ */
+export function standIn(path: string, content: string) {
+  let original = standIns.get(content)
+  if (!original) {
+    standInDir ??= mkdtempSync(join(tmpdir(), 'sentinel-stand-in-'))
+    original = join(standInDir, String(standIns.size))
+    writeFileSync(original, content)
+    chmodSync(original, 0o755)
+    standIns.set(content, original)
+  }
+  rmSync(path, { force: true })
+  linkSync(original, path)
+}
+
 export function runHook(args: string[], stdin: unknown, opts: { sentinelDir?: string; path?: string; env?: Record<string, string> } = {}) {
   const sentinelDir = opts.sentinelDir ?? dir
   const input = typeof stdin === 'string' ? stdin : JSON.stringify(stdin)
-  const r = Bun.spawnSync([join(sentinelDir, 'bot-hook.sh'), ...args], {
+  const r = Bun.spawnSync(['/bin/bash', join(sentinelDir, 'bot-hook.sh'), ...args], {
     stdin: Buffer.from(input),
     // HOME points inside the temp tree: the hook must never need the real one.
     env: { PATH: opts.path ?? process.env.PATH ?? '', HOME: sentinelDir, ...opts.env },
@@ -62,6 +88,12 @@ export const startInput = (source: string) => ({
 
 /** A fresh temp tree for each test. Every script test file calls this first. */
 export function useSentinelDir() {
+  afterAll(() => {
+    if (standInDir) rmSync(standInDir, { recursive: true, force: true })
+    standInDir = undefined
+    standIns.clear()
+  })
+
   beforeEach(() => {
     outer = realpathSync(mkdtempSync(join(tmpdir(), 'sentinel-hook-')))
     dir = join(outer, 's')

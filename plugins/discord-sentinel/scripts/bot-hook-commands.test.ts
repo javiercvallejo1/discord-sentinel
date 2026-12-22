@@ -24,6 +24,7 @@ import {
   hookLog,
   startInput,
   useSentinelDir,
+  standIn,
 } from './test-helpers.ts'
 
 useSentinelDir()
@@ -46,7 +47,7 @@ describe('v24 bot-hook.sh prompt (sentinel commands)', () => {
   function runPrompt(prompt: string, path?: string) {
     const fakeBin = join(outer, 'fake-bin')
     mkdirSync(fakeBin, { recursive: true })
-    writeFileSync(join(fakeBin, 'curl'), '#!/bin/bash\necho called >>"$FAKE_CURL_LOG"\n', { mode: 0o755 })
+    standIn(join(fakeBin, 'curl'), '#!/bin/bash\necho called >>"$FAKE_CURL_LOG"\n')
     const curlLog = join(outer, 'curl')
     rmSync(curlLog, { force: true })
     const r = runHook(['prompt', BOT], { hook_event_name: 'UserPromptSubmit', prompt }, {
@@ -128,7 +129,7 @@ describe('v24 bot-hook.sh helpers', () => {
    * `flags`. `before` runs in that bash first: `echo $$ >"$LOCK"` makes it the bot.
    */
   function under(event: string, opts: { flags?: string[]; before?: string; input?: object; env?: Record<string, string>; path?: string; script?: string } = {}) {
-    const script = opts.script ?? `${opts.before ?? ':'}; "$HOOK" ${event} ${BOT}; true`
+    const script = opts.script ?? `${opts.before ?? ':'}; /bin/bash "$HOOK" ${event} ${BOT}; true`
     mkdirSync(join(dir, 'locks'), { recursive: true })
     const r = Bun.spawnSync(['bash', '-c', script, 'claude', ...(opts.flags ?? [])], {
       stdin: Buffer.from(JSON.stringify(opts.input ?? startInput('startup'))),
@@ -172,7 +173,7 @@ describe('v24 bot-hook.sh helpers', () => {
   test('a process re-parented away from the bot is a helper', async () => {
     elsewhere()
     const out = join(outer, 'detached')
-    under('session-start', { script: `( sleep 0.3; "$HOOK" session-start ${BOT} >'${out}.tmp'; mv '${out}.tmp' '${out}' ) >/dev/null 2>&1 </dev/null &` })
+    under('session-start', { script: `( sleep 0.3; /bin/bash "$HOOK" session-start ${BOT} >'${out}.tmp'; mv '${out}.tmp' '${out}' ) >/dev/null 2>&1 </dev/null &` })
     for (let i = 0; i < 100 && !existsSync(out); i++) await Bun.sleep(50)
     expect(readFileSync(out, 'utf8')).toBe('')
     expect(existsSync(join(runDir(), 'ready'))).toBe(false)
@@ -185,13 +186,13 @@ describe('v24 bot-hook.sh helpers', () => {
 
   test('the locked process and what it starts is the bot, whatever is above it', () => {
     taken({ before: 'echo $$ >"$LOCK"' })
-    taken({ script: `echo $$ >"$LOCK"; bash -c '"$HOOK" session-start ${BOT}; true'; true` })
-    taken({ flags: AGENT, script: `bash -c 'echo $$ >"$LOCK"; "$HOOK" session-start ${BOT}; true'; true` })
+    taken({ script: `echo $$ >"$LOCK"; bash -c '/bin/bash "$HOOK" session-start ${BOT}; true'; true` })
+    taken({ flags: AGENT, script: `bash -c 'echo $$ >"$LOCK"; /bin/bash "$HOOK" session-start ${BOT}; true'; true` })
   })
 
   test('a prompt that mentions --agent-id does not make a helper', () => {
     // The locked process is above the one with the prompt, so its command line is read.
-    taken({ script: `echo $$ >"$LOCK"; bash -c '"$HOOK" session-start ${BOT}; true' claude --channels x -- 'start a helper with --agent-id please'; true` })
+    taken({ script: `echo $$ >"$LOCK"; bash -c '/bin/bash "$HOOK" session-start ${BOT}; true' claude --channels x -- 'start a helper with --agent-id please'; true` })
   })
 
   test('with no lock and no bot environment there is nothing to judge by', () => {
@@ -212,7 +213,7 @@ describe('v24 bot-hook.sh helpers', () => {
     symlinkSync(Bun.which('bash')!, join(bin, 'bash'))
     taken({ path: bin })
     // A chain longer than the walk goes.
-    taken({ script: `f() { if [ "$1" -gt 0 ]; then ( f $(($1 - 1)); true ); else "$HOOK" session-start ${BOT}; true; fi; }; f 35` })
+    taken({ script: `f() { if [ "$1" -gt 0 ]; then ( f $(($1 - 1)); true ); else /bin/bash "$HOOK" session-start ${BOT}; true; fi; }; f 35` })
   })
 
   test('a prompt of the bot ends its idle state, whatever the prompt is', () => {

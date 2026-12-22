@@ -31,7 +31,7 @@ describe('doctor.sh', () => {
 
   describe('checks', () => {
     test('a healthy install has no FAIL and exits 0', () => {
-      const r = doctor()
+      const r = doctor([], { direct: true })
       expect(r.lines.filter(l => l.startsWith('FAIL'))).toEqual([])
       expect(r.code).toBe(0)
       for (const line of r.lines) expect(line).toMatch(/^(PASS|WARN|FAIL) [a-z]+ — \S/)

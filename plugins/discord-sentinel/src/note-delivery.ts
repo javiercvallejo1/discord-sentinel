@@ -19,6 +19,7 @@ import {
   lastTurnFailed,
   SETTINGS_IDLE_MS,
   NOTE_OVERDUE_MS,
+  NOTE_GOAL_SETTLE_MS,
 } from './tick.ts'
 import { lostNoteWake } from './wake.ts'
 
@@ -91,8 +92,12 @@ export function settleTypedNote(botName: string, state: BotState, io: Pick<Monit
   // only a newer turn-ended, but a bot that has stopped working.
   const { noteReceiptAt: at } = state
   if (at === undefined || !state.noteLaunch || i.turnEndedAt === undefined || i.turnEndedAt <= at || lastTurnFailed(i)) return
-  // Whatever its goal: one that loops must not keep a delivered note.
-  if (!i.sessionActive || (activityOf({ ...i, goalActive: false }) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)) {
+  // With a goal it may not stop working for hours: there a turn that ended well
+  // after the receipt has had the note.
+  if (
+    !i.sessionActive || (i.goalActive && i.turnEndedAt - at >= NOTE_GOAL_SETTLE_MS) ||
+    (activityOf({ ...i, goalActive: false }) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)
+  ) {
     deleteDeliveredNotes(botName, state)
   }
 }

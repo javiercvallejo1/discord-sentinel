@@ -130,7 +130,8 @@ export function gatherTick(botName: string, state: BotState, sighting: ScreenSig
   const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
   const turnOver = [stoppedAt, turnEndedAt].filter((at): at is number => at !== undefined).sort((a, b) => a - b)[0]
   const activityAt = pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined
-  // A growing transcript is a working session whatever its goal, and is not searched for one.
+  // A growing transcript is a working session whatever its goal: it is searched for one
+  // only while a delivered note waits to be settled.
   const resting = activityAt !== undefined &&
     activityAt <= Math.max(stoppedAt ?? 0, turnEndedAt ?? 0) + IDLE_TRANSCRIPT_SLACK_MS
 
@@ -179,7 +180,7 @@ export function gatherTick(botName: string, state: BotState, sighting: ScreenSig
     stoppedAt,
     promptedAt,
     transcriptMtime: activityAt,
-    goalActive: resting && goalFacts(pin!.transcriptPath)?.state === 'active',
+    goalActive: !!pin && (resting || state.noteReceiptAt !== undefined) && goalFacts(pin.transcriptPath)?.state === 'active',
     sleepRequested: during('sleep') !== undefined,
     // Any `new` file counts, whatever its age: a request is never lost.
     newRequested: newRequestExists(botName),

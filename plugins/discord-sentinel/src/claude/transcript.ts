@@ -195,8 +195,7 @@ function newestTurnAt(path: string, mtime: number, since: number): number | unde
 /** The records a typed /compact leaves beside its summary. They start no turn. */
 function fromCompacting(record: any): boolean {
   const content = record.message?.content
-  const text = typeof content === 'string' ? content : content?.[0]?.text
-  return typeof text === 'string' && (text.startsWith('<local-command-') || text.startsWith('<command-name>/compact</command-name>'))
+  return typeof content === 'string' && (content.startsWith('<local-command-') || content.startsWith('<command-name>/compact</command-name>'))
 }
 
 /** The failure the session's StopFailure hook recorded, if it is one we know. */

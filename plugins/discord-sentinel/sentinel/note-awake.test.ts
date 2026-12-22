@@ -480,6 +480,21 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v242 a note for an awake bot', () =>
     expect([typed.length, left()]).toEqual([2, 0])
   })
 
+  test('v26 settles a delivered note while a goal loops, and types the next', async () => {
+    appendFileSync(transcript, JSON.stringify({ type: 'attachment', timestamp: ago(600).toISOString(), attachment: { type: 'goal_status', met: false, sentinel: true, condition: 'invented goal' } }) + '\n')
+    await tick()
+    putNote(run(), noteOf(2, { due: 2000 }))
+    // Every 20 s a turn ends, and the next one is under way.
+    const loop = () => { turnOver(20); record(0) }
+    receipt(50); loop()
+    await tick(2)
+    expect([left(), typed.length]).toEqual([2, 1])  // Ended too soon after the receipt
+    state.noteReceiptAt! -= 40_000  // Now long enough before that turn's end
+    later(61_000)
+    await tick(2)
+    expect([left(), typed.length, running()]).toEqual([1, 2, true])
+  })
+
   const daily = () => noteOf(1, { due: 1000, every: 'day 08:00' })
   const stored = () => readNotes(name).notes[0]
   const inAZone = () => expect(stored().due).toBe(nextRepeat('day 08:00', Date.now()))

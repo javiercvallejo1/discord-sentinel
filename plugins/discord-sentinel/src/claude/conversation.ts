@@ -16,9 +16,8 @@ import {
 } from 'fs'
 import { homedir } from 'os'
 import { join, resolve } from 'path'
-import { mtimeOf } from '../claude/transcript.ts'
 import { log } from '../log.ts'
-import { SENTINEL_DIR, runDirFor, ensurePrivateDir } from '../paths.ts'
+import { mtimeOf, SENTINEL_DIR, runDirFor, ensurePrivateDir } from '../paths.ts'
 import { sameFolder, resolveProject } from '../projects.ts'
 import type { BotConfig } from '../state.ts'
 
@@ -38,7 +37,6 @@ import type { BotConfig } from '../state.ts'
 // seconds ("No conversation found to continue"), the sentinel sees a dead PID
 // and falls back to idle, and the bot looks like it is silently ignoring DMs.
 // Only ask for --continue when there is actually something to continue.
-
 export function projectSessionsDir(projectDir: string, claudeDir = join(homedir(), '.claude')): string {
   const slug = projectDir.replace(/\/+$/, '').replace(/[^a-zA-Z0-9]/g, '-')
   return join(claudeDir, 'projects', slug)
@@ -281,3 +279,16 @@ export function chooseResume(i: {
   if (i.expired) return { kind: 'fresh', why: 'expired' }
   return { kind: 'pinned', sessionId: i.pin.sessionId }
 }
+
+/** What the next message does about the conversation of the bot's current project, by the rule the launch uses. */
+export function nextConversationText(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string): string {
+  const now = resolveProject(botName, config, sentinelDir)
+  const state = conversationState(runDirFor(botName, sentinelDir), {
+    folder: now.folder, hours: config.new_conversation_after_hours, named: now.named,
+  })
+  const continues = state === 'pinned' || (state === 'none' && !now.named && hasResumableSession(now.folder, claudeDir))
+  return continues ? 'Your next message continues its conversation there.' : 'Your next message starts a new conversation there.'
+}
+
+// A pin that failed to resume is set aside, not lost: the cause may be passing.
+export const REJECTED_PIN = 'session.json.rejected'

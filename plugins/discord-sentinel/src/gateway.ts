@@ -5,11 +5,13 @@ import { spawnSession } from './claude/launch.ts'
 import { notifyOwner } from './discord-api.ts'
 import { isSessionActive, adoptionVerdict, dropStaleLock } from './locks.ts'
 import { log } from './log.ts'
-import { monitorIO, notifyBot, startLockMonitor } from './monitor.ts'
-import { resolveProject, settleProject } from './projects.ts'
+import { monitorIO, startLockMonitor } from './monitor.ts'
+import { notifyBot } from './notify.ts'
+import { idleActivityFor } from './presence.ts'
+import { settleProject } from './projects.ts'
 import { anyRequestExists, announceHonoured, honourRequests } from './requests.ts'
 import { listScreenIds } from './screen.ts'
-import { type BotConfig, type BotState, bots, poolConfig } from './state.ts'
+import { type BotConfig, bots, poolConfig, type BotState } from './state.ts'
 import { handleWake, adoptSession } from './wake.ts'
 
 /**
@@ -25,24 +27,6 @@ export function isOwnerDm(data: any, ownerId: string): boolean {
 }
 
 // ── Bot management ─────────────────────────────────────────────────────────────
-/** The idle presence: the folder name of the default project, the name of a named one. Read when applied, so a switch shows. */
-export function idleActivityFor(botName: string, config: BotConfig): string {
-  const where = resolveProject(botName, config)
-  const label = where.named ? where.name : where.folder.split('/').filter(Boolean).pop() || where.folder
-  return `Idle — ${label} — DM to start`
-}
-
-/** After a switch while idle, the presence follows. */
-export function refreshIdlePresence(botName: string, state: BotState) {
-  if (state.status !== 'idle') return
-  try {
-    state.client?.user?.setPresence({
-      status: 'idle',
-      activities: [{ name: idleActivityFor(botName, state.config), type: ActivityType.Watching }],
-    })
-  } catch {}
-}
-
 function createClient(botName: string, config: BotConfig): Client {
   const idleActivity = idleActivityFor(botName, config)
 

@@ -7,6 +7,17 @@ import { PLUGINS_DIR, runDirFor } from '../paths.ts'
 /** Escape single quotes for safe interpolation inside a single-quoted shell string. */
 export const sq = (s: string) => s.replace(/'/g, "'\\''")
 
+export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
+
+/**
+ * Only an unset value (absent or null), "bypass" or "bypassPermissions" skips
+ * permission prompts. Anything unrecognised, such as a typo, falls back to "manual".
+ */
+export function normalizePermissionMode(mode: string | null | undefined): 'bypass' | typeof PERMISSION_MODES[number] {
+  if (mode === undefined || mode === null || mode === 'bypass' || mode === 'bypassPermissions') return 'bypass'
+  return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
+}
+
 /** The turn failures a session reports through its StopFailure hook. */
 export const FAILURE_TYPES = [
   'rate_limit', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',

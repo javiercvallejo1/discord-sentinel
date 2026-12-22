@@ -1,6 +1,6 @@
 // What Claude Code's transcript files say: the last turn, activity and failures.
 
-import { readFileSync, statSync, openSync, closeSync, fstatSync, readSync } from 'fs'
+import { readFileSync, openSync, closeSync, fstatSync, readSync } from 'fs'
 import { FAILURE_TYPES } from '../claude/settings.ts'
 import { IDLE_TRANSCRIPT_SLACK_MS, type TickInput } from '../tick.ts'
 
@@ -59,10 +59,6 @@ function factsFrom(lines: string[]): TranscriptFacts {
     }
   }
   return facts
-}
-
-export function mtimeOf(path: string): number | undefined {
-  try { return statSync(path).mtimeMs } catch { return undefined }
 }
 
 /** The last answer per transcript, and the file time and stop it was for. */

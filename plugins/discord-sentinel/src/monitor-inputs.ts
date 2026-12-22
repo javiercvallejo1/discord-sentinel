@@ -2,16 +2,15 @@
 
 import { rmSync } from 'fs'
 import { join } from 'path'
-import { readSessionPin, findContinuation } from './claude/conversation.ts'
+import { readSessionPin, findContinuation, REJECTED_PIN } from './claude/conversation.ts'
 import { type ScreenState, classifyScreen } from './claude/prompts.ts'
-import { mtimeOf, readFailure, transcriptActivityAt } from './claude/transcript.ts'
+import { readFailure, transcriptActivityAt } from './claude/transcript.ts'
 import { isSessionActive, listsScreen, readPid, getLockPath } from './locks.ts'
 import { log } from './log.ts'
-import { type MonitorIO, SCREEN_CHECK_TICKS, WAKE_PENDING_MS } from './monitor.ts'
-import { deleteDeliveredNotes } from './notes.ts'
-import { runDirFor, SENTINEL_DIR } from './paths.ts'
+import type { MonitorIO } from './monitor.ts'
+import { deleteDeliveredNotes } from './note-delivery.ts'
+import { runDirFor, mtimeOf, SENTINEL_DIR } from './paths.ts'
 import { parseProjects, readCurrentProject, isDirectory } from './projects.ts'
-import { REJECTED_PIN } from './reclaim.ts'
 import {
   pendingSwitch,
   clearSwitchRequests,
@@ -20,7 +19,9 @@ import {
   removeContinueRequest,
 } from './requests.ts'
 import type { BotState } from './state.ts'
-import { type TickInput, lastTurnFailed } from './tick.ts'
+import { type TickInput, lastTurnFailed, WAKE_PENDING_MS } from './tick.ts'
+
+const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 
 /** What a screen check saw of this bot's screen. */
 interface ScreenSighting {

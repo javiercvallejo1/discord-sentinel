@@ -13,10 +13,9 @@ import {
 } from 'fs'
 import { execFile } from 'child_process'
 import { join } from 'path'
-import { mtimeOf } from './claude/transcript.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'
-import { writePrivateFile } from './paths.ts'
+import { mtimeOf, writePrivateFile } from './paths.ts'
 
 // ── Auto-sync from the installed plugin ────────────────────────────────────────
 // Updating the plugin changes Claude Code's copy of it, not the files this daemon

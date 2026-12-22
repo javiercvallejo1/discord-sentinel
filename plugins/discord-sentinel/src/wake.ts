@@ -2,10 +2,9 @@
 
 import { existsSync, renameSync } from 'fs'
 import { join } from 'path'
-import { continueConversation } from './claude/conversation.ts'
+import { continueConversation, nextConversationText } from './claude/conversation.ts'
 import { spawnSession } from './claude/launch.ts'
-import { mtimeOf } from './claude/transcript.ts'
-import type { WakeMessage, NotesWake } from './claude/wake-text.ts'
+import { type WakeMessage, discardWakeFile, type NotesWake } from './claude/wake-text.ts'
 import {
   parseIdleCommand,
   isOwnerCommand,
@@ -13,17 +12,12 @@ import {
   changesText,
   answerNotes,
   startNewConversation,
-  projectNames,
-  cleanProjectText,
-  SWITCH_FAILED_REASONS,
-  nextConversationText,
 } from './commands.ts'
 import { DM_CHANNEL_RE, rememberDmChannel, knownDmChannel, lookUpDmChannel } from './dm-channel.ts'
-import { refreshIdlePresence } from './gateway.ts'
 import { killSession, getLockPath } from './locks.ts'
 import { log, DAY_MS } from './log.ts'
 import { renderMessage } from './messages.ts'
-import { type MonitorIO, WAKE_PENDING_MS, notifyBot } from './monitor.ts'
+import type { MonitorIO } from './monitor.ts'
 import {
   notesDirFor,
   NOTE_RETRY_AFTER_MS,
@@ -38,12 +32,22 @@ import {
   HOUR_MS,
   notesForOneWake,
 } from './notes.ts'
-import { SENTINEL_DIR } from './paths.ts'
-import { settleProject, switchProject, resolveProject, isDirectory } from './projects.ts'
-import { discardWakeFile } from './reclaim.ts'
+import { notifyBot } from './notify.ts'
+import { SENTINEL_DIR, mtimeOf } from './paths.ts'
+import { refreshIdlePresence } from './presence.ts'
+import {
+  settleProject,
+  projectNames,
+  cleanProjectText,
+  switchProject,
+  SWITCH_FAILED_REASONS,
+  resolveProject,
+  isDirectory,
+} from './projects.ts'
 import { continueNotice } from './requests.ts'
 import { type BotState, markLaunched, resetSessionState } from './state.ts'
 import { publishStatus } from './status-file.ts'
+import { WAKE_PENDING_MS } from './tick.ts'
 
 // ── Waking ─────────────────────────────────────────────────────────────────────
 const SPAWN_COOLDOWN_MS = 15_000

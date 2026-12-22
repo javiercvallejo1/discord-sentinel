@@ -6,9 +6,6 @@ import { spawnSession } from './claude/launch.ts'
 import { captureScreen } from './claude/prompts.ts'
 import { type TypeResult, typeLine, hasPromptHook } from './claude/typing.ts'
 import {
-  projectNames,
-  SWITCH_FAILED_REASONS,
-  cleanProjectText,
   takeCommandRequest,
   handleCommandRequest,
   activityOf,
@@ -22,9 +19,16 @@ import { listsScreen, dropStaleLock, killSession } from './locks.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'
 import { checkScreen, gatherTick } from './monitor-inputs.ts'
-import { settleTypedNote, deliverByTyping } from './notes.ts'
+import { settleTypedNote, deliverByTyping } from './note-delivery.ts'
+import { notifyBot } from './notify.ts'
 import { runDirFor } from './paths.ts'
-import { resolveProject, parseProjects, readCurrentProject } from './projects.ts'
+import {
+  projectNames,
+  parseProjects,
+  SWITCH_FAILED_REASONS,
+  readCurrentProject,
+  cleanProjectText,
+} from './projects.ts'
 import { reclaimBot, respawnFresh } from './reclaim.ts'
 import { anyRequestExists, announceHonoured, honourRequests } from './requests.ts'
 import { listScreenIds } from './screen.ts'
@@ -35,11 +39,7 @@ import { noteWakeNow, wakeForNotes } from './wake.ts'
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
 const MONITOR_INTERVAL_MS = 3000
-export const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 const SKIPPED_KILL_LOG_EVERY = 100  // ~5 minutes of ticks
-const NOTIFY_COOLDOWN_MS = 30 * 60 * 1000  // Per bot and message key
-const FAILURE_BURST_MS = 60_000  // A failure notice comes once per failed turn: only bursts are held back
-export const WAKE_PENDING_MS = 30 * 60 * 1000  // Past this, a DM no longer counts as unanswered
 
 /** What a monitor tick does beyond files and processes. Tests replace it. */
 export interface MonitorIO {
@@ -68,37 +68,6 @@ export const monitorIO: MonitorIO = {
   disconnect: disconnectBot,
   spawn: spawnSession,
   typeLine: (screenId, line) => typeLine(screenId, line),
-}
-
-/**
- * Tell the owner. A lost wake, and an `urgent` message (one that ends a session
- * or answers a wake), is always sent; turn failures unless they come in a burst;
- * the rest at most once per cooldown. Not awaited: a slow request must not stall
- * the monitor.
- */
-export function notifyBot(
-  botName: string,
-  state: BotState,
-  key: string,
-  io: Pick<MonitorIO, 'notify'>,
-  { urgent = false, type = '', vars = {} }: { urgent?: boolean; type?: string; vars?: Record<string, string> } = {},
-) {
-  const now = Date.now()
-  // The keys shared between failure types are throttled per type.
-  const throttle = key === 'failure_other' || key === 'failure_exited' ? `${key}:${type}` : key
-  const quiet = key.startsWith('failure_') ? FAILURE_BURST_MS : NOTIFY_COOLDOWN_MS
-  state.notifiedAt ??= {}
-  if (!urgent && key !== 'wake_lost' && now - (state.notifiedAt[throttle] ?? 0) < quiet) return
-  state.notifiedAt[throttle] = now
-  const message = renderMessage(key, {
-    label: state.config.label,
-    bot: botName,
-    project: resolveProject(botName, state.config).folder,
-    model: state.config.model || "Claude Code's default",
-    type,
-    ...vars,
-  })
-  io.notify(message, state.config).catch(err => log(`[${botName}] Notification failed: ${err.message}`))
 }
 
 /** One look at a bot, and whatever it calls for. Skipped while one is still running. */

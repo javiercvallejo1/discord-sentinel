@@ -2,31 +2,21 @@
 
 import { existsSync, rmSync, renameSync } from 'fs'
 import { join } from 'path'
+import { REJECTED_PIN } from './claude/conversation.ts'
 import { spawnSession } from './claude/launch.ts'
-import { isNotesWake } from './claude/wake-text.ts'
+import { discardWakeFile } from './claude/wake-text.ts'
 import { takeCommandRequest, changesText, answerCommand, handleCommandRequest } from './commands.ts'
 import { notifyOwner } from './discord-api.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'
-import { type MonitorIO, notifyBot } from './monitor.ts'
+import type { MonitorIO } from './monitor.ts'
+import { notifyBot } from './notify.ts'
 import { runDirFor, ensurePrivateDir, RUN_DIR, writePrivateFile } from './paths.ts'
 import { settleProject } from './projects.ts'
 import { honourRequests, announceHonoured } from './requests.ts'
-import { type BotState, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
+import { type BotState, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
 import { FATAL_FAILURES } from './tick.ts'
 import { lostNoteWake, endUnwantedSession } from './wake.ts'
-
-/** An undelivered DM must not reach a later session. */
-export function discardWakeFile(botName: string) {
-  try {
-    rmSync(join(runDirFor(botName), 'wake.txt'), { force: true })
-  } catch (err: any) {
-    log(`[${botName}] Could not delete wake.txt: ${err.message}`)
-  }
-}
-
-// A pin that failed to resume is set aside, not lost: the cause may be passing.
-export const REJECTED_PIN = 'session.json.rejected'
 
 function restorePin(botName: string) {
   const runDir = runDirFor(botName)

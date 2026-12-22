@@ -154,3 +154,4 @@ export function decideTick(i: TickInput): TickDecision {
   }
   return {}
 }
+export const WAKE_PENDING_MS = 30 * 60 * 1000  // Past this, a DM no longer counts as unanswered

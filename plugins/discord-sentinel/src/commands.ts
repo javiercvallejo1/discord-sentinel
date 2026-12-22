@@ -3,12 +3,7 @@
 import { readFileSync, statSync, rmSync } from 'fs'
 import { join } from 'path'
 import { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
-import {
-  readSessionPin,
-  resetConversation,
-  conversationState,
-  hasResumableSession,
-} from './claude/conversation.ts'
+import { readSessionPin, resetConversation } from './claude/conversation.ts'
 import { transcriptFacts, type TranscriptFacts } from './claude/transcript.ts'
 import type { CommandRef } from './discord-api.ts'
 import { DM_CHANNEL_RE } from './dm-channel.ts'
@@ -16,8 +11,8 @@ import { log } from './log.ts'
 import { renderMessage, agoText } from './messages.ts'
 import type { MonitorIO } from './monitor.ts'
 import { readNotes, noteDueText, clearNotes, notesList } from './notes.ts'
-import { runDirFor, SENTINEL_DIR } from './paths.ts'
-import { resolveProject } from './projects.ts'
+import { runDirFor } from './paths.ts'
+import { resolveProject, cleanProjectText } from './projects.ts'
 import type { BotConfig, BotState } from './state.ts'
 import { publishStatus } from './status-file.ts'
 import { type TickInput, IDLE_TRANSCRIPT_SLACK_MS, SETTINGS_IDLE_MS } from './tick.ts'
@@ -206,29 +201,6 @@ export function startNewConversation(botName: string): boolean {
     return false
   }
 }
-
-/** The owner's own text, as it may appear in a message or a log: at most 32 characters, letters, digits, - and _ only. */
-export function cleanProjectText(text: string): string {
-  return text.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '') || '?'
-}
-
-/** What the next message does about the conversation of the bot's current project, by the rule the launch uses. */
-export function nextConversationText(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string): string {
-  const now = resolveProject(botName, config, sentinelDir)
-  const state = conversationState(runDirFor(botName, sentinelDir), {
-    folder: now.folder, hours: config.new_conversation_after_hours, named: now.named,
-  })
-  const continues = state === 'pinned' || (state === 'none' && !now.named && hasResumableSession(now.folder, claudeDir))
-  return continues ? 'Your next message continues its conversation there.' : 'Your next message starts a new conversation there.'
-}
-
-export const projectNames = (projects: Record<string, string>) => ['default', ...Object.keys(projects)]
-
-export const SWITCH_FAILED_REASONS = {
-  folder: 'its folder does not exist',
-  files: 'its saved conversation files could not be updated',
-  unknown: 'it is not a configured project',
-} as const
 
 /** "/notes" lists what is pending; "/notes clear" removes it. Neither starts a session. */
 export async function answerNotes(botName: string, state: BotState, data: any, rest: string, io: Pick<WakeIO, 'reply'>) {

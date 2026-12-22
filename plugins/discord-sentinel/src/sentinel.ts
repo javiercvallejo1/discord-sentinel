@@ -91,11 +91,10 @@ export {
   type ContinueResult,
   continueConversation,
   chooseResume,
+  nextConversationText,
 } from './claude/conversation.ts'
 export {
   type LaunchOptions,
-  PERMISSION_MODES,
-  normalizePermissionMode,
   claudeLaunchLine,
   type SpawnWrapperOptions,
   buildSpawnWrapper,
@@ -106,6 +105,8 @@ export {
 export { type Note, nextRepeat, readNotes, noteWhat, notesList } from './notes.ts'
 export { forgetDmChannels } from './dm-channel.ts'
 export {
+  PERMISSION_MODES,
+  normalizePermissionMode,
   FAILURE_TYPES,
   validPlugins,
   sessionMessagesProblem,
@@ -124,6 +125,7 @@ export {
   type SwitchResult,
   switchProject,
   settleProject,
+  cleanProjectText,
 } from './projects.ts'
 export { type Honoured } from './requests.ts'
 export {
@@ -136,7 +138,7 @@ export {
   NOTE_WAKE_PROMPT,
   buildNotesWakeFile,
 } from './claude/wake-text.ts'
-export { isOwnerDm, idleActivityFor, type ConnectDeps, connectBot, connectAndMonitor } from './gateway.ts'
+export { isOwnerDm, type ConnectDeps, connectBot, connectAndMonitor } from './gateway.ts'
 export { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
 export {
   type CommandRequest,
@@ -144,8 +146,6 @@ export {
   type Activity,
   IDLE_COMMANDS,
   parseIdleCommand,
-  cleanProjectText,
-  nextConversationText,
 } from './commands.ts'
 export {
   TRANSCRIPT_TAIL_WINDOWS,
@@ -156,6 +156,7 @@ export {
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { parseRegistry, usableBots, type RegistryIO, applyRegistry } from './registry.ts'
+export { idleActivityFor } from './presence.ts'
 
 // ── Graceful shutdown ──────────────────────────────────────────────────────────
 async function shutdown() {
@@ -174,7 +175,7 @@ process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 
 // ── Main ───────────────────────────────────────────────────────────────────────
-// Guarded so sentinel.test.ts can import the helpers above without booting the
+// Guarded so the tests can import the helpers above without booting the
 // daemon. `bun sentinel.ts` (the launchd/systemd entrypoint) still runs all of this.
 if (import.meta.main && process.argv.includes('--selfcheck')) {
   // Run by an update before this file replaces the daemon: getting here means it

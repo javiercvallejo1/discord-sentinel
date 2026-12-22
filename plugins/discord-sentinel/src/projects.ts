@@ -207,3 +207,16 @@ export function settleProject(botName: string, config: BotConfig, sentinelDir = 
   }
   return { ...resolveProject(botName, config, sentinelDir), ...(removed ? { removed } : {}) }
 }
+
+/** The owner's own text, as it may appear in a message or a log: at most 32 characters, letters, digits, - and _ only. */
+export function cleanProjectText(text: string): string {
+  return text.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '') || '?'
+}
+
+export const projectNames = (projects: Record<string, string>) => ['default', ...Object.keys(projects)]
+
+export const SWITCH_FAILED_REASONS = {
+  folder: 'its folder does not exist',
+  files: 'its saved conversation files could not be updated',
+  unknown: 'it is not a configured project',
+} as const

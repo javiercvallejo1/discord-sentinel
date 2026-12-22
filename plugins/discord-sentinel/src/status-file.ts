@@ -1,8 +1,7 @@
 // status.json: what the daemon publishes about itself and its bots.
 
 import { type ConversationState, conversationLimit, conversationState } from './claude/conversation.ts'
-import { normalizePermissionMode } from './claude/launch.ts'
-import { validPlugins, sessionMessages } from './claude/settings.ts'
+import { normalizePermissionMode, validPlugins, sessionMessages } from './claude/settings.ts'
 import { log } from './log.ts'
 import { readNotes } from './notes.ts'
 import { SENTINEL_DIR, runDirFor, writePrivateFile } from './paths.ts'

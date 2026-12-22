@@ -2,21 +2,28 @@
 
 import { existsSync, readdirSync, lstatSync, rmSync } from 'fs'
 import { join } from 'path'
-import { resetConversation, type ContinueResult, continueConversation } from './claude/conversation.ts'
-import { mtimeOf } from './claude/transcript.ts'
-import { projectNames, cleanProjectText, nextConversationText, SWITCH_FAILED_REASONS } from './commands.ts'
-import { refreshIdlePresence } from './gateway.ts'
+import {
+  resetConversation,
+  type ContinueResult,
+  continueConversation,
+  nextConversationText,
+} from './claude/conversation.ts'
 import { log } from './log.ts'
 import { agoText } from './messages.ts'
-import { type MonitorIO, notifyBot } from './monitor.ts'
-import { runDirFor, SENTINEL_DIR } from './paths.ts'
+import type { MonitorIO } from './monitor.ts'
+import { notifyBot } from './notify.ts'
+import { runDirFor, mtimeOf, SENTINEL_DIR } from './paths.ts'
+import { refreshIdlePresence } from './presence.ts'
 import {
   parseProjects,
   PROJECT_NAME_RE,
   type SwitchResult,
   switchProject,
   settleProject,
+  projectNames,
+  cleanProjectText,
   resolveProject,
+  SWITCH_FAILED_REASONS,
 } from './projects.ts'
 import type { BotConfig, BotState } from './state.ts'
 

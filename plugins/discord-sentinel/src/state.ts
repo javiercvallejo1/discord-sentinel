@@ -4,7 +4,7 @@ import { Client } from 'discord.js'
 import { homedir } from 'os'
 import { join } from 'path'
 import type { ResumeMode } from './claude/conversation.ts'
-import { type Wake, type NotesWake, isNotesWake } from './claude/wake-text.ts'
+import type { Wake, NotesWake } from './claude/wake-text.ts'
 import type { PendingCommand, Activity } from './commands.ts'
 
 // Bounded retry on gateway reclaim. The lock monitor ticks every 3s; 10 attempts
@@ -148,3 +148,5 @@ export const DEFAULT_POOL: PoolConfig = {
 }
 export let poolConfig: PoolConfig = DEFAULT_POOL
 export function setPoolConfig(value: PoolConfig) { poolConfig = value }
+
+export const isNotesWake = (wake: Wake): wake is NotesWake => 'kind' in wake

@@ -1,6 +1,6 @@
 // Where the daemon keeps its files, the bot name rule, and how private directories and files are written.
 
-import { writeFileSync, mkdirSync, chmodSync, rmSync, renameSync } from 'fs'
+import { writeFileSync, mkdirSync, statSync, chmodSync, rmSync, renameSync } from 'fs'
 import { homedir } from 'os'
 import { join, resolve } from 'path'
 
@@ -56,4 +56,8 @@ export function writePrivateFile(path: string, content: string | Buffer, mode = 
   writeFileSync(temp, content, { mode })
   chmodSync(temp, mode)
   renameSync(temp, path)
+}
+
+export function mtimeOf(path: string): number | undefined {
+  try { return statSync(path).mtimeMs } catch { return undefined }
 }

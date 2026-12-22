@@ -15,6 +15,7 @@ import {
 } from '../claude/conversation.ts'
 import {
   sq,
+  normalizePermissionMode,
   validPlugins,
   readInstalledPluginIds,
   resolvePlugins,
@@ -24,7 +25,6 @@ import {
   NOTE_WAKE_PROMPT,
   WAKE_PROMPT,
   type Wake,
-  isNotesWake,
   buildNotesWakeFile,
   buildWakeFile,
 } from '../claude/wake-text.ts'
@@ -42,7 +42,7 @@ import {
 import { parseProjects, isDirectory, settleProject, sameFolder } from '../projects.ts'
 import { switchDirUsable, honourRequests } from '../requests.ts'
 import { quitScreen, screenNameFor } from '../screen.ts'
-import { type BotConfig, poolConfig } from '../state.ts'
+import { type BotConfig, isNotesWake, poolConfig } from '../state.ts'
 
 export interface LaunchOptions {
   claudeBin: string
@@ -53,17 +53,6 @@ export interface LaunchOptions {
   settingsPath?: string
   wake?: boolean | 'notes'  // What woke the bot, if anything: a DM (WAKE_PROMPT) or notes
   name?: string  // The session's name, for a new conversation only
-}
-
-export const PERMISSION_MODES = ['auto', 'acceptEdits', 'manual', 'dontAsk', 'plan'] as const
-
-/**
- * Only an unset value (absent or null), "bypass" or "bypassPermissions" skips
- * permission prompts. Anything unrecognised, such as a typo, falls back to "manual".
- */
-export function normalizePermissionMode(mode: string | null | undefined): 'bypass' | typeof PERMISSION_MODES[number] {
-  if (mode === undefined || mode === null || mode === 'bypass' || mode === 'bypassPermissions') return 'bypass'
-  return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
 }
 
 /**

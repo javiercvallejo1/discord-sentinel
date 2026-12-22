@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { outer, dir, deployHook, runHook, pathWithoutJq, startInput, useSentinelDir } from './test-helpers.ts'
+import { outer, dir, deployHook, runHook, pathWithoutJq, startInput, useSentinelDir, standIn } from './test-helpers.ts'
 
 useSentinelDir()
 
@@ -35,18 +35,19 @@ exit 99
 
 describe('discord-approve.sh', () => {
   function runApprove(stdin: unknown, env: Record<string, string> = {},
-    opts: { path?: string; sentinelDir?: string } = {}) {
+    opts: { path?: string; sentinelDir?: string; direct?: boolean } = {}) {
     const sentinelDir = opts.sentinelDir ?? dir
     const script = join(sentinelDir, 'discord-approve.sh')
     copyFileSync(join(import.meta.dir, 'discord-approve.sh'), script)
     chmodSync(script, 0o755)
     const fakeBin = join(outer, 'fake-bin')
     mkdirSync(fakeBin, { recursive: true })
-    writeFileSync(join(fakeBin, 'curl'), FAKE_CURL, { mode: 0o755 })
+    standIn(join(fakeBin, 'curl'), FAKE_CURL)
     const log = join(outer, 'curl.log')
     rmSync(log, { force: true })
     rmSync(`${log}.stdin`, { force: true })
-    const r = Bun.spawnSync([script], {
+    // One test runs it directly, for the shebang and the mode.
+    const r = Bun.spawnSync(opts.direct ? [script] : ['/bin/bash', script], {
       stdin: Buffer.from(typeof stdin === 'string' ? stdin : JSON.stringify(stdin)),
       env: {
         PATH: `${fakeBin}:${opts.path ?? process.env.PATH ?? ''}`,
@@ -98,7 +99,7 @@ describe('discord-approve.sh', () => {
   }
 
   test('the request names the keyword that matched', () => {
-    const body = sent(runApprove(bash('psql -c "Drop Table users"')).calls)[0]
+    const body = sent(runApprove(bash('psql -c "Drop Table users"'), {}, { direct: true }).calls)[0]
     expect(body).toContain('**Matched:** `Drop Table`')
     expect(body).not.toContain('characters')
   })
@@ -226,7 +227,7 @@ describe('discord-approve.sh', () => {
     const slept = join(outer, 'sleep.log')
     const fakeBin = join(outer, 'fake-bin')
     mkdirSync(fakeBin, { recursive: true })
-    writeFileSync(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>'${slept}'\n`, { mode: 0o755 })
+    standIn(join(fakeBin, 'sleep'), `#!/bin/bash\necho "$1" >>"\${0%/*}/../sleep.log"\n`)
     const r = runApprove(PUSH, { DISCORD_APPROVE_POLL_INTERVAL: '1000' })
     expect(r.code).toBe(0)
     expect(readFileSync(slept, 'utf8')).toBe('10\n')

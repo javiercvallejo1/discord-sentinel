@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { outer, mode, useSentinelDir } from './test-helpers.ts'
+import { outer, mode, useSentinelDir, standIn } from './test-helpers.ts'
 
 useSentinelDir()
 
@@ -56,14 +56,13 @@ describe('install and uninstall', () => {
     // Anything that would reach the service, Claude Code or the network records
     // the attempt instead.
     for (const tool of ['launchctl', 'systemctl', 'loginctl', 'claude', 'bun', 'curl']) {
-      writeFileSync(join(tripwires, tool),
-        `#!/bin/bash\necho "${tool} $*" >>'${join(outer, 'tripped.log')}'\n`, { mode: 0o755 })
+      standIn(join(tripwires, tool), `#!/bin/bash\necho "${tool} $*" >>"\${0%/*}/../tripped.log"\n`)
     }
   })
 
   /** The only way these tests run the two scripts: all four switches set. */
-  function run(script: string, args: string[] = []) {
-    const r = Bun.spawnSync([script, ...args], {
+  function run(script: string, args: string[] = [], opts: { direct?: boolean } = {}) {
+    const r = Bun.spawnSync([...(opts.direct ? [] : ['/bin/bash']), script, ...args], {
       env: {
         PATH: `${tripwires}:${process.env.PATH ?? ''}`,
         HOME: home,
@@ -78,8 +77,8 @@ describe('install and uninstall', () => {
     expect(existsSync(join(outer, 'tripped.log'))).toBe(false)
     return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() }
   }
-  const install = () => run(join(plugin, 'scripts', 'install-daemon.sh'), [plugin])
-  const uninstall = () => run(join(plugin, 'scripts', 'uninstall-daemon.sh'))
+  const install = (opts?: { direct: boolean }) => run(join(plugin, 'scripts', 'install-daemon.sh'), [plugin], opts)
+  const uninstall = (opts?: { direct: boolean }) => run(join(plugin, 'scripts', 'uninstall-daemon.sh'), [], opts)
 
   const put = (path: string, text: string, fileMode = 0o644) => {
     mkdirSync(join(target, path, '..'), { recursive: true })
@@ -89,7 +88,8 @@ describe('install and uninstall', () => {
   const read = (path: string) => readFileSync(join(target, path), 'utf8')
 
   test('installs every manifest entry with its mode', () => {
-    const r = install()
+    // Run directly, for the shebang and the mode.
+    const r = install({ direct: true })
     expect(r.code).toBe(0)
     expect(manifest().length).toBeGreaterThanOrEqual(10)
     for (const { src, dst, mode: wanted } of manifest()) {
@@ -182,7 +182,7 @@ describe('install and uninstall', () => {
   }
 
   for (const [name, runUninstall] of [
-    ['from the plugin', () => uninstall()],
+    ['from the plugin', () => uninstall({ direct: true })], // for the shebang and the mode
     ['as the deployed copy', () => run(join(target, 'uninstall'))],
   ] as const) {
     test(`uninstall ${name} removes deployed files and keeps bot data`, () => {

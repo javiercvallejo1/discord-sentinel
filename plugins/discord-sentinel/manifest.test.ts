@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { existsSync, readdirSync, readFileSync } from 'fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
 
 const PLUGIN_ROOT = import.meta.dir
@@ -464,6 +465,16 @@ describe('plugin manifests', () => {
         expect(missing(script, needles)).toEqual([])
       }
     })
+  })
+
+  // The bundler turns every top-level const into a var, so in the built daemon a module that reads
+  // another module's constant too early gets undefined and goes on. Unbundled, the same read throws.
+  test('the source modules load without the bundler', () => {
+    const r = Bun.spawnSync([process.execPath, '-e', `await import(${JSON.stringify(join(PLUGIN_ROOT, 'src', 'sentinel.ts'))})`], {
+      env: { ...process.env, SENTINEL_DIR: mkdtempSync(join(tmpdir(), 'sentinel-load-')) },
+    })
+    expect(r.stderr.toString()).toBe('')
+    expect(r.exitCode).toBe(0)
   })
 
   test('plugin.json and package.json carry the same version', () => {

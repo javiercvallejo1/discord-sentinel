@@ -43,7 +43,7 @@ bun run test --jobs 2
 
 Without `screen` or `jq` some tests are skipped, and a file that runs no test fails.
 
-To run one test: `SENTINEL_DIR=$(mktemp -d) bun test ./sentinel/tick.test.ts -t 'some name'`. Always give `SENTINEL_DIR` a scratch folder when you run anything by hand: without it the daemon code uses your live install.
+To run one test: `bun run build && SENTINEL_DIR=$(mktemp -d) bun test ./sentinel/tick.test.ts -t 'some name'`. The daemon tests run the built file, so build first. Always give `SENTINEL_DIR` a scratch folder when you run anything by hand: without it the daemon code uses your live install.
 
 Each test file must pass alone and in any order. Start invented bot names with `test-`. A screen session name must be different in every process (add `process.pid`).
 

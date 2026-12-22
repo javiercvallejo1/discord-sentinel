@@ -47,6 +47,8 @@ To run one test: `SENTINEL_DIR=$(mktemp -d) bun test ./sentinel/tick.test.ts -t 
 
 Each test file must pass alone and in any order. Start invented bot names with `test-`. A screen session name must be different in every process (add `process.pid`).
 
+macOS checks every new executable the first time it runs. Run a copied script as `/bin/bash <script>`, and write stand-in tools with `standIn` from `scripts/test-helpers.ts`.
+
 ## Try your change on a test bot
 
 Use a second install and a second Discord bot. The rules are in [A second install](README.md#a-second-install). Register a bot in only one install.

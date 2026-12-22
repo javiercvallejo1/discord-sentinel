@@ -134,6 +134,48 @@ function writePrivateFile(path, content, mode = 384) {
   renameSync(temp, path);
 }
 
+// src/screen.ts
+var screenNameFor = (botName) => `claude-${botName}`;
+function matchScreenSessions(lsOutput, screenName) {
+  const ids = [];
+  for (const line of lsOutput.split(`
+`)) {
+    const m = line.match(/^\s*(\d+)\.(\S+)/);
+    if (m && m[2] === screenName)
+      ids.push(`${m[1]}.${m[2]}`);
+  }
+  return ids;
+}
+function screenSessions(screenName) {
+  let listing = "";
+  try {
+    listing = execFileSync("screen", ["-ls"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
+  } catch (err) {
+    listing = err.stdout?.toString() ?? "";
+  }
+  return matchScreenSessions(listing, screenName);
+}
+function quitScreen(screenName) {
+  for (const id of screenSessions(screenName)) {
+    try {
+      execFileSync("screen", ["-S", id, "-X", "quit"], { timeout: 5000, stdio: "ignore" });
+    } catch {}
+  }
+}
+function listScreenIds(command = "screen", timeoutMs = 5000) {
+  let listing;
+  try {
+    listing = execFileSync(command, ["-ls"], { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"] });
+  } catch (err) {
+    if (err.code || err.signal)
+      return null;
+    listing = err.stdout?.toString() ?? "";
+  }
+  if (!/No Sockets found|\d+ Sockets? in /.test(listing))
+    return null;
+  return Array.from(listing.matchAll(/^\s*(\d+\.\S+)/gm), (m) => m[1]);
+}
+
 // src/sentinel.ts
 var MAX_RECLAIM_ATTEMPTS = 10;
 var LOG_KEEP_DAYS = 30;
@@ -297,46 +339,6 @@ async function notifyOwner(message, viaBot, replyTo) {
   } catch (err) {
     log(`Health notification failed: ${err.message}`);
   }
-}
-var screenNameFor = (botName) => `claude-${botName}`;
-function matchScreenSessions(lsOutput, screenName) {
-  const ids = [];
-  for (const line of lsOutput.split(`
-`)) {
-    const m = line.match(/^\s*(\d+)\.(\S+)/);
-    if (m && m[2] === screenName)
-      ids.push(`${m[1]}.${m[2]}`);
-  }
-  return ids;
-}
-function screenSessions(screenName) {
-  let listing = "";
-  try {
-    listing = execFileSync("screen", ["-ls"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
-  } catch (err) {
-    listing = err.stdout?.toString() ?? "";
-  }
-  return matchScreenSessions(listing, screenName);
-}
-function quitScreen(screenName) {
-  for (const id of screenSessions(screenName)) {
-    try {
-      execFileSync("screen", ["-S", id, "-X", "quit"], { timeout: 5000, stdio: "ignore" });
-    } catch {}
-  }
-}
-function listScreenIds(command = "screen", timeoutMs = 5000) {
-  let listing;
-  try {
-    listing = execFileSync(command, ["-ls"], { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"] });
-  } catch (err) {
-    if (err.code || err.signal)
-      return null;
-    listing = err.stdout?.toString() ?? "";
-  }
-  if (!/No Sockets found|\d+ Sockets? in /.test(listing))
-    return null;
-  return Array.from(listing.matchAll(/^\s*(\d+\.\S+)/gm), (m) => m[1]);
 }
 var TRUST_PROMPT_PATTERNS = [/Quick safety check/i, /Yes, I trust this folder/i];
 var RATE_LIMIT_PATTERNS = [/You've hit your limit/i, /\/rate-limit-options/];

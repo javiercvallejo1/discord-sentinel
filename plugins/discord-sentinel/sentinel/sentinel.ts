@@ -1788,7 +1788,7 @@ function newestTurnAt(path, mtime, since) {
             continue;
           if (oldest === undefined || at < oldest)
             oldest = at;
-          const turn = record.type === "assistant" || record.type === "user" && record.isCompactSummary !== true;
+          const turn = record.type === "assistant" || record.type === "user" && record.isCompactSummary !== true && !fromCompacting(record);
           if (turn && (newestTurn === undefined || at > newestTurn))
             newestTurn = at;
         }
@@ -1805,6 +1805,11 @@ function newestTurnAt(path, mtime, since) {
   } catch {
     return;
   }
+}
+function fromCompacting(record) {
+  const content = record.message?.content;
+  const text = typeof content === "string" ? content : content?.[0]?.text;
+  return typeof text === "string" && (text.startsWith("<local-command-") || text.startsWith("<command-name>/compact</command-name>"));
 }
 function readFailure(path, at) {
   try {

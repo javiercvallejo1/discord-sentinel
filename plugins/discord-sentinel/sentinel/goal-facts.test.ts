@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { goalFacts, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
+import { goalFacts, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
 
 describe('v26 goalFacts', () => {
   let dir: string
@@ -63,5 +63,38 @@ describe('v26 goalFacts', () => {
     write('{"type":"user"}')
     expect(goalFacts(path)).toBeUndefined()
     expect(goalFacts(join(dir, 'none.jsonl'))).toBeUndefined()
+  })
+})
+
+describe('v26 activity after a manual compaction', () => {
+  let dir: string
+  let path: string
+  const stop = Date.UTC(2026, 11, 1)
+  const record = (seconds: number, fields: object) => JSON.stringify({ timestamp: new Date(stop + seconds * 1000).toISOString(), ...fields })
+  const user = (seconds: number, content: unknown, extra: object = {}) => record(seconds, { type: 'user', message: { role: 'user', content }, ...extra })
+  const activity = (...lines: string[]) => {
+    writeFileSync(path, [record(-1, { type: 'assistant' }), ...lines].join('\n') + '\n')
+    return transcriptActivityAt(path, stop + 90_000, stop)
+  }
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'sentinel-goal-')); path = join(dir, 't.jsonl') })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  const name = '<command-name>/compact</command-name>\n <command-message>compact</command-message>'
+
+  test('what /compact leaves is no turn', () => {
+    expect(activity(
+      record(40, { type: 'system', subtype: 'compact_boundary' }),
+      user(40, 'summary', { isCompactSummary: true }),
+      user(40, '<local-command-caveat>invented</local-command-caveat>', { isMeta: true }),
+      user(40, name),
+      user(40, [{ type: 'text', text: '<local-command-stdout>Compacted</local-command-stdout>' }]),
+    )).toBe(stop - 1000)
+  })
+
+  test('any other command, or words quoted in a message, still is one', () => {
+    for (const content of [
+      '<command-name>/goal</command-name>', '<command-name>/compacted</command-name>',
+      'what is <local-command-stdout>?', [{ type: 'tool_result', content: 'x' }], undefined,
+    ]) expect(activity(user(40, content))).toBe(stop + 40_000)
   })
 })

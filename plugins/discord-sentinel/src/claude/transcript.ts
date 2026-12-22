@@ -139,7 +139,7 @@ const transcriptActivityMemo = new Map<string, { mtime: number; since: number; a
  * conversation long after its last turn: housekeeping lines with no timestamp, and
  * when it compacts the conversation, a summary and attachments that have one. So a
  * file written after `since` is judged by its newest turn record, an `assistant` or
- * `user` record that is not a compaction summary, read from the end in growing
+ * `user` record that is not a compaction summary or left by a typed /compact, read from the end in growing
  * windows. A turn always writes a `user` record as it starts. Whenever that cannot
  * be told, it is the file time: a working session must never be taken for an idle one.
  */
@@ -175,7 +175,7 @@ function newestTurnAt(path: string, mtime: number, since: number): number | unde
           const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
           if (Number.isNaN(at)) continue
           if (oldest === undefined || at < oldest) oldest = at
-          const turn = record.type === 'assistant' || (record.type === 'user' && record.isCompactSummary !== true)
+          const turn = record.type === 'assistant' || (record.type === 'user' && record.isCompactSummary !== true && !fromCompacting(record))
           if (turn && (newestTurn === undefined || at > newestTurn)) newestTurn = at
         }
         // Everything before a record from the stop or earlier is older still.
@@ -190,6 +190,13 @@ function newestTurnAt(path: string, mtime: number, since: number): number | unde
   } catch {
     return undefined
   }
+}
+
+/** The records a typed /compact leaves beside its summary. They start no turn. */
+function fromCompacting(record: any): boolean {
+  const content = record.message?.content
+  const text = typeof content === 'string' ? content : content?.[0]?.text
+  return typeof text === 'string' && (text.startsWith('<local-command-') || text.startsWith('<command-name>/compact</command-name>'))
 }
 
 /** The failure the session's StopFailure hook recorded, if it is one we know. */

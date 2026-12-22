@@ -1,6 +1,8 @@
 // Typing the note line into a running Claude Code session.
 
-import { readFileSync, execFileSync, join } from '../external.ts'
+import { readFileSync } from 'fs'
+import { execFileSync } from 'child_process'
+import { join } from 'path'
 import {
   stripAnsi,
   captureScreen,

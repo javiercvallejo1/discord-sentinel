@@ -1,6 +1,6 @@
 // The model and effort of a bot: checking a value and saving it to bots.json.
 
-import { readFileSync, realpathSync } from './external.ts'
+import { readFileSync, realpathSync } from 'fs'
 import { log } from './log.ts'
 import { BOTS_FILE, writePrivateFile } from './paths.ts'
 

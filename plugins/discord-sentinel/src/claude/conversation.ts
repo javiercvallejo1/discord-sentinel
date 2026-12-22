@@ -13,10 +13,9 @@ import {
   fstatSync,
   rmSync,
   renameSync,
-  homedir,
-  join,
-  resolve,
-} from '../external.ts'
+} from 'fs'
+import { homedir } from 'os'
+import { join, resolve } from 'path'
 import { mtimeOf } from '../claude/transcript.ts'
 import { log } from '../log.ts'
 import { SENTINEL_DIR, runDirFor, ensurePrivateDir } from '../paths.ts'

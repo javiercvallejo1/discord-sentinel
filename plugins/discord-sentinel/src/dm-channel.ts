@@ -1,6 +1,7 @@
 // The owner's DM channel with each bot, remembered for wakes that carry no message.
 
-import { readFileSync, rmSync, join } from './external.ts'
+import { readFileSync, rmSync } from 'fs'
+import { join } from 'path'
 import { log } from './log.ts'
 import type { MonitorIO } from './monitor.ts'
 import { runDirFor, ensurePrivateDir, RUN_DIR, writePrivateFile, SENTINEL_DIR } from './paths.ts'

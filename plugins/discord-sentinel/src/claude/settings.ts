@@ -1,6 +1,7 @@
 // The settings a bot's Claude Code session starts with: plugins, hooks and session messages.
 
-import { readFileSync, join } from '../external.ts'
+import { readFileSync } from 'fs'
+import { join } from 'path'
 import { PLUGINS_DIR, runDirFor } from '../paths.ts'
 
 /** Escape single quotes for safe interpolation inside a single-quoted shell string. */

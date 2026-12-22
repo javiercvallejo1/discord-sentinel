@@ -1,6 +1,7 @@
 // The owner's commands and their answers.
 
-import { readFileSync, statSync, rmSync, join } from './external.ts'
+import { readFileSync, statSync, rmSync } from 'fs'
+import { join } from 'path'
 import { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
 import {
   readSessionPin,

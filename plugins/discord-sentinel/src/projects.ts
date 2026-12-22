@@ -10,10 +10,8 @@ import {
   rmSync,
   renameSync,
   realpathSync,
-  isAbsolute,
-  join,
-  resolve,
-} from './external.ts'
+} from 'fs'
+import { isAbsolute, join, resolve } from 'path'
 import { log } from './log.ts'
 import { SENTINEL_DIR, runDirFor, writePrivateFile, ensurePrivateDir } from './paths.ts'
 import { type BotConfig, poolConfig } from './state.ts'

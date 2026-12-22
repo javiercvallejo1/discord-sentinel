@@ -1,6 +1,7 @@
 // The channel folder of each bot: its token file and allowlist.
 
-import { readFileSync, mkdirSync, existsSync, join } from './external.ts'
+import { readFileSync, mkdirSync, existsSync } from 'fs'
+import { join } from 'path'
 import { forgetDmChannels } from './dm-channel.ts'
 import { log } from './log.ts'
 import { writePrivateFile, SENTINEL_DIR, CHANNELS_DIR } from './paths.ts'

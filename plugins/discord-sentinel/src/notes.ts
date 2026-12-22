@@ -1,15 +1,7 @@
 // A bot's notes: reading them, when they are due, and delivering them.
 
-import {
-  readFileSync,
-  writeFileSync,
-  unlinkSync,
-  readdirSync,
-  lstatSync,
-  rmSync,
-  renameSync,
-  join,
-} from './external.ts'
+import { readFileSync, writeFileSync, unlinkSync, readdirSync, lstatSync, rmSync, renameSync } from 'fs'
+import { join } from 'path'
 import { mtimeOf } from './claude/transcript.ts'
 import { type TypeResult, NOTE_LINE } from './claude/typing.ts'
 import { type NotesWake, buildNotesWakeFile } from './claude/wake-text.ts'

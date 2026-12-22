@@ -1,6 +1,7 @@
 // The lock file that says a bot has a live session, and ending one.
 
-import { readFileSync, existsSync, unlinkSync, join } from './external.ts'
+import { readFileSync, existsSync, unlinkSync } from 'fs'
+import { join } from 'path'
 import { log } from './log.ts'
 import { LOCKS_DIR } from './paths.ts'
 import { quitScreen, screenNameFor } from './screen.ts'

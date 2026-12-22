@@ -1,6 +1,7 @@
 // The daemon's log: writing it without tokens, and pruning old files.
 
-import { writeFileSync, mkdirSync, unlinkSync, readdirSync, chmodSync, join } from './external.ts'
+import { writeFileSync, mkdirSync, unlinkSync, readdirSync, chmodSync } from 'fs'
+import { join } from 'path'
 import { LOGS_DIR } from './paths.ts'
 import { bots } from './state.ts'
 

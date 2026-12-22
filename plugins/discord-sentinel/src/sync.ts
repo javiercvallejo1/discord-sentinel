@@ -10,9 +10,9 @@ import {
   chmodSync,
   rmSync,
   renameSync,
-  execFile,
-  join,
-} from './external.ts'
+} from 'fs'
+import { execFile } from 'child_process'
+import { join } from 'path'
 import { mtimeOf } from './claude/transcript.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'

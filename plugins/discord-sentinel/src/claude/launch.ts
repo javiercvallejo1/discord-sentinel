@@ -1,6 +1,9 @@
 // Starting a Claude Code session: the launch line, the wrapper script and the screen session.
 
-import { existsSync, unlinkSync, rmSync, execFileSync, homedir, join } from '../external.ts'
+import { existsSync, unlinkSync, rmSync } from 'fs'
+import { execFileSync } from 'child_process'
+import { homedir } from 'os'
+import { join } from 'path'
 import {
   type ResumeMode,
   readSessionPin,

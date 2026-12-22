@@ -1,6 +1,7 @@
 // The /new, /continue and /project requests of an awake session, and honouring them.
 
-import { existsSync, readdirSync, lstatSync, rmSync, join } from './external.ts'
+import { existsSync, readdirSync, lstatSync, rmSync } from 'fs'
+import { join } from 'path'
 import { resetConversation, type ContinueResult, continueConversation } from './claude/conversation.ts'
 import { mtimeOf } from './claude/transcript.ts'
 import { projectNames, cleanProjectText, nextConversationText, SWITCH_FAILED_REASONS } from './commands.ts'

@@ -1,6 +1,7 @@
 // The loop that watches an awake session until it ends.
 
-import { rmSync, join } from './external.ts'
+import { rmSync } from 'fs'
+import { join } from 'path'
 import { spawnSession } from './claude/launch.ts'
 import { captureScreen } from './claude/prompts.ts'
 import { type TypeResult, typeLine, hasPromptHook } from './claude/typing.ts'

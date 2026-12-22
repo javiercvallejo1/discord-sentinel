@@ -1,15 +1,8 @@
 // Where the daemon keeps its files, the bot name rule, and how private directories and files are written.
 
-import {
-  writeFileSync,
-  mkdirSync,
-  chmodSync,
-  rmSync,
-  renameSync,
-  homedir,
-  join,
-  resolve,
-} from './external.ts'
+import { writeFileSync, mkdirSync, chmodSync, rmSync, renameSync } from 'fs'
+import { homedir } from 'os'
+import { join, resolve } from 'path'
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
 /** SENTINEL_DIR as an absolute path; unset or empty means the default install. */

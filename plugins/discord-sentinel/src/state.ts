@@ -1,6 +1,8 @@
 // What the daemon holds in memory: the bot and pool settings from bots.json and the state of every bot.
 
-import { Client, homedir, join } from './external.ts'
+import { Client } from 'discord.js'
+import { homedir } from 'os'
+import { join } from 'path'
 import type { ResumeMode } from './claude/conversation.ts'
 import { type Wake, type NotesWake, isNotesWake } from './claude/wake-text.ts'
 import type { PendingCommand, Activity } from './commands.ts'

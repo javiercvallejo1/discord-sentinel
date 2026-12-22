@@ -1,6 +1,6 @@
 // Each asleep bot's Discord connection: connecting, listening for the owner and disconnecting.
 
-import { ActivityType, Client, GatewayIntentBits, GatewayDispatchEvents, Partials } from './external.ts'
+import { ActivityType, Client, GatewayIntentBits, GatewayDispatchEvents, Partials } from 'discord.js'
 import { spawnSession } from './claude/launch.ts'
 import { notifyOwner } from './discord-api.ts'
 import { isSessionActive, adoptionVerdict, dropStaleLock } from './locks.ts'

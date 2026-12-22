@@ -1,6 +1,7 @@
 // After a session ends: taking the bot back, or starting it again.
 
-import { existsSync, rmSync, renameSync, join } from './external.ts'
+import { existsSync, rmSync, renameSync } from 'fs'
+import { join } from 'path'
 import { spawnSession } from './claude/launch.ts'
 import { isNotesWake } from './claude/wake-text.ts'
 import { takeCommandRequest, changesText, answerCommand, handleCommandRequest } from './commands.ts'

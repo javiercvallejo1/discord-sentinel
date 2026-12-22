@@ -1,6 +1,7 @@
 // The facts one monitor tick gathers about an awake session.
 
-import { rmSync, join } from './external.ts'
+import { rmSync } from 'fs'
+import { join } from 'path'
 import { readSessionPin, findContinuation } from './claude/conversation.ts'
 import { type ScreenState, classifyScreen } from './claude/prompts.ts'
 import { mtimeOf, readFailure, transcriptActivityAt } from './claude/transcript.ts'

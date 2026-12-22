@@ -1,6 +1,6 @@
 // The `screen` sessions on this machine: listing and ending them.
 
-import { execFileSync } from './external.ts'
+import { execFileSync } from 'child_process'
 
 // ── Screen sessions ────────────────────────────────────────────────────────────
 // `screen -S <name>` matches by prefix. With bots agent-1 and agent-10, a command

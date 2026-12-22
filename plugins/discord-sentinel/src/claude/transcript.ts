@@ -1,6 +1,6 @@
 // What Claude Code's transcript files say: the last turn, activity and failures.
 
-import { readFileSync, statSync, openSync, closeSync, fstatSync, readSync } from '../external.ts'
+import { readFileSync, statSync, openSync, closeSync, fstatSync, readSync } from 'fs'
 import { FAILURE_TYPES } from '../claude/settings.ts'
 import { IDLE_TRANSCRIPT_SLACK_MS, type TickInput } from '../tick.ts'
 

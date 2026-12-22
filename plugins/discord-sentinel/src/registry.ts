@@ -1,6 +1,6 @@
 // bots.json: reading it, applying changes and watching it.
 
-import { readFileSync, watch, statSync, chmodSync, rmSync } from './external.ts'
+import { readFileSync, watch, statSync, chmodSync, rmSync } from 'fs'
 import { provisionChannels } from './channels.ts'
 import { sessionMessagesProblem } from './claude/settings.ts'
 import { notifyOwner } from './discord-api.ts'

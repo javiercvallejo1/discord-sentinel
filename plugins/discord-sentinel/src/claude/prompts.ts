@@ -1,6 +1,8 @@
 // What is on a Claude Code session's screen: capturing it and recognising its prompts and dialogs.
 
-import { readFileSync, unlinkSync, execFileSync, join } from '../external.ts'
+import { readFileSync, unlinkSync } from 'fs'
+import { execFileSync } from 'child_process'
+import { join } from 'path'
 import { LOCKS_DIR, ensurePrivateDir, writePrivateFile } from '../paths.ts'
 
 // ── Stuck prompts ──────────────────────────────────────────────────────────────

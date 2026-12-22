@@ -14,7 +14,8 @@
  *   - Per-bot personality injection via DISCORD_BOT_NAME env var
  */
 
-import { chmodSync, rmSync, join } from './external.ts'
+import { chmodSync, rmSync } from 'fs'
+import { join } from 'path'
 import { notifyOwner } from './discord-api.ts'
 import { disconnectBot } from './gateway.ts'
 import { log, restrictLogPermissions, pruneOldLogs, DAY_MS } from './log.ts'

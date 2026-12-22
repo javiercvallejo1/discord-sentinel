@@ -1,6 +1,7 @@
 // Waking a bot, for a DM or for due notes.
 
-import { existsSync, renameSync, join } from './external.ts'
+import { existsSync, renameSync } from 'fs'
+import { join } from 'path'
 import { continueConversation } from './claude/conversation.ts'
 import { spawnSession } from './claude/launch.ts'
 import { mtimeOf } from './claude/transcript.ts'

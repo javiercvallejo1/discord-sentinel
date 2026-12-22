@@ -2669,7 +2669,7 @@ function settleTypedNote(botName, state, io, i) {
   const { noteReceiptAt: at } = state;
   if (at === undefined || !state.noteLaunch || i.turnEndedAt === undefined || i.turnEndedAt <= at || lastTurnFailed(i))
     return;
-  if (!i.sessionActive || activityOf(i) !== "working" && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS) {
+  if (!i.sessionActive || activityOf({ ...i, goalActive: false }) !== "working" && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS) {
     deleteDeliveredNotes(botName, state);
   }
 }

@@ -91,7 +91,8 @@ export function settleTypedNote(botName: string, state: BotState, io: Pick<Monit
   // only a newer turn-ended, but a bot that has stopped working.
   const { noteReceiptAt: at } = state
   if (at === undefined || !state.noteLaunch || i.turnEndedAt === undefined || i.turnEndedAt <= at || lastTurnFailed(i)) return
-  if (!i.sessionActive || (activityOf(i) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)) {
+  // Whatever its goal: one that loops must not keep a delivered note.
+  if (!i.sessionActive || (activityOf({ ...i, goalActive: false }) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)) {
     deleteDeliveredNotes(botName, state)
   }
 }

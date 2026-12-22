@@ -1424,9 +1424,9 @@ async function captureScreen(sessionId) {
   }
 }
 function dialogOpen(capture) {
-  return footHolds(capture, 4, /esc to cancel/i);
+  return footHolds(capture, 4, /esc to (cancel|close)/i);
 }
-var dialogUnderTyping = (capture) => footHolds(capture, 8, /esc to cancel|clear your message to answer/i);
+var dialogUnderTyping = (capture) => footHolds(capture, 8, /esc to (cancel|close)|clear your message to answer/i);
 function footHolds(capture, lines, words) {
   return stripAnsi(capture).split(`
 `).filter((l) => l.trim()).slice(-lines).some((l) => words.test(l));

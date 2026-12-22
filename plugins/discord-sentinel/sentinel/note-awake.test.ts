@@ -152,6 +152,14 @@ describe('v242 the typed line on the screen', () => {
     expect(await typing({ before, after })).toEqual({ result: 'sent', sent: [NOTE_LINE, '\r'] })
   })
 
+  test('v26 knows a panel by its footer "esc to close"', async () => {
+    const panel = ' Goal\n   invented goal\n\n  esc to close\n'
+    expect(dialogOpen(panel)).toBe(true)
+    expect(await typing({ before: panel })).toEqual({ result: 'not-now', sent: [] })
+    expect(await typing({ after: `  esc to close\no\u00a0${NOTE_LINE}\n` })).toEqual({ result: 'not-now', sent: [NOTE_LINE, '\u0015'] })
+    expect(dialogOpen(`⏺ press esc to close it\n⏺ one\n⏺ two\n⏺ three\n⏺ four\n${empty}`)).toBe(false)
+  })
+
   test('types nothing into an attached screen, an unreadable one, or a known prompt', async () => {
     for (const opts of [{ flags: 'Attached' }, { flags: 'Multi, attached' }, { before: null },
       { before: "You've hit your limit\n /rate-limit-options" }]) {

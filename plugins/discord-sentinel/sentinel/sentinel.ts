@@ -36,6 +36,69 @@ import { execFile, execFileSync } from "child_process";
 import { homedir } from "os";
 import { isAbsolute, join, resolve } from "path";
 
+// src/messages.ts
+var MESSAGES = {
+  wake_ack: `Waking **{label}**\u2026 I'll answer your message as soon as I'm up.
+
+Send **/sleep** to end the session.`,
+  rate_limit_prompt: "\u26A0\uFE0F **{label}** hit Claude's usage limit and the session was stuck on the limit prompt. I ended it and the bot is idle again. DM it once the limit resets and it resumes the same conversation.",
+  failure_rate_limit: "\u26A0\uFE0F **{label}**: a turn failed because of Claude's usage limit. The session is still up; DM again once the limit resets.",
+  failure_authentication_failed: "\u26A0\uFE0F **{label}**: Claude Code reported an authentication failure. I ended the session; DM the bot again to start one with fresh credentials. If it keeps failing, run `claude` in a terminal and log in.",
+  failure_billing_error: "\u26A0\uFE0F **{label}**: a turn failed with a billing error from Claude. Check your plan or API credits.",
+  failure_model_not_found: '\u26A0\uFE0F **{label}**: the configured model `{model}` was not found. Fix "model" in bots.json; it applies from the next session.',
+  trust_prompt: "\u26A0\uFE0F **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
+  not_ready: "\u26A0\uFE0F **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.",
+  wake_lost: "\u26A0\uFE0F **{label}** exited before answering your message. Run /doctor, then DM the bot again.",
+  new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
+  already_idle: "**{label}** is already asleep. Send any message to wake it.",
+  new_failed: "\u26A0\uFE0F **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.",
+  continue_done: "**{label}** will pick up the conversation last used {when} in `{path}` with your next message. The one it had is kept on disk.",
+  continue_none: "**{label}** found no other conversation in `{path}`. Nothing changed.",
+  continue_failed: "\u26A0\uFE0F **{label}** could not change conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.",
+  project_switched: "**{label}** now works in **{project}** (`{path}`). {conversation}",
+  project_list: "**{label}** is working in **{project}** (`{path}`). Projects: {names}. Send **/project <name>** to switch.",
+  project_unknown: "**{label}** has no project named **{name}**. Projects: {names}.",
+  project_none: "**{label}** has one project folder, `{path}`. More can be added with /configure.",
+  project_missing: "\u26A0\uFE0F **{label}** cannot start: the folder of its project **{project}** (`{path}`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.",
+  project_removed: "**{label}** went back to its main folder: its project **{project}** is no longer configured. Its conversation there is kept; add the project again and send **/project {project}** to return to it.",
+  project_failed: "\u26A0\uFE0F **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.",
+  wake_cooldown: "One moment: **{label}** is still settling from its last session. Send that again in a few seconds.",
+  failure_other: "\u26A0\uFE0F **{label}**: a turn failed ({type}). The session is still up; send your message again.",
+  failure_exited: "\u26A0\uFE0F **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.",
+  failure_account: "\u26A0\uFE0F **{label}**: Claude rejected the account ({type}). I ended the session. Check your Claude account, then DM the bot again.",
+  sync_failed: "\u26A0\uFE0F Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.",
+  reconcile_failed: "\u26A0\uFE0F Discord Sentinel could not reinstall its dependencies. Run /doctor.",
+  sync_done: "\uD83D\uDD04 Discord Sentinel updated to v{version}. Restarting to load it.",
+  note_wake: "\uD83D\uDD14 **{label}** is waking up for {what}.",
+  note_wake_lost: "\u26A0\uFE0F **{label}** did not get through {what}. Nothing is lost: it will try again.",
+  note_given_up: "\u26A0\uFE0F **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.",
+  note_repeat_given_up: `\u26A0\uFE0F **{label}** did not get through a repeating note in 3 tries: {what}
+It is due again {when}.`,
+  notes_held: "\u26A0\uFE0F **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.",
+  notes_list: "**{label}** has {n} pending:",
+  notes_none: "**{label}** has no notes pending.",
+  notes_cleared: "Cancelled {n} pending notes of **{label}**.",
+  model_usage: "**{label}** uses {current}. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-\u2026 id, or default.",
+  model_invalid: "**{label}** knows no model **{value}**. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-\u2026 id, or default.",
+  effort_usage: "**{label}** uses {current}. Send **/effort <level>**: low, medium, high, xhigh, max or default.",
+  effort_invalid: "**{label}** knows no effort level **{value}**. Send **/effort <level>**: low, medium, high, xhigh, max or default.",
+  setting_same: "**{label}** already uses {setting}. Nothing changed.",
+  setting_saved: "**{label}**: saved {changes}. Your next message uses it.",
+  setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
+  setting_later: "**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.",
+  setting_failed: "\u26A0\uFE0F **{label}** could not save that to bots.json. Nothing was changed. Run /doctor."
+};
+function renderMessage(key, vars) {
+  return (MESSAGES[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name) => vars[name] ?? placeholder);
+}
+function agoText(ms) {
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 1)
+    return "less than a minute ago";
+  const [count, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 24 * 60 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / (24 * 60)), "day"];
+  return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
+}
+
 // src/paths.ts
 function resolveSentinelDir(value, home = homedir()) {
   return value ? resolve(value) : join(home, ".claude", "discord-sentinel");
@@ -184,67 +247,6 @@ function pruneOldLogs() {
   const removed = pruneLogs(LOGS_DIR, Date.now());
   if (removed.length)
     log(`Pruned ${removed.length} log file(s) older than ${LOG_KEEP_DAYS} days`);
-}
-var MESSAGES = {
-  wake_ack: `Waking **{label}**\u2026 I'll answer your message as soon as I'm up.
-
-Send **/sleep** to end the session.`,
-  rate_limit_prompt: "\u26A0\uFE0F **{label}** hit Claude's usage limit and the session was stuck on the limit prompt. I ended it and the bot is idle again. DM it once the limit resets and it resumes the same conversation.",
-  failure_rate_limit: "\u26A0\uFE0F **{label}**: a turn failed because of Claude's usage limit. The session is still up; DM again once the limit resets.",
-  failure_authentication_failed: "\u26A0\uFE0F **{label}**: Claude Code reported an authentication failure. I ended the session; DM the bot again to start one with fresh credentials. If it keeps failing, run `claude` in a terminal and log in.",
-  failure_billing_error: "\u26A0\uFE0F **{label}**: a turn failed with a billing error from Claude. Check your plan or API credits.",
-  failure_model_not_found: '\u26A0\uFE0F **{label}**: the configured model `{model}` was not found. Fix "model" in bots.json; it applies from the next session.',
-  trust_prompt: "\u26A0\uFE0F **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
-  not_ready: "\u26A0\uFE0F **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.",
-  wake_lost: "\u26A0\uFE0F **{label}** exited before answering your message. Run /doctor, then DM the bot again.",
-  new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
-  already_idle: "**{label}** is already asleep. Send any message to wake it.",
-  new_failed: "\u26A0\uFE0F **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.",
-  continue_done: "**{label}** will pick up the conversation last used {when} in `{path}` with your next message. The one it had is kept on disk.",
-  continue_none: "**{label}** found no other conversation in `{path}`. Nothing changed.",
-  continue_failed: "\u26A0\uFE0F **{label}** could not change conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.",
-  project_switched: "**{label}** now works in **{project}** (`{path}`). {conversation}",
-  project_list: "**{label}** is working in **{project}** (`{path}`). Projects: {names}. Send **/project <name>** to switch.",
-  project_unknown: "**{label}** has no project named **{name}**. Projects: {names}.",
-  project_none: "**{label}** has one project folder, `{path}`. More can be added with /configure.",
-  project_missing: "\u26A0\uFE0F **{label}** cannot start: the folder of its project **{project}** (`{path}`) does not exist. Restore the folder, or send **/project default** to go back to its main folder.",
-  project_removed: "**{label}** went back to its main folder: its project **{project}** is no longer configured. Its conversation there is kept; add the project again and send **/project {project}** to return to it.",
-  project_failed: "\u26A0\uFE0F **{label}** could not switch to **{project}**: {reason}. It is still working in **{current}**.",
-  wake_cooldown: "One moment: **{label}** is still settling from its last session. Send that again in a few seconds.",
-  failure_other: "\u26A0\uFE0F **{label}**: a turn failed ({type}). The session is still up; send your message again.",
-  failure_exited: "\u26A0\uFE0F **{label}**: a turn failed ({type}) and the session has ended. DM the bot again.",
-  failure_account: "\u26A0\uFE0F **{label}**: Claude rejected the account ({type}). I ended the session. Check your Claude account, then DM the bot again.",
-  sync_failed: "\u26A0\uFE0F Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.",
-  reconcile_failed: "\u26A0\uFE0F Discord Sentinel could not reinstall its dependencies. Run /doctor.",
-  sync_done: "\uD83D\uDD04 Discord Sentinel updated to v{version}. Restarting to load it.",
-  note_wake: "\uD83D\uDD14 **{label}** is waking up for {what}.",
-  note_wake_lost: "\u26A0\uFE0F **{label}** did not get through {what}. Nothing is lost: it will try again.",
-  note_given_up: "\u26A0\uFE0F **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.",
-  note_repeat_given_up: `\u26A0\uFE0F **{label}** did not get through a repeating note in 3 tries: {what}
-It is due again {when}.`,
-  notes_held: "\u26A0\uFE0F **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.",
-  notes_list: "**{label}** has {n} pending:",
-  notes_none: "**{label}** has no notes pending.",
-  notes_cleared: "Cancelled {n} pending notes of **{label}**.",
-  model_usage: "**{label}** uses {current}. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-\u2026 id, or default.",
-  model_invalid: "**{label}** knows no model **{value}**. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-\u2026 id, or default.",
-  effort_usage: "**{label}** uses {current}. Send **/effort <level>**: low, medium, high, xhigh, max or default.",
-  effort_invalid: "**{label}** knows no effort level **{value}**. Send **/effort <level>**: low, medium, high, xhigh, max or default.",
-  setting_same: "**{label}** already uses {setting}. Nothing changed.",
-  setting_saved: "**{label}**: saved {changes}. Your next message uses it.",
-  setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
-  setting_later: "**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.",
-  setting_failed: "\u26A0\uFE0F **{label}** could not save that to bots.json. Nothing was changed. Run /doctor."
-};
-function renderMessage(key, vars) {
-  return (MESSAGES[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name) => vars[name] ?? placeholder);
-}
-function agoText(ms) {
-  const minutes = Math.floor(ms / 60000);
-  if (minutes < 1)
-    return "less than a minute ago";
-  const [count, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 24 * 60 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / (24 * 60)), "day"];
-  return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
 }
 var DISCORD_API = "https://discord.com/api/v10";
 var DISCORD_TIMEOUT_MS = 1e4;

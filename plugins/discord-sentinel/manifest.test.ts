@@ -300,7 +300,7 @@ describe('plugin manifests', () => {
     })
 
     test('the daemon writes those lines', () => {
-      expect(missing('sentinel/sentinel.ts', shared)).toEqual([])
+      expect(missing('src/sentinel.ts', shared)).toEqual([])
     })
 
     test('the prompt hook prints those lines and logs a failed lookup', () => {
@@ -435,7 +435,7 @@ describe('plugin manifests', () => {
 
     // 2.3: passes once the daemon/scripts lane is merged
     test('the daemon has what the docs describe', () => {
-      expect(missing(read('sentinel/sentinel.ts'), [
+      expect(missing(read('src/sentinel.ts'), [
         "'/notes': 'notes'", 'session_messages', 'crossSessionInbound', '--name', 'its own follow-up', 'this computer',
       ])).toEqual([])
     })

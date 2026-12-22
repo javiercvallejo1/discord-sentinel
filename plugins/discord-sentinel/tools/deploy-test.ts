@@ -70,8 +70,8 @@ if (import.meta.main) {
   console.log([
     `Copied to ${dir}. Nothing was started or stopped. Next:`,
     ...(dependenciesChanged ? [`- The dependencies changed: run "bun install --frozen-lockfile" in ${dir}.`] : []),
-    `- Restart the test daemon (the one you started for that folder), with SENTINEL_DIR=${dir},`,
-    '  SENTINEL_SKIP_SERVICE=1 and SENTINEL_DISABLE_AUTOSYNC=1, so that it does not update over your change.',
+    `- Restart the test daemon (the one you started for that folder), with SENTINEL_DIR=${dir}`,
+    '  and SENTINEL_DISABLE_AUTOSYNC=1, so that it does not update over your change.',
     '- A session keeps the hooks it started with: send /sleep to the test bot, then write to it again.',
   ].join('\n'))
 }

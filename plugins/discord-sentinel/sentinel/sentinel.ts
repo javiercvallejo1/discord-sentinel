@@ -36,6 +36,103 @@ import { execFile, execFileSync } from "child_process";
 import { homedir } from "os";
 import { isAbsolute, join, resolve } from "path";
 
+// src/paths.ts
+function resolveSentinelDir(value, home = homedir()) {
+  return value ? resolve(value) : join(home, ".claude", "discord-sentinel");
+}
+var SENTINEL_DIR = resolveSentinelDir(process.env.SENTINEL_DIR);
+var BOTS_FILE = join(SENTINEL_DIR, "bots.json");
+var LOCKS_DIR = join(SENTINEL_DIR, "locks");
+var LOGS_DIR = join(SENTINEL_DIR, "logs");
+var PERSONALITIES_DIR = join(SENTINEL_DIR, "personalities");
+var CHANNELS_DIR = join(homedir(), ".claude", "channels");
+var PLUGINS_DIR = join(homedir(), ".claude", "plugins");
+var RUN_DIR = join(SENTINEL_DIR, "run");
+function ensurePrivateDir(path) {
+  mkdirSync(path, { recursive: true, mode: 448 });
+  chmodSync(path, 448);
+}
+function createSentinelDirs() {
+  for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR])
+    ensurePrivateDir(path);
+}
+var BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+function isValidBotName(name) {
+  return BOT_NAME_RE.test(name);
+}
+function runDirFor(botName, sentinelDir = SENTINEL_DIR) {
+  return join(sentinelDir, "run", botName);
+}
+function writePrivateFile(path, content, mode = 384) {
+  const temp = `${path}.tmp-${process.pid}`;
+  rmSync(temp, { force: true });
+  writeFileSync(temp, content, { mode });
+  chmodSync(temp, mode);
+  renameSync(temp, path);
+}
+
+// src/claude/prompts.ts
+var TRUST_PROMPT_PATTERNS = [/Quick safety check/i, /Yes, I trust this folder/i];
+var RATE_LIMIT_PATTERNS = [/You've hit your limit/i, /\/rate-limit-options/];
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
+}
+function classifyScreen(text) {
+  const cleaned = stripAnsi(text);
+  if (TRUST_PROMPT_PATTERNS.every((rx) => rx.test(cleaned)))
+    return "trust-prompt";
+  if (RATE_LIMIT_PATTERNS.every((rx) => rx.test(cleaned)))
+    return "rate-limit";
+  return null;
+}
+var CAPTURE_WAIT_MS = 2000;
+var CAPTURE_POLL_MS = 20;
+var CAPTURE_ATTEMPTS = 3;
+var pause = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+async function readWhenComplete(path, waitMs = CAPTURE_WAIT_MS) {
+  let previous = readFileSync(path, "utf8");
+  for (let waited = 0;waited < waitMs; waited += CAPTURE_POLL_MS) {
+    await pause(CAPTURE_POLL_MS);
+    const text = readFileSync(path, "utf8");
+    if (text && text.length === previous.length)
+      return text;
+    previous = text;
+  }
+  return null;
+}
+async function captureScreen(sessionId) {
+  const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`);
+  try {
+    ensurePrivateDir(LOCKS_DIR);
+    for (let attempt = 1;; attempt++) {
+      writePrivateFile(captureFile, "");
+      try {
+        execFileSync("screen", ["-S", sessionId, "-p", "0", "-X", "hardcopy", captureFile], { timeout: 5000, stdio: "ignore" });
+        break;
+      } catch (err) {
+        if (err.code || err.signal || attempt >= CAPTURE_ATTEMPTS)
+          return null;
+        await pause(CAPTURE_POLL_MS);
+      }
+    }
+    return await readWhenComplete(captureFile);
+  } catch {
+    return null;
+  } finally {
+    try {
+      unlinkSync(captureFile);
+    } catch {}
+  }
+}
+function dialogOpen(capture) {
+  return footHolds(capture, 4, /esc to cancel/i);
+}
+var dialogUnderTyping = (capture) => footHolds(capture, 8, /esc to cancel|clear your message to answer/i);
+function footHolds(capture, lines, words) {
+  return stripAnsi(capture).split(`
+`).filter((l) => l.trim()).slice(-lines).some((l) => words.test(l));
+}
+
 // src/messages.ts
 var MESSAGES = {
   wake_ack: `Waking **{label}**\u2026 I'll answer your message as soon as I'm up.
@@ -97,41 +194,6 @@ function agoText(ms) {
     return "less than a minute ago";
   const [count, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 24 * 60 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / (24 * 60)), "day"];
   return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
-}
-
-// src/paths.ts
-function resolveSentinelDir(value, home = homedir()) {
-  return value ? resolve(value) : join(home, ".claude", "discord-sentinel");
-}
-var SENTINEL_DIR = resolveSentinelDir(process.env.SENTINEL_DIR);
-var BOTS_FILE = join(SENTINEL_DIR, "bots.json");
-var LOCKS_DIR = join(SENTINEL_DIR, "locks");
-var LOGS_DIR = join(SENTINEL_DIR, "logs");
-var PERSONALITIES_DIR = join(SENTINEL_DIR, "personalities");
-var CHANNELS_DIR = join(homedir(), ".claude", "channels");
-var PLUGINS_DIR = join(homedir(), ".claude", "plugins");
-var RUN_DIR = join(SENTINEL_DIR, "run");
-function ensurePrivateDir(path) {
-  mkdirSync(path, { recursive: true, mode: 448 });
-  chmodSync(path, 448);
-}
-function createSentinelDirs() {
-  for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR])
-    ensurePrivateDir(path);
-}
-var BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-function isValidBotName(name) {
-  return BOT_NAME_RE.test(name);
-}
-function runDirFor(botName, sentinelDir = SENTINEL_DIR) {
-  return join(sentinelDir, "run", botName);
-}
-function writePrivateFile(path, content, mode = 384) {
-  const temp = `${path}.tmp-${process.pid}`;
-  rmSync(temp, { force: true });
-  writeFileSync(temp, content, { mode });
-  chmodSync(temp, mode);
-  renameSync(temp, path);
 }
 
 // src/screen.ts
@@ -340,58 +402,6 @@ async function notifyOwner(message, viaBot, replyTo) {
     log(`Health notification failed: ${err.message}`);
   }
 }
-var TRUST_PROMPT_PATTERNS = [/Quick safety check/i, /Yes, I trust this folder/i];
-var RATE_LIMIT_PATTERNS = [/You've hit your limit/i, /\/rate-limit-options/];
-function stripAnsi(s) {
-  return s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
-}
-function classifyScreen(text) {
-  const cleaned = stripAnsi(text);
-  if (TRUST_PROMPT_PATTERNS.every((rx) => rx.test(cleaned)))
-    return "trust-prompt";
-  if (RATE_LIMIT_PATTERNS.every((rx) => rx.test(cleaned)))
-    return "rate-limit";
-  return null;
-}
-var CAPTURE_WAIT_MS = 2000;
-var CAPTURE_POLL_MS = 20;
-var CAPTURE_ATTEMPTS = 3;
-var pause = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
-async function readWhenComplete(path, waitMs = CAPTURE_WAIT_MS) {
-  let previous = readFileSync(path, "utf8");
-  for (let waited = 0;waited < waitMs; waited += CAPTURE_POLL_MS) {
-    await pause(CAPTURE_POLL_MS);
-    const text = readFileSync(path, "utf8");
-    if (text && text.length === previous.length)
-      return text;
-    previous = text;
-  }
-  return null;
-}
-async function captureScreen(sessionId) {
-  const captureFile = join(LOCKS_DIR, `screen-${sessionId}.txt`);
-  try {
-    ensurePrivateDir(LOCKS_DIR);
-    for (let attempt = 1;; attempt++) {
-      writePrivateFile(captureFile, "");
-      try {
-        execFileSync("screen", ["-S", sessionId, "-p", "0", "-X", "hardcopy", captureFile], { timeout: 5000, stdio: "ignore" });
-        break;
-      } catch (err) {
-        if (err.code || err.signal || attempt >= CAPTURE_ATTEMPTS)
-          return null;
-        await pause(CAPTURE_POLL_MS);
-      }
-    }
-    return await readWhenComplete(captureFile);
-  } catch {
-    return null;
-  } finally {
-    try {
-      unlinkSync(captureFile);
-    } catch {}
-  }
-}
 var NOTE_LINE = "[discord-sentinel] A note is due.";
 var TYPE_SETTLE_MS = 500;
 function noteLineTyped(before, after, line) {
@@ -411,14 +421,6 @@ function hasPromptHook(botName) {
   } catch {
     return false;
   }
-}
-function dialogOpen(capture) {
-  return footHolds(capture, 4, /esc to cancel/i);
-}
-var dialogUnderTyping = (capture) => footHolds(capture, 8, /esc to cancel|clear your message to answer/i);
-function footHolds(capture, lines, words) {
-  return stripAnsi(capture).split(`
-`).filter((l) => l.trim()).slice(-lines).some((l) => words.test(l));
 }
 var screenTypeIO = {
   list: () => {

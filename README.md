@@ -503,12 +503,7 @@ To try a version beside your live one, set `SENTINEL_DIR` to another folder and 
 
 ## Contributing
 
-Changes go through pull requests and need one approving review. Run the tests from `plugins/discord-sentinel`:
-
-```bash
-bun install --frozen-lockfile
-SENTINEL_DIR=$(mktemp -d) bun test
-```
+Pull requests go to the `dev` branch. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, tests and rules.
 
 ## License
 

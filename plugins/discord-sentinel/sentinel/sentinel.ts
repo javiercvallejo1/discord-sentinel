@@ -1562,6 +1562,7 @@ var NOTE_TYPE_RETRY_MS = 60000;
 var NOTE_TYPE_BLOCKED_MS = 10 * 60000;
 var NOTE_RECEIPT_MS = 60000;
 var NOTE_OVERDUE_MS = 30 * 60000;
+var NOTE_GOAL_SETTLE_MS = 60000;
 var SETTINGS_IDLE_MS = 5000;
 var GOAL_STALL_MS = 10 * 60000;
 var ACCOUNT_FAILURES = ["oauth_org_not_allowed", "account_on_hold"];
@@ -1814,8 +1815,7 @@ function newestTurnAt(path, mtime, since) {
 }
 function fromCompacting(record) {
   const content = record.message?.content;
-  const text = typeof content === "string" ? content : content?.[0]?.text;
-  return typeof text === "string" && (text.startsWith("<local-command-") || text.startsWith("<command-name>/compact</command-name>"));
+  return typeof content === "string" && (content.startsWith("<local-command-") || content.startsWith("<command-name>/compact</command-name>"));
 }
 function readFailure(path, at) {
   try {
@@ -2260,6 +2260,8 @@ function handleCommandRequest(botName, state, io, request, awake) {
 function activityOf(i) {
   if (i.transcriptMtime === undefined)
     return;
+  if (goalHolds(i))
+    return "working";
   const stillSince = (end) => end !== undefined && i.transcriptMtime <= end + IDLE_TRANSCRIPT_SLACK_MS;
   if (stillSince(i.stoppedAt))
     return "idle";
@@ -2269,7 +2271,7 @@ function activityOf(i) {
 }
 function settingHasToWait(i, commandAt) {
   const ended = i.turnEndedAt;
-  const pending = ended !== undefined && ended >= commandAt && i.stoppedAt === undefined && !(i.promptedAt !== undefined && i.promptedAt > ended) && (i.transcriptMtime === undefined || i.transcriptMtime <= ended + IDLE_TRANSCRIPT_SLACK_MS) && i.now - ended >= SETTINGS_IDLE_MS;
+  const pending = !goalHolds(i) && ended !== undefined && ended >= commandAt && i.stoppedAt === undefined && !(i.promptedAt !== undefined && i.promptedAt > ended) && (i.transcriptMtime === undefined || i.transcriptMtime <= ended + IDLE_TRANSCRIPT_SLACK_MS) && i.now - ended >= SETTINGS_IDLE_MS;
   return pending || i.now - commandAt >= SETTINGS_WAIT_MS;
 }
 var tokensText = (n) => n < 1000 ? String(n) : `${Math.round(n / 1000)}k`;
@@ -2669,7 +2671,7 @@ function settleTypedNote(botName, state, io, i) {
   const { noteReceiptAt: at } = state;
   if (at === undefined || !state.noteLaunch || i.turnEndedAt === undefined || i.turnEndedAt <= at || lastTurnFailed(i))
     return;
-  if (!i.sessionActive || activityOf({ ...i, goalActive: false }) !== "working" && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS) {
+  if (!i.sessionActive || i.goalActive && i.turnEndedAt - at >= NOTE_GOAL_SETTLE_MS || activityOf({ ...i, goalActive: false }) !== "working" && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS) {
     deleteDeliveredNotes(botName, state);
   }
 }
@@ -2811,7 +2813,7 @@ function gatherTick(botName, state, sighting, claudeDir) {
     stoppedAt,
     promptedAt,
     transcriptMtime: activityAt,
-    goalActive: resting && goalFacts(pin.transcriptPath)?.state === "active",
+    goalActive: !!pin && (resting || state.noteReceiptAt !== undefined) && goalFacts(pin.transcriptPath)?.state === "active",
     sleepRequested: during("sleep") !== undefined,
     newRequested: newRequestExists(botName),
     switchRequested,
@@ -3851,6 +3853,7 @@ export {
   startLockMonitor,
   spawnSession,
   settleProject,
+  settingHasToWait,
   sessionMessagesProblem,
   sendReply,
   selfCheckDaemon,
@@ -3927,6 +3930,7 @@ export {
   agoText,
   adoptionVerdict,
   adoptSession,
+  activityOf,
   WAKE_PROMPT,
   TRANSCRIPT_TAIL_WINDOWS,
   PROJECT_NAME_RE,

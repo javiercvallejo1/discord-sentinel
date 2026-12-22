@@ -146,6 +146,8 @@ export {
   type Activity,
   IDLE_COMMANDS,
   parseIdleCommand,
+  activityOf,
+  settingHasToWait,
 } from './commands.ts'
 export {
   TRANSCRIPT_TAIL_WINDOWS,

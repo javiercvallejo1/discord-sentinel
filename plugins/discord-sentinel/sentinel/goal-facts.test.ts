@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { gatherTick, goalFacts, newBotState, runDirFor, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
-import { minute, pinConversation, t0, tick } from './test-helpers.ts'
+import { activityOf, gatherTick, settingHasToWait, goalFacts, newBotState, runDirFor, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
+import { activeBase, minute, pinConversation, t0, tick } from './test-helpers.ts'
 
 describe('v26 goalFacts', () => {
   let dir: string
@@ -88,7 +88,7 @@ describe('v26 activity after a manual compaction', () => {
       user(40, 'summary', { isCompactSummary: true }),
       user(40, '<local-command-caveat>invented</local-command-caveat>', { isMeta: true }),
       user(40, name),
-      user(40, [{ type: 'text', text: '<local-command-stdout>Compacted</local-command-stdout>' }]),
+      user(40, '<local-command-stdout>Compacted</local-command-stdout>'),
     )).toBe(stop - 1000)
   })
 
@@ -96,6 +96,7 @@ describe('v26 activity after a manual compaction', () => {
     for (const content of [
       '<command-name>/goal</command-name>', '<command-name>/compacted</command-name>',
       'what is <local-command-stdout>?', [{ type: 'tool_result', content: 'x' }], undefined,
+      [{ type: 'text', text: '<local-command-stdout>quoted</local-command-stdout>' }],
     ]) expect(activity(user(40, content))).toBe(stop + 40_000)
   })
 })
@@ -120,6 +121,24 @@ describe('v26 decideTick with an active goal', () => {
     expect(tick({ ...rested(1), sleepRequested: true })).toEqual({ kill: 'sleep' })
     expect(tick({ ...rested(1), newRequested: true })).toEqual({ kill: 'new' })
     expect(tick({ ...rested(1), noteDue: true, noteByTyping: true, typeNote: true })).toEqual({ type: 'note' })
+  })
+})
+
+describe('v26 what a session with a goal is doing', () => {
+  const at = (still: number, extra: object = {}) =>
+    ({ ...activeBase, turnEndedAt: t0, transcriptMtime: t0, now: t0 + still * minute, goalActive: true, ...extra })
+
+  test('it is working between its turns, until the goal has stalled', () => {
+    for (const stoppedAt of [t0, undefined]) {
+      expect(activityOf(at(9, { stoppedAt }))).toBe('working')
+      expect(activityOf(at(10, { stoppedAt }))).toBe(stoppedAt ? 'idle' : 'waiting on background work')
+    }
+  })
+
+  test('a setting is not put off for an idle moment between its turns', () => {
+    expect(settingHasToWait(at(9), t0)).toBe(false)
+    expect(settingHasToWait(at(9, { goalActive: false }), t0)).toBe(true)
+    expect(settingHasToWait(at(10), t0)).toBe(true)
   })
 })
 

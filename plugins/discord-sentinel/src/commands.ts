@@ -15,7 +15,7 @@ import { runDirFor } from './paths.ts'
 import { resolveProject, cleanProjectText } from './projects.ts'
 import type { BotConfig, BotState } from './state.ts'
 import { publishStatus } from './status-file.ts'
-import { type TickInput, IDLE_TRANSCRIPT_SLACK_MS, SETTINGS_IDLE_MS } from './tick.ts'
+import { goalHolds, type TickInput, IDLE_TRANSCRIPT_SLACK_MS, SETTINGS_IDLE_MS } from './tick.ts'
 import type { WakeIO } from './wake.ts'
 
 // ── Owner commands ────────────────────────────────────────────────────────────
@@ -131,6 +131,7 @@ export function handleCommandRequest(botName: string, state: BotState, io: Pick<
 /** What the session is doing, or undefined when the files do not say. */
 export function activityOf(i: TickInput): Activity | undefined {
   if (i.transcriptMtime === undefined) return undefined
+  if (goalHolds(i)) return 'working'
   const stillSince = (end: number | undefined) => end !== undefined && i.transcriptMtime! <= end + IDLE_TRANSCRIPT_SLACK_MS
   if (stillSince(i.stoppedAt)) return 'idle'
   if (i.stoppedAt === undefined && stillSince(i.turnEndedAt)) return 'waiting on background work'
@@ -142,7 +143,7 @@ export function settingHasToWait(i: TickInput, commandAt: number): boolean {
   const ended = i.turnEndedAt
   // A missing stopped-at also means a newer turn is under way: then an idle moment
   // may still come. The Stop hook writes turn-ended, then stopped-at: give it time.
-  const pending = ended !== undefined && ended >= commandAt && i.stoppedAt === undefined &&
+  const pending = !goalHolds(i) && ended !== undefined && ended >= commandAt && i.stoppedAt === undefined &&
     !(i.promptedAt !== undefined && i.promptedAt > ended) &&
     (i.transcriptMtime === undefined || i.transcriptMtime <= ended + IDLE_TRANSCRIPT_SLACK_MS) &&
     i.now - ended >= SETTINGS_IDLE_MS

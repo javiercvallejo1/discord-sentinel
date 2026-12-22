@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.5.0-beta.1] - 2026-12-21
+
+A beta, for a test bot. Updating from 2.4 needs nothing in `bots.json`. The bots behave as in 2.4.3: this release changes how the daemon is built, not what it does.
+
+### Changed
+
+- **The daemon's source is now about 30 modules in `src/`** instead of one file of 4,700 lines. What is installed is still the single file `sentinel/sentinel.ts`, now built from them.
+- The tests are split by area, and `bun run test` runs them several files at a time.
+
+### Added
+
+- **Beta versions.** An install on `2.5.0-beta.1` now takes `2.5.0-beta.2` and then `2.5.0`; until now all three counted as the same version.
+- `CONTRIBUTING.md`, `SECURITY.md`, and templates for issues and pull requests. Pull requests go to the `dev` branch; `main` holds releases.
+- `bun run deploy:test <folder>` copies a build into a test install. It refuses the live one.
+
 ## [2.4.3] - 2026-12-14
 
 Updating from 2.4 needs nothing in `bots.json`: `/update`.

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { activityOf, gatherTick, settingHasToWait, goalFacts, newBotState, runDirFor, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
+import { activityOf, decideTick, gatherTick, settingHasToWait, goalFacts, newBotState, runDirFor, transcriptActivityAt, TRANSCRIPT_TAIL_WINDOWS } from './sentinel.ts'
 import { activeBase, minute, pinConversation, t0, tick } from './test-helpers.ts'
 
 describe('v26 goalFacts', () => {
@@ -163,5 +163,73 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v26 gatherTick and the goal', () => 
     expect(gathered(goal({ met: false, sentinel: true, condition: 'invented goal' }))).toBe(true)
     expect(gathered(goal({ met: true, sentinel: true }))).toBe(false)
     expect(gathered('{}')).toBe(false)
+  })
+})
+
+// As measured when Claude Code pauses the loop of a goal it keeps finding unmet.
+describe.skipIf(!process.env.SENTINEL_DIR)('v26 a paused or stalled goal', () => {
+  const name = `test-paused-${process.pid}`
+  afterEach(() => { rmSync(runDirFor(name), { recursive: true, force: true }) })
+
+  /** A turn that stopped `ago` seconds ago, with the given records after it. Times are seconds after the stop. */
+  const session = (ago: number, records: Array<[number, object]>, fileAfter: number) => {
+    const stop = Math.floor(Date.now() / 1000) * 1000 - ago * 1000
+    const line = ([after, fields]: [number, object]) => JSON.stringify({ timestamp: new Date(stop + after * 1000).toISOString(), ...fields })
+    mkdirSync(runDirFor(name), { recursive: true })
+    const path = pinConversation(name, [line([-60, goal({ met: false, sentinel: true, condition: 'invented goal' })]), ...records.map(line)])
+    utimesSync(path, new Date(stop + fileAfter * 1000), new Date(stop + fileAfter * 1000))
+    for (const file of ['stopped-at', 'turn-ended']) {
+      writeFileSync(join(runDirFor(name), file), '')
+      utimesSync(join(runDirFor(name), file), new Date(stop), new Date(stop))
+    }
+    const state = newBotState({ token: 't', label: 'G', idle_timeout_minutes: 1 })
+    state.status = 'active'
+    const input = gatherTick(name, state, undefined)
+    return { stop, path, input, decision: decideTick({ ...input, status: 'active', sessionActive: true }) }
+  }
+  const goal = (fields: object) => ({ type: 'attachment', attachment: { type: 'goal_status', ...fields } })
+  const system = (subtype: string, extra: object = {}) => ({ type: 'system', subtype, ...extra })
+  const feedback = { type: 'user', isMeta: true, message: { role: 'user', content: 'Stop hook feedback:\n[invented goal]: not yet' } }
+  const pause = (at: number): Array<[number, object]> => [
+    [at, feedback],
+    [at, goal({ met: false, condition: 'invented goal', reason: 'not yet' })],
+    [at, system('stop_hook_summary')],
+    [at, system('informational', { level: 'warning', content: 'A hook blocked the turn from ending 9 consecutive times' })],
+    [at - 0.5, system('informational', { level: 'notice', content: 'Goal paused · goal checks kept finding it unmet this turn · send a message to continue' })],
+    [at, system('turn_duration')],
+  ]
+  const turn: [number, object] = [0, { type: 'assistant' }]
+
+  for (const after of [3.04, 1]) {
+    test(`is idle at once when paused, feedback ${after} s after the stop`, () => {
+      const { stop, path, input, decision } = session(120, [turn, ...pause(after)], after)
+      expect(goalFacts(path)).toMatchObject({ state: 'active', paused: true })
+      expect(input.transcriptMtime).toBeLessThanOrEqual(stop + 3000)
+      expect([activityOf(input), decision]).toEqual(['idle', { kill: 'idle' }])
+    })
+  }
+
+  test('a goal judged again after a pause is not paused', () => {
+    const { path } = session(120, [turn, ...pause(3.04), [60, goal({ met: false })]], 60)
+    expect(goalFacts(path)?.paused).toBeUndefined()
+  })
+
+  test('holds through the think after a feedback record, for 10 minutes from what the file last got', () => {
+    const records: Array<[number, object]> = [turn, [3.04, feedback], [200, goal({ met: false })]]
+    const held = session(700, records, 200)  // 500 s since the file was written
+    expect([activityOf(held.input), held.decision]).toEqual(['working', {}])
+    const over = session(900, records, 200)
+    expect([activityOf(over.input), over.decision]).toEqual(['idle', { kill: 'idle' }])
+  })
+
+  test('a tool call of 12 minutes in a goal turn is work', () => {
+    const { stop, input, decision } = session(730, [turn, [3.04, feedback], [3.05, goal({ met: false })], [10, { type: 'assistant' }]], 10)
+    expect(input.transcriptMtime).toBe(stop + 10_000)
+    expect([activityOf(input), decision]).toEqual(['working', {}])
+  })
+
+  test('without a goal a feedback record is a turn', () => {
+    const { stop, input } = session(120, [turn, [3, goal({ met: true, sentinel: true })], [10, feedback]], 10)
+    expect(input.transcriptMtime).toBe(stop + 10_000)
   })
 })

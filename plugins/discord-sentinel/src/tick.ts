@@ -42,7 +42,8 @@ export interface TickInput {
   stoppedAt?: number
   promptedAt?: number  // When the last message started a turn
   transcriptMtime?: number  // When the transcript last showed activity: see transcriptActivityAt
-  goalActive?: boolean  // The session works towards a goal; asked only when a rule needs it
+  goalActive?: boolean  // The session works towards a goal that is not paused; asked only when a rule needs it
+  transcriptFileAt?: number  // When the transcript file was last written, turn or not
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
   switchRequested: boolean  // The model asked for another project (a file in run/<bot>/switch/)
@@ -72,8 +73,10 @@ export function lastTurnFailed(i: Pick<TickInput, 'failure' | 'turnEndedAt'>): b
 }
 
 /** Between the turns of a goal a session looks idle and is not. */
-export function goalHolds(i: Pick<TickInput, 'goalActive' | 'transcriptMtime' | 'now'>): boolean {
-  return !!i.goalActive && i.transcriptMtime !== undefined && i.now - i.transcriptMtime < GOAL_STALL_MS
+export function goalHolds(i: Pick<TickInput, 'goalActive' | 'transcriptFileAt' | 'transcriptMtime' | 'now'>): boolean {
+  // From the file's own time: the check's records come after the turn and are none.
+  const at = i.transcriptFileAt ?? i.transcriptMtime
+  return !!i.goalActive && at !== undefined && i.now - at < GOAL_STALL_MS
 }
 
 /**

@@ -135,6 +135,8 @@ export function gatherTick(botName: string, state: BotState, sighting: ScreenSig
   const resting = activityAt !== undefined &&
     activityAt <= Math.max(stoppedAt ?? 0, turnEndedAt ?? 0) + IDLE_TRANSCRIPT_SLACK_MS
 
+  const goal = pin && (resting || state.noteReceiptAt !== undefined) ? goalFacts(pin.transcriptPath) : undefined
+
   let screen: ScreenState = null
   let transcriptStill = false
   if (sighting && sessionActive && state.status === 'active') {
@@ -180,7 +182,8 @@ export function gatherTick(botName: string, state: BotState, sighting: ScreenSig
     stoppedAt,
     promptedAt,
     transcriptMtime: activityAt,
-    goalActive: !!pin && (resting || state.noteReceiptAt !== undefined) && goalFacts(pin.transcriptPath)?.state === 'active',
+    goalActive: goal?.state === 'active' && !goal.paused,
+    transcriptFileAt: transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
     // Any `new` file counts, whatever its age: a request is never lost.
     newRequested: newRequestExists(botName),

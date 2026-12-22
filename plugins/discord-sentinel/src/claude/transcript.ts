@@ -68,6 +68,7 @@ export interface GoalFacts {
   condition?: string
   iterations?: number
   reason?: string
+  paused?: true  // Claude Code stopped the goal's loop until the next message
 }
 
 /** The last answer per transcript, and the file time and size it was for. */
@@ -109,10 +110,12 @@ export function goalFacts(path: string): GoalFacts | undefined {
 /** `complete` says that reading further back could not add anything. */
 function goalFrom(lines: string[]): { goal?: GoalFacts; complete: boolean } {
   let goal: GoalFacts | undefined
+  let paused = false  // Said after the newest goal record, going by the order in the file
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].includes('"goal_status"')) continue
+    if (!lines[i].includes('"goal_status"') && !(!goal && lines[i].includes('Goal paused'))) continue
     let record: any
     try { record = JSON.parse(lines[i]) } catch { continue }
+    if (!goal && record?.type === 'system' && record.subtype === 'informational' && String(record.content).startsWith('Goal paused')) paused = true
     const status = record?.type === 'attachment' ? record.attachment : undefined
     if (status?.type !== 'goal_status' || typeof status.met !== 'boolean') continue
     const condition = typeof status.condition === 'string' && status.condition ? status.condition : undefined
@@ -120,6 +123,7 @@ function goalFrom(lines: string[]): { goal?: GoalFacts; complete: boolean } {
       const at = Date.parse(record.timestamp)
       if (Number.isNaN(at)) continue
       goal = { state: !status.met ? 'active' : status.sentinel === true ? 'cleared' : 'met', at }
+      if (paused && goal.state === 'active') goal.paused = true
       if (typeof status.iterations === 'number') goal.iterations = status.iterations
       if (typeof status.reason === 'string') goal.reason = status.reason
     } else if (status.met) {
@@ -139,7 +143,7 @@ const transcriptActivityMemo = new Map<string, { mtime: number; since: number; a
  * conversation long after its last turn: housekeeping lines with no timestamp, and
  * when it compacts the conversation, a summary and attachments that have one. So a
  * file written after `since` is judged by its newest turn record, an `assistant` or
- * `user` record that is not a compaction summary or left by a typed /compact, read from the end in growing
+ * `user` record that is not a compaction summary or left by a typed /compact (or, with a goal, the feedback of its check), read from the end in growing
  * windows. A turn always writes a `user` record as it starts. Whenever that cannot
  * be told, it is the file time: a working session must never be taken for an idle one.
  */
@@ -168,6 +172,7 @@ function newestTurnAt(path: string, mtime: number, since: number): number | unde
         if (start > 0) lines.shift()  // The read began inside it
         let newestTurn: number | undefined
         let oldest: number | undefined
+        let goalSet: boolean | undefined  // Asked only when a feedback record turns up
         for (const line of lines) {
           if (!line) continue
           const record = JSON.parse(line)
@@ -175,7 +180,8 @@ function newestTurnAt(path: string, mtime: number, since: number): number | unde
           const at = typeof timestamp === 'string' ? Date.parse(timestamp) : NaN
           if (Number.isNaN(at)) continue
           if (oldest === undefined || at < oldest) oldest = at
-          const turn = record.type === 'assistant' || (record.type === 'user' && record.isCompactSummary !== true && !fromCompacting(record))
+          const turn = record.type === 'assistant' || (record.type === 'user' && record.isCompactSummary !== true && !fromCompacting(record) &&
+            !(isStopFeedback(record) && (goalSet ??= goalFacts(path)?.state === 'active')))
           if (turn && (newestTurn === undefined || at > newestTurn)) newestTurn = at
         }
         // Everything before a record from the stop or earlier is older still.
@@ -190,6 +196,12 @@ function newestTurnAt(path: string, mtime: number, since: number): number | unde
   } catch {
     return undefined
   }
+}
+
+/** What a Stop hook told the session. A goal writes one after a turn, and may then stop. */
+function isStopFeedback(record: any): boolean {
+  const content = record.message?.content
+  return record.isMeta === true && typeof content === 'string' && content.startsWith('Stop hook feedback:')
 }
 
 /** The records a typed /compact leaves beside its summary. They start no turn. */

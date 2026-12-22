@@ -1571,7 +1571,8 @@ function lastTurnFailed(i) {
   return !!i.failure && (i.turnEndedAt === undefined || i.failure.at >= i.turnEndedAt);
 }
 function goalHolds(i) {
-  return !!i.goalActive && i.transcriptMtime !== undefined && i.now - i.transcriptMtime < GOAL_STALL_MS;
+  const at = i.transcriptFileAt ?? i.transcriptMtime;
+  return !!i.goalActive && at !== undefined && i.now - at < GOAL_STALL_MS;
 }
 function stuckAtLimit(i) {
   const failed = lastTurnFailed(i);
@@ -1723,8 +1724,9 @@ function goalFacts(path) {
 }
 function goalFrom(lines) {
   let goal;
+  let paused = false;
   for (let i = lines.length - 1;i >= 0; i--) {
-    if (!lines[i].includes('"goal_status"'))
+    if (!lines[i].includes('"goal_status"') && !(!goal && lines[i].includes("Goal paused")))
       continue;
     let record;
     try {
@@ -1732,6 +1734,8 @@ function goalFrom(lines) {
     } catch {
       continue;
     }
+    if (!goal && record?.type === "system" && record.subtype === "informational" && String(record.content).startsWith("Goal paused"))
+      paused = true;
     const status = record?.type === "attachment" ? record.attachment : undefined;
     if (status?.type !== "goal_status" || typeof status.met !== "boolean")
       continue;
@@ -1741,6 +1745,8 @@ function goalFrom(lines) {
       if (Number.isNaN(at))
         continue;
       goal = { state: !status.met ? "active" : status.sentinel === true ? "cleared" : "met", at };
+      if (paused && goal.state === "active")
+        goal.paused = true;
       if (typeof status.iterations === "number")
         goal.iterations = status.iterations;
       if (typeof status.reason === "string")
@@ -1785,6 +1791,7 @@ function newestTurnAt(path, mtime, since) {
           lines.shift();
         let newestTurn;
         let oldest;
+        let goalSet;
         for (const line of lines) {
           if (!line)
             continue;
@@ -1795,7 +1802,7 @@ function newestTurnAt(path, mtime, since) {
             continue;
           if (oldest === undefined || at < oldest)
             oldest = at;
-          const turn = record.type === "assistant" || record.type === "user" && record.isCompactSummary !== true && !fromCompacting(record);
+          const turn = record.type === "assistant" || record.type === "user" && record.isCompactSummary !== true && !fromCompacting(record) && !(isStopFeedback(record) && (goalSet ??= goalFacts(path)?.state === "active"));
           if (turn && (newestTurn === undefined || at > newestTurn))
             newestTurn = at;
         }
@@ -1812,6 +1819,10 @@ function newestTurnAt(path, mtime, since) {
   } catch {
     return;
   }
+}
+function isStopFeedback(record) {
+  const content = record.message?.content;
+  return record.isMeta === true && typeof content === "string" && content.startsWith("Stop hook feedback:");
 }
 function fromCompacting(record) {
   const content = record.message?.content;
@@ -2772,6 +2783,7 @@ function gatherTick(botName, state, sighting, claudeDir) {
   const turnOver = [stoppedAt, turnEndedAt].filter((at) => at !== undefined).sort((a, b) => a - b)[0];
   const activityAt = pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined;
   const resting = activityAt !== undefined && activityAt <= Math.max(stoppedAt ?? 0, turnEndedAt ?? 0) + IDLE_TRANSCRIPT_SLACK_MS;
+  const goal = pin && (resting || state.noteReceiptAt !== undefined) ? goalFacts(pin.transcriptPath) : undefined;
   let screen = null;
   let transcriptStill = false;
   if (sighting && sessionActive && state.status === "active") {
@@ -2813,7 +2825,8 @@ function gatherTick(botName, state, sighting, claudeDir) {
     stoppedAt,
     promptedAt,
     transcriptMtime: activityAt,
-    goalActive: !!pin && (resting || state.noteReceiptAt !== undefined) && goalFacts(pin.transcriptPath)?.state === "active",
+    goalActive: goal?.state === "active" && !goal.paused,
+    transcriptFileAt: transcriptMtime,
     sleepRequested: during("sleep") !== undefined,
     newRequested: newRequestExists(botName),
     switchRequested,

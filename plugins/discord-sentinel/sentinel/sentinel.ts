@@ -36,7 +36,7 @@ import { execFile, execFileSync } from "child_process";
 import { homedir } from "os";
 import { isAbsolute, join, resolve } from "path";
 
-// src/sentinel.ts
+// src/paths.ts
 function resolveSentinelDir(value, home = homedir()) {
   return value ? resolve(value) : join(home, ".claude", "discord-sentinel");
 }
@@ -47,7 +47,6 @@ var LOGS_DIR = join(SENTINEL_DIR, "logs");
 var PERSONALITIES_DIR = join(SENTINEL_DIR, "personalities");
 var CHANNELS_DIR = join(homedir(), ".claude", "channels");
 var PLUGINS_DIR = join(homedir(), ".claude", "plugins");
-var MAX_RECLAIM_ATTEMPTS = 10;
 var RUN_DIR = join(SENTINEL_DIR, "run");
 function ensurePrivateDir(path) {
   mkdirSync(path, { recursive: true, mode: 448 });
@@ -57,12 +56,25 @@ function createSentinelDirs() {
   for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR])
     ensurePrivateDir(path);
 }
-var LOG_KEEP_DAYS = 30;
-var DAY_MS = 24 * 60 * 60 * 1000;
 var BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 function isValidBotName(name) {
   return BOT_NAME_RE.test(name);
 }
+function runDirFor(botName, sentinelDir = SENTINEL_DIR) {
+  return join(sentinelDir, "run", botName);
+}
+function writePrivateFile(path, content, mode = 384) {
+  const temp = `${path}.tmp-${process.pid}`;
+  rmSync(temp, { force: true });
+  writeFileSync(temp, content, { mode });
+  chmodSync(temp, mode);
+  renameSync(temp, path);
+}
+
+// src/sentinel.ts
+var MAX_RECLAIM_ATTEMPTS = 10;
+var LOG_KEEP_DAYS = 30;
+var DAY_MS = 24 * 60 * 60 * 1000;
 function newBotState(config) {
   return { config, client: null, status: "idle", retryCount: 0, retryTimer: null, lockCheckTimer: null };
 }
@@ -1054,9 +1066,6 @@ function claudeLaunchLine(o) {
   if (o.wake)
     flags.push(`-- '${sq(o.wake === "notes" ? NOTE_WAKE_PROMPT : WAKE_PROMPT)}'`);
   return `exec '${sq(o.claudeBin)}' ${flags.join(" ")}`;
-}
-function runDirFor(botName, sentinelDir = SENTINEL_DIR) {
-  return join(sentinelDir, "run", botName);
 }
 var NOTE_EVERY_RE = /^(day|weekday) ([01][0-9]|2[0-3]):([0-5][0-9])$/;
 function nextRepeat(every, now) {
@@ -2063,13 +2072,6 @@ function resolveClaudeBin() {
     "/opt/homebrew/bin/claude"
   ];
   return claudePaths.find((p) => existsSync(p)) ?? "claude";
-}
-function writePrivateFile(path, content, mode = 384) {
-  const temp = `${path}.tmp-${process.pid}`;
-  rmSync(temp, { force: true });
-  writeFileSync(temp, content, { mode });
-  chmodSync(temp, mode);
-  renameSync(temp, path);
 }
 function prepareRunDir(botName, config, installedPluginsPath) {
   const runDir = runDirFor(botName);

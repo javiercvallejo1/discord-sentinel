@@ -46,49 +46,33 @@ import {
   join,
   resolve,
 } from './external.ts'
+import {
+  LOGS_DIR,
+  LOCKS_DIR,
+  ensurePrivateDir,
+  writePrivateFile,
+  runDirFor,
+  SENTINEL_DIR,
+  CHANNELS_DIR,
+  RUN_DIR,
+  PLUGINS_DIR,
+  BOTS_FILE,
+  isValidBotName,
+  BOT_NAME_RE,
+  createSentinelDirs,
+} from './paths.ts'
 
-// ── Paths ──────────────────────────────────────────────────────────────────────
-/** SENTINEL_DIR as an absolute path; unset or empty means the default install. */
-export function resolveSentinelDir(value: string | undefined, home = homedir()): string {
-  return value ? resolve(value) : join(home, '.claude', 'discord-sentinel')
-}
-
-const SENTINEL_DIR = resolveSentinelDir(process.env.SENTINEL_DIR)
-const BOTS_FILE = join(SENTINEL_DIR, 'bots.json')
-const LOCKS_DIR = join(SENTINEL_DIR, 'locks')
-const LOGS_DIR = join(SENTINEL_DIR, 'logs')
-const PERSONALITIES_DIR = join(SENTINEL_DIR, 'personalities')
-const CHANNELS_DIR = join(homedir(), '.claude', 'channels')
-const PLUGINS_DIR = join(homedir(), '.claude', 'plugins')
+// The daemon's public names, which the tests import from the built file.
+export { resolveSentinelDir, createSentinelDirs, BOT_NAME_RE, isValidBotName, runDirFor } from './paths.ts'
 
 // Bounded retry on gateway reclaim. The lock monitor ticks every 3s; 10 attempts
 // = 30s of churn before we crash-restart. Long enough to ride out transient
 // races (lock cleanup vs. respawn), short enough to avoid silent zombie loops.
 const MAX_RECLAIM_ATTEMPTS = 10
 
-const RUN_DIR = join(SENTINEL_DIR, 'run')
-
-// Importing this module writes nothing: directories are made at start-up, and by
-// the functions that write into them.
-function ensurePrivateDir(path: string) {
-  mkdirSync(path, { recursive: true, mode: 0o700 })
-  chmodSync(path, 0o700)  // `mode` only applies to a directory being created
-}
-
-export function createSentinelDirs() {
-  for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR]) ensurePrivateDir(path)
-}
-
 // Daily logs older than this are deleted at boot and then once a day.
 const LOG_KEEP_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
-
-// A bot name becomes part of file paths, screen names and shell lines.
-export const BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
-
-export function isValidBotName(name: string): boolean {
-  return BOT_NAME_RE.test(name)
-}
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 interface BotConfig {
@@ -1556,14 +1540,6 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
 }
 
-// ── Run directory ──────────────────────────────────────────────────────────────
-// Per-bot runtime state in run/<bot>/, shared by the daemon and the session's
-// hooks (scripts/bot-hook.sh).
-
-export function runDirFor(botName: string, sentinelDir = SENTINEL_DIR): string {
-  return join(sentinelDir, 'run', botName)
-}
-
 // ── Notes ──────────────────────────────────────────────────────────────────────
 // run/<bot>/notes/<id>.json, written by the `note` script. A note is pending
 // while its file is there, and due once its time has come. Reading them changes
@@ -2845,18 +2821,6 @@ export function resolveClaudeBin(): string {
     '/opt/homebrew/bin/claude',
   ]
   return claudePaths.find(p => existsSync(p)) ?? 'claude'
-}
-
-/**
- * (Re)write a file only the owner can read, in one step. A `mode` option alone
- * only applies to new files.
- */
-function writePrivateFile(path: string, content: string | Buffer, mode = 0o600) {
-  const temp = `${path}.tmp-${process.pid}`
-  rmSync(temp, { force: true })
-  writeFileSync(temp, content, { mode })
-  chmodSync(temp, mode)
-  renameSync(temp, path)
 }
 
 /**

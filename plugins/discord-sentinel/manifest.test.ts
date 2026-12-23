@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 
 const PLUGIN_ROOT = import.meta.dir
 const REPO_ROOT = join(PLUGIN_ROOT, '..', '..')
+const DOCS = readdirSync(join(REPO_ROOT, 'docs')).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3))
+const doc = (page: string) => readFileSync(join(REPO_ROOT, 'docs', `${page}.md`), 'utf8')
 const COMMANDS_DIR = join(PLUGIN_ROOT, 'commands')
 
 const readJson = (path: string) => JSON.parse(readFileSync(path, 'utf8'))
@@ -90,14 +92,34 @@ describe('plugin manifests', () => {
     expect(existsSync(join(REPO_ROOT, 'LICENSE'))).toBe(true)
   })
 
-  test('the README documents every per-bot setting', () => {
+  test('the README links every page of the docs', () => {
     const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+    expect(DOCS.length).toBeGreaterThan(0)
+    expect(DOCS.filter(page => !readme.includes(`](docs/${page}.md)`))).toEqual([])
+  })
+
+  test('every link between the documents leads to a file and a heading that exist', () => {
+    const files = ['README.md', 'CONTRIBUTING.md', 'SECURITY.md', ...DOCS.map(page => `docs/${page}.md`)]
+    const prose = (path: string) => readFileSync(path, 'utf8').replace(/^```[\s\S]*?^```/gm, '')
+    // As GitHub makes them.
+    const anchors = (path: string) => [...prose(path).matchAll(/^#+ (.+)$/gm)].map(m => m[1].toLowerCase().replace(/[^\w\- ]/g, '').replaceAll(' ', '-'))
+    const broken = files.flatMap(file => [...prose(join(REPO_ROOT, file)).matchAll(/\]\(([^)\s]+)\)/g)].map(m => m[1]).filter(link => {
+      if (/^https?:/.test(link)) return false
+      const [path, anchor] = link.split('#')
+      const target = path ? join(REPO_ROOT, dirname(file), path) : join(REPO_ROOT, file)
+      return !existsSync(target) || (anchor !== undefined && !anchors(target).includes(anchor))
+    }).map(link => `${file}: ${link}`))
+    expect(broken).toEqual([])
+  })
+
+  test('the settings page documents every per-bot setting', () => {
+    const page = doc('settings')
     const keys = [
       'token', 'label', 'project', 'model', 'effort', 'permission_mode',
       'idle_timeout_minutes', 'timeout_hours', 'approval_channel', 'auto_recover_rate_limit',
       'plugins', 'new_conversation_after_hours', 'projects', 'session_messages',
     ]
-    expect(keys.filter(key => !readme.includes(`\`${key}\``))).toEqual([])
+    expect(keys.filter(key => !page.includes(`\`${key}\``))).toEqual([])
   })
 
   test('CHANGELOG.md has a heading for the current version', () => {
@@ -113,16 +135,16 @@ describe('plugin manifests', () => {
     expect(first?.startsWith(`## [${version}]`)).toBe(true)
   })
 
-  test('the README documents the commands you can send a bot', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-    const section = readme.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
+  test('the docs list the commands you can send a bot', () => {
+    const page = doc('using-a-bot')
+    const section = page.split(/^## /m).find(s => s.startsWith('Commands you can send a bot'))
     expect(section).toBeDefined()
     expect(['/sleep', '/new', '/continue', '/project', '/notes', '/notes clear'].filter(command => !section!.includes(`\`${command}`))).toEqual([])
   })
 
-  test('the README has a section on limiting a bot\'s plugins', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-    const section = readme.split(/^## /m).find(s => s.startsWith('Limiting a bot\'s plugins'))
+  test('the settings page has a section on limiting a bot\'s plugins', () => {
+    const page = doc('settings')
+    const section = page.split(/^## /m).find(s => s.startsWith('Limiting a bot\'s plugins'))
     expect(section).toBeDefined()
     for (const needle of ['remember', 'Discord', '[]']) expect(section).toContain(needle)
   })
@@ -150,8 +172,9 @@ describe('plugin manifests', () => {
       expect(doctor).not.toContain('left out')
     })
 
-    test('both READMEs list it as required, and the plugins section explains per-folder memory', () => {
-      const root = text('../../README.md')
+    test('both READMEs name it, and the settings page explains what a plugin list keeps', () => {
+      expect(text('../../README.md')).toContain('remember')
+      const root = doc('settings')
       expect(root).not.toContain('Leaving out `remember`')
       expect(root).toContain('| `[]` | Only the Discord channel plugin and `remember`. |')
       expect(root).toContain('context7')
@@ -189,7 +212,7 @@ describe('plugin manifests', () => {
       test('neither the script nor the docs say memory capture is off', () => {
         expect(script).not.toContain('memory capture is off')
         expect(text('commands/doctor.md')).not.toContain('memory capture is off')
-        expect(text('../../README.md')).not.toContain('memory capture is off')
+        for (const page of DOCS) expect(doc(page)).not.toContain('memory capture is off')
       })
     })
 
@@ -201,21 +224,21 @@ describe('plugin manifests', () => {
       expect(update).not.toMatch(/block/i)
     })
 
-    test('the README upgrade notes mention the memory failure and the install command', () => {
-      const root = text('../../README.md')
+    test('the upgrade notes mention the memory failure and the install command', () => {
+      const root = doc('updating')
       const section = root.split(/^## /m).find(s => s.startsWith('Upgrading from 2.0'))
       expect(section).toBeDefined()
       for (const needle of ['memory', `claude plugin install ${id}`]) expect(section).toContain(needle)
     })
 
     test('the docs spell the install command one way', () => {
-      const files = ['../../README.md', 'README.md', '../../CHANGELOG.md', ...readdirSync(COMMANDS_DIR).map(f => `commands/${f}`)]
+      const files = ['../../README.md', 'README.md', '../../CHANGELOG.md', ...DOCS.map(page => `../../docs/${page}.md`), ...readdirSync(COMMANDS_DIR).map(f => `commands/${f}`)]
       expect(files.filter(f => /claude plugins (install|list)/.test(text(f)))).toEqual([])
     })
 
     // remember stores memory per folder, except that git worktrees of a repository share it.
     test('the per-folder memory sentence names the worktree exception', () => {
-      for (const path of ['../../README.md', '../../CHANGELOG.md']) {
+      for (const path of ['../../docs/settings.md', '../../CHANGELOG.md']) {
         const doc = text(path)
         expect(doc).toContain('`remember` stores memory per folder')
         expect(doc).toContain("git worktrees of one repository share that repository's memory")
@@ -246,20 +269,20 @@ describe('plugin manifests', () => {
 
   // The plugin list comes from `doctor --status`; only /update reads that file, for installPath.
   // The replies are quoted from the daemon, so that a change there shows up here.
-  test('the README quotes the /new and /sleep replies as the daemon sends them', async () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+  test('the docs quote the /new and /sleep replies as the daemon sends them', async () => {
+    const page = doc('troubleshooting')
     for (const key of ['new_done', 'already_idle', 'new_failed']) {
-      expect(readme).toContain(renderMessage(key, { label: 'Agent 1' }))
+      expect(page).toContain(renderMessage(key, { label: 'Agent 1' }))
     }
   })
 
-  test('the README quotes the /continue notices as the daemon sends them', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+  test('the docs quote the /continue notices as the daemon sends them', () => {
+    const page = doc('troubleshooting')
     const vars = { label: 'Agent 1', when: '2 hours ago', path: '/home/me/code/app' }
     for (const key of ['continue_done', 'continue_none', 'continue_failed']) {
       // renderMessage gives back the key of a message that does not exist.
       expect(MESSAGES[key]).toBeDefined()
-      expect(readme).toContain(renderMessage(key, vars))
+      expect(page).toContain(renderMessage(key, vars))
     }
   })
 
@@ -288,9 +311,9 @@ describe('plugin manifests', () => {
       return needles.filter(needle => !source.includes(needle))
     }
 
-    test('the README has a section showing what the bot receives', () => {
-      const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-      const section = readme.split(/^## /m).find(s => s.startsWith('Replying to an earlier message'))
+    test('the docs have a section showing what the bot receives', () => {
+      const page = doc('using-a-bot')
+      const section = page.split(/^## /m).find(s => s.startsWith('Replying to an earlier message'))
       expect(section).toBeDefined()
       const needles = [
         ...shared.filter(needle => needle !== 'an earlier message that is no longer available'),
@@ -319,15 +342,15 @@ describe('plugin manifests', () => {
     for (const id of ['plugins', 'conversation', 'projects']) expect(doctor).toMatch(new RegExp(`^\\| \`${id}\` \\|`, 'm'))
   })
 
-  test('the README has a section on several projects for one bot', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-    const section = readme.split(/^## /m).find(s => s.startsWith('One bot, several projects'))
+  test('the settings page has a section on several projects for one bot', () => {
+    const page = doc('settings')
+    const section = page.split(/^## /m).find(s => s.startsWith('One bot, several projects'))
     expect(section).toBeDefined()
     for (const needle of ['projects', '/project', 'default', 'one bot per project']) expect(section).toContain(needle)
   })
 
-  test('the README quotes the /project replies as the daemon sends them', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+  test('the docs quote the /project replies as the daemon sends them', () => {
+    const page = doc('troubleshooting')
     const base = { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs', current: 'default' }
     const replies = [
       renderMessage('project_switched', { ...base, conversation: 'Your next message continues its conversation there.' }),
@@ -337,18 +360,18 @@ describe('plugin manifests', () => {
       renderMessage('project_none', { ...base, path: '/home/me/code/app' }),
       renderMessage('project_failed', { ...base, reason: 'its folder does not exist' }),
     ]
-    expect(replies.filter(reply => !readme.includes(reply))).toEqual([])
+    expect(replies.filter(reply => !page.includes(reply))).toEqual([])
   })
 
-  test('the README quotes the project_removed reply as the daemon sends it', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-    expect(readme).toContain(renderMessage('project_removed', { label: 'Agent 1', project: 'docs' }))
+  test('the docs quote the project_removed reply as the daemon sends it', () => {
+    const page = doc('troubleshooting')
+    expect(page).toContain(renderMessage('project_removed', { label: 'Agent 1', project: 'docs' }))
   })
 
-  test('the README quotes the project_missing reply as the daemon sends it', () => {
-    const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
+  test('the docs quote the project_missing reply as the daemon sends it', () => {
+    const page = doc('troubleshooting')
     const reply = renderMessage('project_missing', { label: 'Agent 1', project: 'docs', path: '/home/me/code/docs' })
-    expect(readme).toContain(reply)
+    expect(page).toContain(reply)
   })
 
   test('/configure and /bots never read the plugins file', () => {
@@ -360,8 +383,6 @@ describe('plugin manifests', () => {
   // 2.3. The docs half of each pin passes on its own; the half that reads the code is separate.
   describe('notes and other sessions', () => {
     const read = (path: string) => readFileSync(join(PLUGIN_ROOT, path), 'utf8')
-    const readme = () => read('../../README.md')
-    const section = (title: string) => readme().split(/^## /m).find(s => s.startsWith(title)) ?? ''
     const missing = (text: string, needles: string[]) => needles.filter(needle => !text.includes(needle))
     const row = (path: string, id: string) => read(path).split('\n').find(line => line.startsWith(`| \`${id}\` |`)) ?? ''
 
@@ -377,26 +398,25 @@ describe('plugin manifests', () => {
       sessions: ['messages from your other sessions are delivered', 'messages from other sessions are refused', 'waits in a dialog nobody sees'],
     }
 
-    test('the README has a section on notes and follow-ups', () => {
-      expect(missing(section('Notes and follow-ups'), [
+    test('the docs have a page on notes and follow-ups', () => {
+      expect(missing(doc('notes'), [
         'note agent-1 now', 'note agent-1 +2h', 'note agent-1 15:00', '--origin', 'cron', 'launchd', '`--list`', '`--cancel',
         '20 pending', '30 days', '6 wakes', '(local time), in ', 'less than two minutes ago', '24', '2000', '`/notes`', '`/notes clear`', 'idle for a minute', 'same conversation',
         'follow-up', 'never your approval', 'finished a turn cleanly', 'at least once',
       ])).toEqual([])
-      expect(section('Notes and follow-ups')).not.toContain('session that got it is ready')
+      expect(doc('notes')).not.toContain('session that got it is ready')
     })
 
-    test('the README has a section on working with your other sessions', () => {
-      const text = section('Working with your other sessions')
+    test('the docs have a page on working with your other sessions', () => {
+      const text = doc('other-sessions')
       expect(missing(text, [
         '`bot-agent-1`', '`session_messages`', '`"accept"`', '`"refuse"`', 'dialog', 'hidden screen', 'expires',
         "another session's, not as yours", 'cannot approve',
       ])).toEqual([])
     })
 
-    test('the README lists /tell and links both new sections', () => {
-      expect(readme()).toContain('/discord-sentinel:tell <bot> <text>')
-      expect(missing(readme(), ['](#notes-and-follow-ups)', '](#working-with-your-other-sessions)'])).toEqual([])
+    test('the docs list /tell', () => {
+      expect(doc('using-a-bot')).toContain('/discord-sentinel:tell <bot> <text>')
     })
 
     test('/tell runs the deployed note with the text on standard input', () => {
@@ -426,11 +446,11 @@ describe('plugin manifests', () => {
     })
 
     // 2.3: passes once the daemon/scripts lane is merged
-    test('the README quotes the note notices as the daemon sends them', () => {
+    test('the docs quote the note notices as the daemon sends them', () => {
       for (const key of notices) {
         // renderMessage gives back the key of a message that does not exist.
         expect(MESSAGES[key]).toBeDefined()
-        expect(readme()).toContain(renderMessage(key, vars))
+        expect(doc('troubleshooting')).toContain(renderMessage(key, vars))
       }
     })
 

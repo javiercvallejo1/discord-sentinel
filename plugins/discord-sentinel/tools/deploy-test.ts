@@ -24,7 +24,7 @@ export function refusal(folder: string, home: string): string {
     return `${dir} is the live install. Give the folder of a test install.`
   }
   if (!existsSync(join(dir, 'bots.json'))) {
-    return `${dir} has no bots.json, so it is not an install. See "A second install" in the README.`
+    return `${dir} has no bots.json, so it is not an install. See "A second install" in docs/updating.md.`
   }
   return ''
 }

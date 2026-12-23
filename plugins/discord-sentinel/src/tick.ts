@@ -11,7 +11,11 @@ const NOTE_IDLE_GRACE_MS = 60_000  // How long after a turn a due note may end t
 export const NOTE_TYPE_RETRY_MS = 60_000
 export const NOTE_TYPE_BLOCKED_MS = 10 * 60_000  // Not typed for this long: the session may be restarted for the note
 export const NOTE_RECEIPT_MS = 60_000  // The prompt hook runs at once, also in the middle of a turn
+export const NOTE_OVERDUE_MS = 30 * 60_000  // A note an awake bot has not taken by then: the owner is told
+export const NOTE_GOAL_SETTLE_MS = 60_000  // A goal keeps a bot working: a turn ending this long after a note's receipt settles it
 export const SETTINGS_IDLE_MS = 5000  // How long after a turn a saved model or effort may end the session
+// A goal's loop can stall with the goal still set, so it holds a session only this long
+export const GOAL_STALL_MS = 10 * 60_000
 // Failures a session cannot recover from by trying again.
 const ACCOUNT_FAILURES = ['oauth_org_not_allowed', 'account_on_hold']
 export const FATAL_FAILURES = ['authentication_failed', ...ACCOUNT_FAILURES]
@@ -38,6 +42,8 @@ export interface TickInput {
   stoppedAt?: number
   promptedAt?: number  // When the last message started a turn
   transcriptMtime?: number  // When the transcript last showed activity: see transcriptActivityAt
+  goalActive?: boolean  // The session works towards a goal that is not paused; asked only when a rule needs it
+  transcriptFileAt?: number  // When the transcript file was last written, turn or not
   sleepRequested: boolean
   newRequested: boolean  // The model asked for a new conversation (run/<bot>/new)
   switchRequested: boolean  // The model asked for another project (a file in run/<bot>/switch/)
@@ -64,6 +70,13 @@ export interface TickDecision {
 /** The hook gives turn-ended the failure's own time; a later clean turn is newer. */
 export function lastTurnFailed(i: Pick<TickInput, 'failure' | 'turnEndedAt'>): boolean {
   return !!i.failure && (i.turnEndedAt === undefined || i.failure.at >= i.turnEndedAt)
+}
+
+/** Between the turns of a goal a session looks idle and is not. */
+export function goalHolds(i: Pick<TickInput, 'goalActive' | 'transcriptFileAt' | 'transcriptMtime' | 'now'>): boolean {
+  // From the file's own time: the check's records come after the turn and are none.
+  const at = i.transcriptFileAt ?? i.transcriptMtime
+  return !!i.goalActive && at !== undefined && i.now - at < GOAL_STALL_MS
 }
 
 /**
@@ -123,7 +136,7 @@ export function decideTick(i: TickInput): TickDecision {
   // When the note cannot be typed. Only a session with nothing in flight, and whose
   // last turn did not fail: it is ended, and woken again with the note.
   if (
-    i.noteDue && !i.noteByTyping && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined &&
+    i.noteDue && !i.noteByTyping && !goalHolds(i) && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined &&
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= NOTE_IDLE_GRACE_MS
   ) return { kill: 'note' }
@@ -131,7 +144,7 @@ export function decideTick(i: TickInput): TickDecision {
   // The turn that carried the command is over and nothing is in flight: the next
   // message resumes the conversation with the new model or effort.
   if (
-    i.settingsAt !== undefined && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined &&
+    i.settingsAt !== undefined && !goalHolds(i) && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined &&
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= SETTINGS_IDLE_MS
   ) return { kill: 'settings' }
@@ -139,7 +152,7 @@ export function decideTick(i: TickInput): TickDecision {
   if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3_600_000) return { kill: 'timeout' }
 
   if (
-    i.idleTimeoutMinutes > 0 && stoppedAt && i.transcriptMtime !== undefined &&
+    i.idleTimeoutMinutes > 0 && !goalHolds(i) && stoppedAt && i.transcriptMtime !== undefined &&
     i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
     i.now - stoppedAt >= i.idleTimeoutMinutes * 60_000
   ) return { kill: 'idle' }

@@ -16,6 +16,7 @@ import { settleProject } from './projects.ts'
 import { honourRequests, announceHonoured } from './requests.ts'
 import { type BotState, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
 import { FATAL_FAILURES } from './tick.ts'
+import { dropTyped } from './typed-command.ts'
 import { lostNoteWake, endUnwantedSession } from './wake.ts'
 
 function restorePin(botName: string) {
@@ -50,6 +51,8 @@ export async function reclaimBot(
   if (notify === 'wake_lost' && (launchNotes || (state.pendingWake && isNotesWake(state.pendingWake)))) notify = undefined
   if (state.freshRetried && state.readyAt === undefined) restorePin(botName)
   // Before the reset below forgets the one, and another launch removes the other.
+  // A /compact or /goal still on its way, before the requests below replace the pin it is confirmed by.
+  if (io.isRegistered(botName, state)) dropTyped(botName, state, io)
   const owed = state.pendingCommand
   const unread = takeCommandRequest(botName, io.ownerId?.())
   const honoured = honourRequests(botName, state.config, ended, io.claudeDir)

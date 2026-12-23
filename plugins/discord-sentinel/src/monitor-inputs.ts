@@ -4,7 +4,7 @@ import { rmSync } from 'fs'
 import { join } from 'path'
 import { readSessionPin, findContinuation, REJECTED_PIN } from './claude/conversation.ts'
 import { type ScreenState, classifyScreen } from './claude/prompts.ts'
-import { readFailure, transcriptActivityAt } from './claude/transcript.ts'
+import { readFailure, transcriptActivityAt, goalFacts } from './claude/transcript.ts'
 import { isSessionActive, listsScreen, readPid, getLockPath } from './locks.ts'
 import { log } from './log.ts'
 import type { MonitorIO } from './monitor.ts'
@@ -19,7 +19,7 @@ import {
   removeContinueRequest,
 } from './requests.ts'
 import type { BotState } from './state.ts'
-import { type TickInput, lastTurnFailed, WAKE_PENDING_MS } from './tick.ts'
+import { type TickInput, lastTurnFailed, IDLE_TRANSCRIPT_SLACK_MS, WAKE_PENDING_MS } from './tick.ts'
 
 const SCREEN_CHECK_TICKS = 5  // List and capture screens every N ticks (~15s)
 
@@ -129,6 +129,13 @@ export function gatherTick(botName: string, state: BotState, sighting: ScreenSig
   if (answered || expired) state.pendingWake = undefined
   const transcriptMtime = pin ? mtimeOf(pin.transcriptPath) : undefined
   const turnOver = [stoppedAt, turnEndedAt].filter((at): at is number => at !== undefined).sort((a, b) => a - b)[0]
+  const activityAt = pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined
+  // A growing transcript is a working session whatever its goal: it is searched for one
+  // only while a delivered note waits to be settled.
+  const resting = activityAt !== undefined &&
+    activityAt <= Math.max(stoppedAt ?? 0, turnEndedAt ?? 0) + IDLE_TRANSCRIPT_SLACK_MS
+
+  const goal = pin && (resting || state.noteReceiptAt !== undefined) ? goalFacts(pin.transcriptPath) : undefined
 
   let screen: ScreenState = null
   let transcriptStill = false
@@ -174,7 +181,9 @@ export function gatherTick(botName: string, state: BotState, sighting: ScreenSig
     turnEndedAt,
     stoppedAt,
     promptedAt,
-    transcriptMtime: pin ? transcriptActivityAt(pin.transcriptPath, transcriptMtime, turnOver) : undefined,
+    transcriptMtime: activityAt,
+    goalActive: goal?.state === 'active' && !goal.paused,
+    transcriptFileAt: transcriptMtime,
     sleepRequested: during('sleep') !== undefined,
     // Any `new` file counts, whatever its age: a request is never lost.
     newRequested: newRequestExists(botName),

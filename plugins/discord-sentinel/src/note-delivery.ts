@@ -8,7 +8,8 @@ import { activityOf } from './commands.ts'
 import { listsScreen } from './locks.ts'
 import { log, DAY_MS } from './log.ts'
 import type { MonitorIO } from './monitor.ts'
-import { rearmNote, notesDirFor } from './notes.ts'
+import { rearmNote, notesDirFor, noteGate, noteWhat, pendingNotes } from './notes.ts'
+import { notifyBot } from './notify.ts'
 import { runDirFor, writePrivateFile, mtimeOf } from './paths.ts'
 import type { BotState } from './state.ts'
 import {
@@ -17,6 +18,8 @@ import {
   NOTE_RECEIPT_MS,
   lastTurnFailed,
   SETTINGS_IDLE_MS,
+  NOTE_OVERDUE_MS,
+  NOTE_GOAL_SETTLE_MS,
 } from './tick.ts'
 import { lostNoteWake } from './wake.ts'
 
@@ -80,8 +83,8 @@ export function settleTypedNote(botName: string, state: BotState, io: Pick<Monit
     } else if (i.sessionActive && i.now - typed.at >= NOTE_RECEIPT_MS) {
       state.typedNote = undefined
       rmSync(join(runDirFor(botName), 'note.txt'), { force: true })
-      state.noteByKill ??= new Set()
-      for (const { id } of typed.wake.notes) state.noteByKill.add(id)
+      state.noteByKill ??= new Map()
+      for (const { id } of typed.wake.notes) state.noteByKill.set(id, i.now)
       lostNoteWake(botName, state, io, typed.wake)
     }
   }
@@ -89,7 +92,30 @@ export function settleTypedNote(botName: string, state: BotState, io: Pick<Monit
   // only a newer turn-ended, but a bot that has stopped working.
   const { noteReceiptAt: at } = state
   if (at === undefined || !state.noteLaunch || i.turnEndedAt === undefined || i.turnEndedAt <= at || lastTurnFailed(i)) return
-  if (!i.sessionActive || (activityOf(i) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)) {
+  // With a goal it may not stop working for hours: there a turn that ended well
+  // after the receipt has had the note.
+  if (
+    !i.sessionActive || (i.goalActive && i.turnEndedAt - at >= NOTE_GOAL_SETTLE_MS) ||
+    (activityOf({ ...i, goalActive: false }) !== 'working' && i.now - i.turnEndedAt >= SETTINGS_IDLE_MS)
+  ) {
     deleteDeliveredNotes(botName, state)
   }
+}
+
+/**
+ * Tell the owner of notes an awake bot has had due for long and not taken. Only
+ * they can end a session that has work open. The time counts from the start of
+ * the session: a fresh one gets its chance first.
+ */
+export function reportWaitingNotes(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, now: number) {
+  if (state.typedNote || state.noteLaunch) return  // A delivery is under way
+  const since = state.sessionStartedAt ?? now
+  const waiting = pendingNotes(botName).filter(n =>
+    now - Math.max(n.due, since) >= NOTE_OVERDUE_MS && now >= (state.noteNext?.get(n.id) ?? 0) &&
+    !state.noteWaitingTold?.has(`${n.id}@${n.due}`))
+  // At the limit of wakes, notes_held says it.
+  if (!waiting.length || noteGate(state.noteWakes ?? [], now) === 'limit') return
+  state.noteWaitingTold ??= new Set()
+  for (const { id, due } of waiting) state.noteWaitingTold.add(`${id}@${due}`)
+  notifyBot(botName, state, 'note_waiting', io, { urgent: true, vars: { what: noteWhat(waiting) } })
 }

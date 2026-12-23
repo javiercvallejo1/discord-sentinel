@@ -117,7 +117,7 @@ function confirmation(botName: string, command: TypedCommand): { key: string; va
     const done = pin ? transcriptFacts(pin.transcriptPath).compaction : undefined
     if (!done || done.at < since) return
     return done.pre !== undefined && done.post !== undefined
-      ? { key: 'compact_done', vars: { sizes: `${tokensText(done.pre)} → ${tokensText(done.post)}` } }
+      ? { key: 'compact_done', vars: { before: tokensText(done.pre), after: tokensText(done.post) } }
       : { key: 'compact_done_unsized' }
   }
   const goal = goalOf(botName)

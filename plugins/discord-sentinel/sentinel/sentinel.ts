@@ -959,7 +959,7 @@ It is due again {when}.`,
   setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
   setting_later: "**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.",
   setting_failed: "\u26A0\uFE0F **{label}** could not save that to bots.json. Nothing was changed. Run /doctor.",
-  compact_done: "**{label}** compacted its conversation: {sizes}.",
+  compact_done: "**{label}** compacted its conversation. It was at {before} of context; the conversation now takes {after}, plus the instructions and tools every session loads.",
   compact_done_unsized: "**{label}** compacted its conversation.",
   compact_asleep: "**{label}** is asleep, nothing done: Claude Code compacts long conversations by itself.",
   compact_words: "**{label}**: **/compact** takes no words. Nothing was done.",
@@ -2371,7 +2371,7 @@ function confirmation(botName, command) {
     const done = pin ? transcriptFacts(pin.transcriptPath).compaction : undefined;
     if (!done || done.at < since)
       return;
-    return done.pre !== undefined && done.post !== undefined ? { key: "compact_done", vars: { sizes: `${tokensText(done.pre)} \u2192 ${tokensText(done.post)}` } } : { key: "compact_done_unsized" };
+    return done.pre !== undefined && done.post !== undefined ? { key: "compact_done", vars: { before: tokensText(done.pre), after: tokensText(done.post) } } : { key: "compact_done_unsized" };
   }
   const goal = goalOf(botName);
   if (!goal || goal.at < since)
@@ -2602,9 +2602,8 @@ function statusText(botName, state, now = Date.now()) {
   if (context !== undefined)
     lines.push(`Context: ${tokensText(context)}`);
   if (compaction) {
-    const { pre, post } = compaction;
-    const size = pre !== undefined && post !== undefined ? `, ${tokensText(pre)} \u2192 ${tokensText(post)}` : "";
-    lines.push(`Last compaction: ${agoText(now - compaction.at)}${size}`);
+    const { at, pre } = compaction;
+    lines.push(`Last compaction: ${agoText(now - at)}${pre === undefined ? "" : `, at ${tokensText(pre)}`}`);
   }
   const goal = goalStatusLine(botName);
   if (goal)

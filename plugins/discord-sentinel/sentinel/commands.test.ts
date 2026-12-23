@@ -326,7 +326,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to a sleeping bot', () 
     state.config = { ...state.config, model: 'opus', effort: 'low', projects: { work: '/tmp/test-work' } }
     expect(await send('/status')).toEqual([[
       '**C**', 'Asleep', 'Project: default', 'Model: opus · effort: low', 'Context: 30k',
-      'Last compaction: 2 hours ago, 182k → 18k', 'Notes: 1 pending, next now',
+      'Last compaction: 2 hours ago, at 182k', 'Notes: 1 pending, next now',
     ].join('\n')])
     expect([other, state.status]).toEqual([0, 'idle'])
   })
@@ -423,7 +423,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v24 commands to an awake bot', () =>
     expect(existsSync(join(run(), 'command.json'))).toBe(false)
     expect(sent).toEqual([[
       '**W**', 'Awake, started 2 hours ago · idle', "Model: Claude Code's default · effort: Claude Code's default",
-      'Context: 30k', 'Last compaction: 2 hours ago, 182k → 18k',
+      'Context: 30k', 'Last compaction: 2 hours ago, at 182k',
     ].join('\n')])
     expect(replyTo).toEqual([{ chatId: CHAT, messageId: MSG }])
     expect(running()).toBe(true)

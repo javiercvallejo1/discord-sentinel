@@ -49,7 +49,8 @@ export const MESSAGES: Record<string, string> = {
   setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
   setting_later: '**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.',
   setting_failed: '⚠️ **{label}** could not save that to bots.json. Nothing was changed. Run /doctor.',
-  compact_done: '**{label}** compacted its conversation: {sizes}.',
+  // Claude Code's size after compacting leaves out what every session loads: the next context is 2 to 3 times it.
+  compact_done: '**{label}** compacted its conversation. It was at {before} of context; the conversation now takes {after}, plus the instructions and tools every session loads.',
   compact_done_unsized: '**{label}** compacted its conversation.',
   compact_asleep: '**{label}** is asleep, nothing done: Claude Code compacts long conversations by itself.',
   compact_words: '**{label}**: **/compact** takes no words. Nothing was done.',

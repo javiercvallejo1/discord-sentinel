@@ -180,9 +180,8 @@ function statusText(botName: string, state: BotState, now = Date.now()): string 
   const { context, compaction } = pin ? transcriptFacts(pin.transcriptPath) : {} as TranscriptFacts
   if (context !== undefined) lines.push(`Context: ${tokensText(context)}`)
   if (compaction) {
-    const { pre, post } = compaction
-    const size = pre !== undefined && post !== undefined ? `, ${tokensText(pre)} → ${tokensText(post)}` : ''
-    lines.push(`Last compaction: ${agoText(now - compaction.at)}${size}`)
+    const { at, pre } = compaction
+    lines.push(`Last compaction: ${agoText(now - at)}${pre === undefined ? '' : `, at ${tokensText(pre)}`}`)
   }
   const goal = goalStatusLine(botName)
   if (goal) lines.push(goal)

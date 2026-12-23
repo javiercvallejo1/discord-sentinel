@@ -123,7 +123,7 @@ describe.skipIf(!process.env.SENTINEL_DIR)('v26 typed commands', () => {
     expect(sent).toEqual([])
     compacted()
     await tick(2)
-    expect(sent).toEqual([msg('compact_done', { sizes: '117k → 35k' })])
+    expect(sent).toEqual(['**G** compacted its conversation. It was at 117k of context; the conversation now takes 35k, plus the instructions and tools every session loads.'])
     expect(wakingBot(new Map([[name, state]]))).toBeUndefined()
   })
 

@@ -8,7 +8,7 @@ A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands 
 
 ### Added
 
-- **`/compact` from Discord** compacts an awake bot's conversation and answers with the size before and after, such as `117k → 35k`.
+- **`/compact` from Discord** compacts an awake bot's conversation and answers with its size before and after.
 - **`/goal <text>` from Discord** keeps a bot working until the goal is met; the bot then tells you the result. It wakes a sleeping bot. `/goal` shows the goal and the last check, `/goal clear` ends it, and `/status` shows an active one. A goal outlives `/sleep`: the next message carries it on.
 - When a note has been due for 30 minutes and an awake bot has not taken it, you are told, once.
 
@@ -18,6 +18,7 @@ A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands 
 - A bot working towards a goal is no longer ended between two turns for a note, a changed setting or the idle timeout, unless it has been still for 10 minutes or Claude Code has paused the goal. A note it has taken no longer holds back the next one.
 - A `/compact` typed in the session no longer makes the bot look busy until its next message.
 - Nothing is typed over a panel that says "esc to close".
+- `/status` shows only the size at which the last compaction ran. The size after it left out the instructions and tools every session loads, so it read as a bigger saving than it was; the `Context` line has the full size.
 
 ## [2.5.0] - 2026-12-23
 

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { commandTyped, dialogOpen, goalText, GOAL_MAX, listScreenIds, stuffChunks, typeCommand } from './sentinel.ts'
+import { commandTyped, dialogOpen, goalText, GOAL_MAX, listScreenIds, literalForScreen, stuffChunks, typeCommand } from './sentinel.ts'
 import { box, FOOTER, hardcopy, MARK, RULE, TOP } from './test-helpers.ts'
 
 const empty = box('')
@@ -150,9 +150,17 @@ describe('v26 typing a command', () => {
   })
 })
 
-// The owner's text goes through `screen -X stuff`. A screen that read "^M" or "\\015"
-// in it as a key would press Enter before the box is looked at.
+// The owner's text goes through `screen -X stuff`, and most versions of screen read
+// "^M" and "\015" in it as Enter, which would be pressed before the box is looked at.
 describe('v26 a real screen', () => {
+  test('is given what it would expand with a backslash, except by the version of macOS', () => {
+    const text = 'a^Mb \\015 $HOME "q" # é'
+    expect(literalForScreen(text, 'Screen version 4.00.03 (FAU) 23-Oct-06')).toBe(text)
+    for (const version of ['Screen version 4.09.01 (GNU) 20-Aug-23', 'Screen version 5.0.1 (build on 2025-05-15)', '']) {
+      expect(literalForScreen(text, version)).toBe('a\\^Mb \\\\015 \\$HOME "q" # é')
+    }
+  })
+
   test('types every character of a goal as it is', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sentinel-stuff-'))
     const name = `test-stuff-${process.pid}`
@@ -166,7 +174,8 @@ describe('v26 a real screen', () => {
       expect(await typeCommand(id, line)).toBe('not-now')  // No prompt box here
       const typed = `${line} `
       for (let i = 0; i < 100 && (read() ?? '').length < typed.length; i++) await Bun.sleep(50)
-      expect(read()!.slice(0, typed.length)).toBe(typed)
+      // As JSON, or a failure does not show the control characters.
+      expect(JSON.stringify(read()!.slice(0, typed.length))).toBe(JSON.stringify(typed))
       expect(read()!.slice(typed.length)).toMatch(/^\u0015*$/)  // Then only ^U, no Enter
     } finally {
       try { execFileSync('screen', ['-S', name, '-X', 'quit'], { stdio: 'ignore' }) } catch {}

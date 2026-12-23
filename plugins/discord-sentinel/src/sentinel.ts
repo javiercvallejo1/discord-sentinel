@@ -66,6 +66,7 @@ export {
   typeLine,
   GOAL_MAX,
   goalText,
+  literalForScreen,
   stuffChunks,
   commandTyped,
   typeCommand,

@@ -1449,7 +1449,7 @@ function footHolds(capture, lines, words) {
 
 // src/claude/typing.ts
 import { readFileSync as readFileSync6 } from "fs";
-import { execFileSync as execFileSync4 } from "child_process";
+import { execFileSync as execFileSync4, spawnSync } from "child_process";
 import { join as join12 } from "path";
 var NOTE_LINE = "[discord-sentinel] A note is due.";
 var TYPE_SETTLE_MS = 500;
@@ -1479,6 +1479,10 @@ function stuffChunks(text) {
   }
   return parts;
 }
+function literalForScreen(text, version) {
+  return /version 4\.0?0\./.test(version) ? text : text.replace(/[\\^$]/g, "\\$&");
+}
+var screenVersion = () => String(spawnSync("screen", ["--version"], { encoding: "utf8", timeout: 5000 }).stdout ?? "");
 var RULE_RE = /^[\x00\u2500]{8,}/;
 function commandBox(capture, head) {
   const lines = stripAnsi(capture).split(`
@@ -1530,8 +1534,9 @@ var screenTypeIO = {
   },
   capture: captureScreen,
   stuff: (screenId, text) => {
+    const version = /[\\^$]/.test(text) ? screenVersion() : "";
     for (const part of stuffChunks(text)) {
-      execFileSync4("screen", ["-S", screenId, "-p", "0", "-X", "stuff", part], { timeout: 5000, stdio: "ignore" });
+      execFileSync4("screen", ["-S", screenId, "-p", "0", "-X", "stuff", literalForScreen(part, version)], { timeout: 5000, stdio: "ignore" });
     }
   },
   settle: (ms = TYPE_SETTLE_MS) => pause(ms)
@@ -4234,6 +4239,7 @@ export {
   monitorTick,
   matchScreenSessions,
   markLaunched,
+  literalForScreen,
   listScreenIds,
   launchInScreen,
   isValidBotName,

@@ -1,7 +1,7 @@
 // Typing the note line into a running Claude Code session.
 
 import { readFileSync } from 'fs'
-import { execFileSync } from 'child_process'
+import { execFileSync, spawnSync } from 'child_process'
 import { join } from 'path'
 import {
   stripAnsi,
@@ -60,6 +60,17 @@ export function stuffChunks(text: string): string[] {
   }
   return parts
 }
+
+/**
+ * `text` as `screen -X stuff` has to be given it to type exactly that. The
+ * versions Linux and Homebrew have parse it: "^M" and "\015" are Enter, "$HOME" is
+ * expanded, and a text they cannot parse is dropped. The 4.00.03 of macOS does not.
+ */
+export function literalForScreen(text: string, version: string): string {
+  return /version 4\.0?0\./.test(version) ? text : text.replace(/[\\^$]/g, '\\$&')
+}
+
+const screenVersion = () => String(spawnSync('screen', ['--version'], { encoding: 'utf8', timeout: 5000 }).stdout ?? '')
 
 // A rule of the prompt box. hardcopy writes the low byte of "─", a NUL, and a
 // screen that is not in UTF-8 mode the character itself. The upper one has the
@@ -142,8 +153,9 @@ const screenTypeIO: TypeIO = {
   capture: captureScreen,
   // -p 0: a detached screen has no current window.
   stuff: (screenId, text) => {
+    const version = /[\\^$]/.test(text) ? screenVersion() : ''
     for (const part of stuffChunks(text)) {
-      execFileSync('screen', ['-S', screenId, '-p', '0', '-X', 'stuff', part], { timeout: 5000, stdio: 'ignore' })
+      execFileSync('screen', ['-S', screenId, '-p', '0', '-X', 'stuff', literalForScreen(part, version)], { timeout: 5000, stdio: 'ignore' })
     }
   },
   settle: (ms = TYPE_SETTLE_MS) => pause(ms),

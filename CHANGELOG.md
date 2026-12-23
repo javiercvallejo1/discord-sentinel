@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.6.0-beta.1] - 2026-12-22
+## [2.6.0-beta.1] - 2026-12-23
 
 A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands also reach a running session, if it was started by 2.3.0 or later.
 
@@ -11,6 +11,10 @@ A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands 
 - **`/compact` from Discord** compacts an awake bot's conversation and answers with its size before and after.
 - **`/goal <text>` from Discord** keeps a bot working until the goal is met; the bot then tells you the result. It wakes a sleeping bot. `/goal` shows the goal and the last check, `/goal clear` ends it, and `/status` shows an active one. A goal outlives `/sleep`: the next message carries it on.
 - When a note has been due for 30 minutes and an awake bot has not taken it, you are told, once.
+
+### Changed
+
+- The README is short now: what the plugin is, the quickstart and the commands. The details moved to pages in `docs/`.
 
 ### Fixed
 

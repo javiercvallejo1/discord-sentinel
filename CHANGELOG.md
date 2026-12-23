@@ -2,9 +2,9 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.5.0-beta.1] - 2026-12-21
+## [2.5.0] - 2026-12-23
 
-A beta, for a test bot. Updating from 2.4 needs nothing in `bots.json`. The bots behave as in 2.4.3: this release changes how the daemon is built, not what it does.
+Updating from 2.4 needs nothing in `bots.json`: `/update`. The bots behave as in 2.4.3: this release changes how the daemon is built, not what it does.
 
 ### Changed
 

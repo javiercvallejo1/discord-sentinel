@@ -9,8 +9,8 @@ claude plugin install discord-sentinel
 
 Then run `/install` and `/add-bot` inside Claude Code. `/install` also installs the required `remember` plugin, which is what lets a bot keep what matters between conversations.
 
-> By default a bot runs with `--dangerously-skip-permissions`. Read "Permissions and security" in the full documentation before adding one.
+> By default a bot runs with `--dangerously-skip-permissions`. Read [Permissions and security](https://github.com/javiercvallejo1/discord-sentinel/blob/main/docs/security.md) before adding one.
 
-**[Full documentation](https://github.com/javiercvallejo1/discord-sentinel#readme)**: quickstart, settings, commands, security, troubleshooting and upgrading from 1.x.
+**[Full documentation](https://github.com/javiercvallejo1/discord-sentinel#documentation)**: quickstart, settings, commands, security, troubleshooting and upgrading from 1.x.
 
 License: MIT

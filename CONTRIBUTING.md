@@ -51,7 +51,7 @@ macOS checks every new executable the first time it runs. Run a copied script as
 
 ## Try your change on a test bot
 
-Use a second install and a second Discord bot. The rules are in [A second install](README.md#a-second-install). Register a bot in only one install.
+Use a second install and a second Discord bot. The rules are in [A second install](docs/updating.md#a-second-install). Register a bot in only one install.
 
 ```bash
 cd plugins/discord-sentinel
@@ -80,6 +80,7 @@ One approving review, and:
 
 - A test written first, that fails without your change.
 - A line in [CHANGELOG.md](CHANGELOG.md), under the version in progress. Its heading must match the version in `package.json` and `.claude-plugin/plugin.json`.
+- Its documentation in `docs/`, if users will notice it. The README stays short: what the plugin is, the quickstart, and links.
 - A built `sentinel/sentinel.ts`.
 - No tokens, real ids, names or home paths, in code, tests, logs or screenshots. The repository is public.
 

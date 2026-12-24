@@ -51,6 +51,8 @@ Send these to a bot in Discord. Anything else you send is a normal message.
 | `/continue` | Pick up the most recent other conversation in the project. |
 | `/project <name>` | Switch to another of the bot's projects. |
 | `/model <name>`, `/effort <level>` | Change the model or the effort. |
+| `/compact` | Compact the conversation. |
+| `/goal <text>` | Keep the bot working until the goal is met. |
 | `/status` | Show what the bot is doing. |
 | `/notes` | List the notes waiting for the bot. |
 | `/help` | List these commands. |

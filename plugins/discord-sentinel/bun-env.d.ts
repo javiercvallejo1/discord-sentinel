@@ -3,3 +3,8 @@ interface ImportMeta {
   /** The directory of the current file. */
   readonly dir: string
 }
+
+declare namespace Bun {
+  /** The cells a text takes on a terminal. */
+  function stringWidth(text: string): number
+}

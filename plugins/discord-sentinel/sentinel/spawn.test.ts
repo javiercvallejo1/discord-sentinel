@@ -95,13 +95,13 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('spawnSession', () => {
   test('prepares a private run directory and clears what the last session left', async () => {
     mkdirSync(run(), { recursive: true })
     chmodSync(run(), 0o755)
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken']) writeFileSync(join(run(), name), 'old')
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken', 'goal.json', 'goal.taken']) writeFileSync(join(run(), name), 'old')
     writeFileSync(join(run(), 'settings.json'), 'old', { mode: 0o644 })
     pid = (await spawnSession(WAKE_BOT, config({ approval_channel: '99' })))?.pid ?? null
     expect(pid).not.toBeNull()
     const args = await recordedArgs(dir)
     expect(args).not.toContain('--')
-    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken']) expect(existsSync(join(run(), name))).toBe(false)
+    for (const name of ['sleep', 'failure.json', 'stopped-at', 'turn-ended', 'ready', 'wake.txt', 'command.json', 'prompted', 'note.txt', 'note.taken', 'goal.json', 'goal.taken']) expect(existsSync(join(run(), name))).toBe(false)
     expect(mode(run())).toBe(0o700)
     expect(mode(join(run(), 'settings.json'))).toBe(0o600)
     expect(JSON.parse(readFileSync(join(run(), 'settings.json'), 'utf8')))

@@ -13,7 +13,10 @@
 #   prompt         ends the idle state (removes stopped-at, touches prompted). The
 #                  line the sentinel types for a due note is answered with the note
 #                  (run/<bot>/note.txt, then renamed to note.taken: the receipt). A
-#                  command the sentinel handles itself (/model, /effort, /status, /help)
+#                  goal typed for the owner (run/<bot>/goal.json, then renamed to
+#                  goal.taken) is answered with whom to report to. A
+#                  command the sentinel handles itself (/model, /effort, /status, /help,
+#                  /compact, /goal)
 #                  is left for the daemon (run/<bot>/command.json) and the model is
 #                  told to do nothing; otherwise, when the incoming Discord message
 #                  replies to an earlier one, looks that one up (Discord REST, with
@@ -430,6 +433,24 @@ typed_note() {
   fi
 }
 
+# The "/goal <text>" the daemon types for the owner, as it left it in goal.json
+# together with their chat. A goal typed at the terminal has no such file. Fails
+# when the prompt is not that line.
+typed_goal() {
+  local file="${RUN_DIR}/goal.json" chat
+  [ -f "$file" ] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  chat="$(printf '%s' "$INPUT" | jq -r --slurpfile goal "$file" '
+    def trimmed: sub("\\A\\s+"; "") | sub("\\s+\\z"; "");
+    (.prompt | strings | trimmed) as $prompt
+    | $goal[0] | select(.line == $prompt) | .chat_id | strings | select(test("\\A[0-9]{17,20}\\z"))
+  ' 2>/dev/null)"
+  [ -n "$chat" ] || return 1
+  printf '[discord-sentinel] The owner set this goal from Discord. When it is met, or as soon as you find that it cannot be, tell them the result with the Discord reply tool, chat_id %s.\n' "$chat"
+  mv -f "$file" "${RUN_DIR}/goal.taken" 2>/dev/null
+  hooklog "goal=delivered"
+}
+
 # The owner's commands the daemon answers for an awake bot: keep identical to
 # OWNER_COMMANDS in sentinel.ts, which also checks who sent it. The request goes to
 # run/<bot>/command.json. The message is data: it only ever goes through jq. Fails
@@ -447,7 +468,7 @@ owner_command() {
     | (.[1:] | join("\n") | split("\n</channel>")) as $parts
     | select(($parts | length) == 2 and ($parts[1] | test("\\A\\s*\\z")))
     | $parts[0]
-    | select(test("\\A\\s*/(model|effort|status|help)(\\s|\\z)"; "i"))
+    | select(test("\\A\\s*/(model|effort|status|help|compact|goal)(\\s|\\z)"; "i"))
     | {at: (now | todate), chat_id: id($tag; "chat_id"), message_id: id($tag; "message_id"),
        user_id: id($tag; "user_id"), text: .[0:2000]}
   ' 2>/dev/null)"
@@ -536,7 +557,7 @@ else
 fi
 
 case "$EVENT" in
-  prompt) typed_note || owner_command || reply_context ;;
+  prompt) typed_note || typed_goal || owner_command || reply_context ;;
   session-start) session_start ;;
   stop) stop ;;
   stop-failure) stop_failure ;;

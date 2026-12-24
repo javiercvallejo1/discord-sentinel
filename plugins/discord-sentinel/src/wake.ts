@@ -9,6 +9,7 @@ import {
   parseIdleCommand,
   isOwnerCommand,
   runOwnerCommand,
+  answerCommand,
   changesText,
   answerNotes,
   startNewConversation,
@@ -47,6 +48,7 @@ import { continueNotice } from './requests.ts'
 import { type BotState, markLaunched, resetSessionState } from './state.ts'
 import { publishStatus } from './status-file.ts'
 import { WAKE_PENDING_MS } from './tick.ts'
+import { type TypedRequest, asleepAnswer, requestTyped } from './typed-command.ts'
 
 // ── Waking ─────────────────────────────────────────────────────────────────────
 const SPAWN_COOLDOWN_MS = 15_000
@@ -88,7 +90,7 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
   for (const [name, s] of states) {
     // A typed note: a restart now would type it again.
     const delivering = s.typedNote || (s.noteReceiptAt !== undefined && Date.now() - s.noteReceiptAt < WAKE_PENDING_MS)
-    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand || delivering) return name
+    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand || s.typed || s.clearing || delivering) return name
   }
   return undefined
 }
@@ -112,9 +114,13 @@ export async function handleWake(botName: string, state: BotState, data: any, io
 
   // These start no session, so they neither start the wake cooldown nor wait for it.
   const command = parseIdleCommand(data.content ?? '')
+  let goal: TypedRequest | undefined  // "/goal <text>": a wake with the text, then the goal is set
   if (command && isOwnerCommand(command.name)) {
     const result = runOwnerCommand(botName, state, command.name, command.rest)
-    return 'answer' in result ? say(result.answer) : answer('setting_saved', { changes: changesText(result.saved) })
+    if ('answer' in result) return say(result.answer)
+    if ('saved' in result) return answer('setting_saved', { changes: changesText(result.saved) })
+    if (result.typed.kind !== 'goal') return say(asleepAnswer(botName, state.config.label, result.typed))
+    goal = result.typed
   }
   if (command?.name === 'sleep') return answer('already_idle')
   if (command?.name === 'notes') return answerNotes(botName, state, data, command.rest, io)
@@ -211,6 +217,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
       if (launched) {
         if (!io.isRegistered(botName, state)) return endUnwantedSession(botName, state)
         markLaunched(state, startedAt, launched.resume, wake)
+        if (goal) requestTyped(botName, state, io, goal, { chatId: data.channel_id, messageId: data.id }, startedAt)
         state.sessionPid = launched.pid
         publishStatus()
         return
@@ -228,6 +235,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // it would belong to nobody.
   if (!io.isRegistered(botName, state)) return
   notifyBot(botName, state, 'wake_lost', io)
+  if (goal) answerCommand(botName, state, io, { chatId: data.channel_id, messageId: data.id }, renderMessage('command_lost', { label: state.config.label, command: '/goal' }))
   if (!state.client) {
     log(`[${botName}] Spawn failed — reclaiming gateway`)
     await io.connect(botName, state)

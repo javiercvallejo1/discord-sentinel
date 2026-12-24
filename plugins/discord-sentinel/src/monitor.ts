@@ -4,7 +4,7 @@ import { rmSync } from 'fs'
 import { join } from 'path'
 import { spawnSession } from './claude/launch.ts'
 import { captureScreen } from './claude/prompts.ts'
-import { type TypeResult, typeLine, hasPromptHook } from './claude/typing.ts'
+import { type TypeResult, typeLine, typeCommand, hasPromptHook } from './claude/typing.ts'
 import {
   takeCommandRequest,
   handleCommandRequest,
@@ -19,7 +19,7 @@ import { listsScreen, dropStaleLock, killSession } from './locks.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'
 import { checkScreen, gatherTick } from './monitor-inputs.ts'
-import { settleTypedNote, deliverByTyping } from './note-delivery.ts'
+import { settleTypedNote, deliverByTyping, reportWaitingNotes } from './note-delivery.ts'
 import { notifyBot } from './notify.ts'
 import { runDirFor } from './paths.ts'
 import {
@@ -32,6 +32,7 @@ import {
 import { reclaimBot, respawnFresh } from './reclaim.ts'
 import { anyRequestExists, announceHonoured, honourRequests } from './requests.ts'
 import { listScreenIds } from './screen.ts'
+import { settleTyped, typeDue, compacting } from './typed-command.ts'
 import { type BotConfig, type BotState, bots, poolConfig, resetSessionState } from './state.ts'
 import { publishStatus } from './status-file.ts'
 import { NOTE_TYPE_BLOCKED_MS, decideTick } from './tick.ts'
@@ -55,6 +56,7 @@ export interface MonitorIO {
   disconnect?: (botName: string, state: BotState) => Promise<void>
   spawn?: typeof spawnSession
   typeLine?: (screenId: string, line: string) => Promise<TypeResult>  // Without it notes wake by restart only
+  typeCommand?: (screenId: string, line: string) => Promise<TypeResult>
 }
 
 export const monitorIO: MonitorIO = {
@@ -68,6 +70,7 @@ export const monitorIO: MonitorIO = {
   disconnect: disconnectBot,
   spawn: spawnSession,
   typeLine: (screenId, line) => typeLine(screenId, line),
+  typeCommand: (screenId, line) => typeCommand(screenId, line),
 }
 
 /** One look at a bot, and whatever it calls for. Skipped while one is still running. */
@@ -93,16 +96,23 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     if (state.status === 'idle' && !input.sessionActive && anyRequestExists(botName)) {
       announceHonoured(botName, state, honourRequests(botName, state.config, {}, io.claudeDir), io)
     }
-    if (state.status === 'active') settleTypedNote(botName, state, io, input)
+    if (state.status === 'active') {
+      settleTypedNote(botName, state, io, input)
+      settleTyped(botName, state, io)
+    }
     const looking = (state.status === 'idle' && !input.sessionActive) || (state.status === 'active' && input.sessionActive)
     const noteWake = looking && !state.typedNote ? noteWakeNow(botName, state, io) : undefined
     input.noteDue = state.status === 'active' && !!noteWake
     if (input.noteDue) {
-      const typable = !!io.typeLine && hasPromptHook(botName) && !noteWake!.notes.some(n => state.noteByKill?.has(n.id))
+      const typable = !!io.typeLine && hasPromptHook(botName)
+      const lostAt = Math.max(...noteWake!.notes.map(n => state.noteByKill?.get(n.id) ?? -Infinity))
+      const lost = lostAt > -Infinity
       const blocked = state.noteTypeBlockedSince !== undefined && input.now - state.noteTypeBlockedSince >= NOTE_TYPE_BLOCKED_MS
-      input.noteByTyping = typable && input.readyAt !== undefined && !blocked
+      input.noteByTyping = typable && !lost && input.readyAt !== undefined && !blocked
+      // After a lost receipt an idle session is restarted; one that is not idle is typed at again in time.
+      const again = !lost || (input.now - lostAt >= NOTE_TYPE_BLOCKED_MS && activityOf(input) !== 'idle')
       // One delivery at a time: noteLaunch holds the notes of one.
-      input.typeNote = typable && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
+      input.typeNote = typable && again && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
     }
     const awake = state.status === 'active' && input.sessionActive
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined
@@ -110,6 +120,13 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     if (request) handleCommandRequest(botName, state, io, request, true)
     else if (awake) state.activity = activityOf(input)
     input.settingsAt = state.pendingCommand?.at
+    // A compaction must not be cut off, and looks like idleness until it is done.
+    if (compacting(state)) {
+      input.noteDue = false
+      input.settingsAt = undefined
+      input.idleTimeoutMinutes = 0
+      input.timeoutHours = 0
+    }
     const { transition, kill, notify, type } = decideTick(input)
     // Asleep. Nothing has waited since the bot was seen idle.
     if (noteWake && state.status === 'idle' && !transition) return await wakeForNotes(botName, state, io, noteWake)
@@ -194,7 +211,9 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed?.type })
         if (answersWake) state.pendingWake = undefined
       }
-      if (type === 'note') await deliverByTyping(botName, state, io, noteWake!)
+      const typed = awake && !kill && await typeDue(botName, state, io, input)
+      if (type === 'note' && !typed && !compacting(state)) await deliverByTyping(botName, state, io, noteWake!)
+      if (awake && !kill) reportWaitingNotes(botName, state, io, input.now)
     }
   } finally {
     state.tickRunning = false

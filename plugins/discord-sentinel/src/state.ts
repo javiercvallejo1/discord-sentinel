@@ -6,6 +6,7 @@ import { join } from 'path'
 import type { ResumeMode } from './claude/conversation.ts'
 import type { Wake, NotesWake } from './claude/wake-text.ts'
 import type { PendingCommand, Activity } from './commands.ts'
+import type { TypedCommand } from './typed-command.ts'
 
 // Bounded retry on gateway reclaim. The lock monitor ticks every 3s; 10 attempts
 // = 30s of churn before we crash-restart. Long enough to ride out transient
@@ -69,6 +70,10 @@ export interface BotState {
   newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
   continuePending?: boolean  // The session was ended for /continue: the other conversation is pinned once it is gone
   pendingCommand?: PendingCommand  // A saved setting that waits for this session to end; its answer is owed
+  // These two are answered or dropped by the monitor, not cleared by resetSessionState:
+  // the goal of a wake must outlive a fresh relaunch.
+  typed?: TypedCommand  // A /compact or /goal on its way into the session; its answer is owed
+  clearing?: TypedCommand  // The same for /goal clear, which does not wait for it
   typedNote?: { wake: NotesWake; at: number }  // NOTE_LINE was entered for these; the hook's receipt is awaited
   noteReceiptAt?: number  // When the hook took noteLaunch from note.txt
   noteTypeRetryAt?: number  // After a line that could not be typed: no other try before this
@@ -82,9 +87,10 @@ export interface BotState {
   noteWakes?: number[]  // Starts of the note wakes of the last 24 hours
   noteRetryAt?: number  // After a note wake that did not get through: no other before this
   noteAttempts?: Map<string, number>  // Note id → wakes that carried it and never became ready
-  noteByKill?: Set<string>  // Note ids typed with no receipt: the session is restarted for them instead
+  noteByKill?: Map<string, number>  // Note id → when its typed line got no receipt: restart for it if idle
   noteNext?: Map<string, number>  // Repeating notes that could not be rewritten → not before this
   notesHeldAt?: number  // When the owner was last told that notes are held back
+  noteWaitingTold?: Set<string>  // "<id>@<due>" of the notes the owner was told are waiting
 }
 
 export function newBotState(config: BotConfig): BotState {

@@ -92,11 +92,11 @@ export async function captureScreen(sessionId: string): Promise<string | null> {
  * would choose in it, so this is asked before anything is typed.
  */
 export function dialogOpen(capture: string): boolean {
-  return footHolds(capture, 4, /esc to cancel/i)
+  return footHolds(capture, 4, /esc to (cancel|close)/i)
 }
 
 // Some lines up: what typing into a dialog opens goes below the dialog's footer.
-export const dialogUnderTyping = (capture: string) => footHolds(capture, 8, /esc to cancel|clear your message to answer/i)
+export const dialogUnderTyping = (capture: string) => footHolds(capture, 8, /esc to (cancel|close)|clear your message to answer/i)
 
 function footHolds(capture: string, lines: number, words: RegExp): boolean {
   return stripAnsi(capture).split('\n').filter(l => l.trim()).slice(-lines).some(l => words.test(l))

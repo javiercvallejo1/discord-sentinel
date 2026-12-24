@@ -1,6 +1,6 @@
 {
   "name": "discord-sentinel",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Discord bot pool manager for Claude Code",
   "type": "module",
   "scripts": {

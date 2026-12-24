@@ -35,6 +35,7 @@ export const MESSAGES: Record<string, string> = {
   note_wake_lost: '⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.',
   note_given_up: '⚠️ **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.',
   note_repeat_given_up: '⚠️ **{label}** did not get through a repeating note in 3 tries: {what}\nIt is due again {when}.',
+  note_waiting: '⏳ **{label}** has not taken {what}, due more than 30 minutes ago. It is waiting. Send **/sleep** to end the session: what is waiting then wakes the bot.',
   notes_held: '⚠️ **{label}** has notes due, but it has reached its limit of wakes for notes (6 an hour, 24 a day). They are kept and will be delivered later. /notes lists them.',
   notes_list: '**{label}** has {n} pending:',
   notes_none: '**{label}** has no notes pending.',
@@ -48,6 +49,21 @@ export const MESSAGES: Record<string, string> = {
   setting_applied: "**{label}**: saved {changes}. I'm asleep now; your next message uses it{where}.",
   setting_later: '**{label}**: saved {changes}. It applies when its session next starts; send **/sleep** to end it now.',
   setting_failed: '⚠️ **{label}** could not save that to bots.json. Nothing was changed. Run /doctor.',
+  // Claude Code's size after compacting leaves out what every session loads: the next context is 2 to 3 times it.
+  compact_done: '**{label}** compacted its conversation. It was at {before} of context; the conversation now takes {after}, plus the instructions and tools every session loads.',
+  compact_done_unsized: '**{label}** compacted its conversation.',
+  compact_asleep: '**{label}** is asleep, nothing done: Claude Code compacts long conversations by itself.',
+  compact_words: '**{label}**: **/compact** takes no words. Nothing was done.',
+  goal_set: '**{label}**: goal set.',
+  goal_cleared: '**{label}**: goal cleared.',
+  goal_none: '**{label}** has no goal.',
+  goal_asleep_clear: '**{label}** is asleep and its goal is still set: it carries on at the next message. Send **/goal clear** then.',
+  goal_too_long: '**{label}**: a goal can be at most about {max} characters (emoji and other wide ones count twice). Send the details as a normal message first, then /goal with a short line.',
+  command_replaced: '**{label}**: your earlier {command} had not taken effect; the newer command replaces it.',
+  command_busy: '**{label}** is still waiting for your {command} to take effect. Send that again after it.',
+  command_unconfirmed: '⚠️ **{label}**: {command} was typed 10 minutes ago, but nothing shows that it took effect.',
+  command_not_typed: '⚠️ **{label}**: {command} could not be typed into its session for 10 minutes. It was not done.',
+  command_lost: '⚠️ **{label}**: the session ended before {command} took effect. It was not done.',
 }
 
 /** The copy for `key`, with each {name} replaced by vars[name]. */

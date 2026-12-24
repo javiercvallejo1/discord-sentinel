@@ -2,7 +2,7 @@
 
 ## Commands you can send a bot
 
-`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status` and `/help` are different from the [commands in Claude Code](#commands-in-claude-code): send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status`, `/help`, `/compact` and `/goal` are different from the [commands in Claude Code](#commands-in-claude-code): send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
@@ -15,12 +15,18 @@
 | `/notes clear` | The bot cancels all its pending notes and confirms. The session goes on. | Cancels all pending notes and says how many. No session starts. |
 | `/model`, `/effort` | The daemon says what the bot uses and which values it takes. The session goes on. | The same. No session starts. |
 | `/model sonnet`, `/effort high` | The daemon saves the value in `bots.json` at once. When the turn is over and nothing is pending, it ends the session and tells you; your next message uses the value in the same conversation. With background work pending, or no idle moment in 10 minutes, it tells you that the value applies when the session next starts. | Saves the value and tells you. No session starts. |
-| `/status` | The daemon answers with what the bot is doing, its project, model and effort, context size, last compaction and pending notes. The session goes on. | The same, for a sleeping bot. No session starts. |
+| `/status` | The daemon answers with what the bot is doing, its project, model and effort, context size, last compaction, an active goal and pending notes. The session goes on. | The same, for a sleeping bot. No session starts. |
+| `/compact` | Once the current turn is over, the sentinel types `/compact` into the session and tells you the size before and after. The size after is the conversation's own, without the instructions and tools every session loads; `/status` shows the full context after the next message. It takes no words. Until the compaction shows, the session is not ended for idleness, age, a note or a new setting. | The bot answers that it is asleep and nothing is done: Claude Code compacts long conversations by itself. No session starts. |
+| `/goal some text` | Once the current turn is over, the sentinel sets the goal in the session and tells you. Claude Code then keeps the bot working until the goal is met, and the bot tells you the result. At most about 400 characters, on one line (emoji and other wide characters count twice). | Wakes the bot with `some text` as its message, then sets the goal. |
+| `/goal` | The daemon answers with the goal, its state and the last check, or says there is none. Nothing is typed. | The same. No session starts. |
+| `/goal clear` (also `stop`, `off`, `reset`, `none`, `cancel`) | Typed at once, also in the middle of a turn; the bot confirms when the goal is gone. | With an active goal, the bot says that it carries on at the next message, so send `/goal clear` then. No session starts. |
 | `/help` | The daemon lists the commands a bot takes (`/project` only for a bot with projects). The session goes on. | The same list. No session starts. |
 
 A sleeping bot answers any other text after `/notes` with the list too, without waking. See [Notes and follow-ups](notes.md).
 
 `/continue` picks the most recently used conversation in the folder of the bot's current project, other than the one the bot has now. That can be one you had in a terminal there, or one of another bot that shares the folder. Sent right after `/new`, it goes back to the most recent conversation there. The age limit of `new_conversation_after_hours` does not apply to the wake that picks up the chosen conversation. Only the command with its slash does this: the plain word, as in "continue" or "continue with the deploy", is an ordinary message, and the bot carries on with what it was doing.
+
+For an awake bot `/compact` and `/goal` need `jq` too. Only one of them at a time is on its way: a newer one replaces one not yet typed, and is refused while a typed one has not taken effect (except `/goal clear`). If it cannot be typed, or nothing shows that it took effect, within 10 minutes, or the session ends first, you are told. A goal outlives its session: the next message to the conversation carries it on.
 
 `/model`, `/effort`, `/status` and `/help` are answered by the sentinel itself, not by the model. A model is `fable`, `opus`, `sonnet`, `haiku` or `opusplan` (each but `opusplan` also with `[1m]`), or a full `claude-…` id; an effort level is `low`, `medium`, `high`, `xhigh` or `max`; `default` removes the bot's setting. For an awake bot this needs `jq`: without it the message reaches the model like any other. `/status` leaves out what is not known.
 

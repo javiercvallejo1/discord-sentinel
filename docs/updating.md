@@ -10,6 +10,8 @@ It refreshes the plugin, waits for the daemon to update itself from it (about a 
 
 The daemon also updates itself whenever it finds a newer installed version of the plugin. It installs dependencies first and checks that the new daemon loads before replacing itself; if either fails, the previous version keeps running, you get a DM, and it retries in an hour. A restart waits while a bot is waking.
 
+On Windows the program that keeps the daemon running stays on the version it started with until you next sign in; the daemon itself is up to date.
+
 ## Upgrading from 1.x
 
 Update the plugin, restart Claude Code, then run `/update`:

@@ -9,10 +9,11 @@ Updating needs nothing in `bots.json`. Nothing changes on macOS and Linux.
 ### Added
 
 - **Windows without WSL2.** The daemon and the bots run natively, under Git Bash. Each session has a window of its own, where you can watch and type; `screen` is not needed. The service starts from the Startup folder when you sign in, and restarting it leaves the sessions alone. It needs Bun 1.5 or later.
+- `/install`, `/update`, `/sentinel` and `/doctor` cover Windows. See [Windows](docs/setup.md#windows).
 
 ### Fixed
 
-- `note` works with a native Windows `jq`, which cannot open `/dev/stdin`.
+- `note` works with a native Windows `jq`, which cannot open `/dev/stdin`. Until now every note failed there with "could not read the text".
 
 ## [2.6.0] - 2026-12-24
 

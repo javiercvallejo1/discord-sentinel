@@ -1,9 +1,9 @@
 // What is on a Claude Code session's screen: capturing it and recognising its prompts and dialogs.
 
 import { readFileSync, unlinkSync } from 'fs'
-import { execFileSync } from 'child_process'
 import { join } from 'path'
 import { LOCKS_DIR, ensurePrivateDir, writePrivateFile } from '../paths.ts'
+import { screenExec } from '../screen.ts'
 
 // ── Stuck prompts ──────────────────────────────────────────────────────────────
 // Two Claude Code prompts leave the screen session alive with the agent loop
@@ -70,7 +70,7 @@ export async function captureScreen(sessionId: string): Promise<string | null> {
     for (let attempt = 1; ; attempt++) {
       writePrivateFile(captureFile, '')  // screen writes into it and keeps its mode
       try {
-        execFileSync('screen', ['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
+        screenExec(['-S', sessionId, '-p', '0', '-X', 'hardcopy', captureFile], { timeout: 5000, stdio: 'ignore' })
         break
       } catch (err: any) {
         // On a loaded machine screen now and then refuses a command. A timeout

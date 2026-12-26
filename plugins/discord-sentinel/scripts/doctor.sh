@@ -279,6 +279,15 @@ service_state() {
         echo stopped
       fi
       ;;
+    MINGW* | MSYS* | CYGWIN*)
+      if ! have bun || [ ! -f "${SENTINEL_DIR}/winhost.ts" ]; then
+        echo unknown
+      elif bun "${SENTINEL_DIR}/winhost.ts" service-status >/dev/null 2>&1; then
+        echo running
+      else
+        echo stopped
+      fi
+      ;;
     *) echo unknown ;;
   esac
 }

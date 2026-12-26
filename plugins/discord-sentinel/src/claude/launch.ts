@@ -1,7 +1,6 @@
 // Starting a Claude Code session: the launch line, the wrapper script and the screen session.
 
 import { existsSync, unlinkSync, rmSync } from 'fs'
-import { execFileSync } from 'child_process'
 import { homedir } from 'os'
 import { join } from 'path'
 import {
@@ -41,8 +40,10 @@ import {
 } from '../paths.ts'
 import { parseProjects, isDirectory, settleProject, sameFolder } from '../projects.ts'
 import { switchDirUsable, honourRequests } from '../requests.ts'
-import { quitScreen, screenNameFor } from '../screen.ts'
+import { quitScreen, screenExec, screenNameFor } from '../screen.ts'
 import { type BotConfig, isNotesWake, poolConfig } from '../state.ts'
+import type { SpawnSpec } from '../winhost.ts'
+import { isWindows } from '../winscreen.ts'
 
 export interface LaunchOptions {
   claudeBin: string
@@ -75,6 +76,23 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   if (o.resume.kind === 'continue') flags.push('--continue')
   if (o.wake) flags.push(`-- '${sq(o.wake === 'notes' ? NOTE_WAKE_PROMPT : WAKE_PROMPT)}'`)
   return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
+}
+
+/** claudeLaunchLine as an argument list, for Windows, where no shell runs it. */
+export function claudeLaunchArgs(o: LaunchOptions): string[] {
+  const args: string[] = [o.claudeBin]
+  if (o.model) args.push('--model', o.model)
+  if (o.effort) args.push('--effort', o.effort)
+  if (o.name && o.resume.kind === 'fresh') args.push('--name', o.name)
+  args.push('--channels', 'plugin:discord@claude-plugins-official')
+  const mode = normalizePermissionMode(o.permissionMode)
+  if (mode === 'bypass') args.push('--dangerously-skip-permissions')
+  else args.push('--permission-mode', mode)
+  if (o.settingsPath) args.push('--settings', o.settingsPath)
+  if (o.resume.kind === 'pinned') args.push('--resume', o.resume.sessionId)
+  if (o.resume.kind === 'continue') args.push('--continue')
+  if (o.wake) args.push('--', o.wake === 'notes' ? NOTE_WAKE_PROMPT : WAKE_PROMPT)
+  return args
 }
 
 // ── Session spawning ───────────────────────────────────────────────────────────
@@ -145,6 +163,44 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
   return lines.join('\n') + '\n'
 }
 
+// The environment the wrapper unsets: see buildSpawnWrapper.
+const INHERITED_SESSION_VARS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_PID']
+
+/**
+ * buildSpawnWrapper for Windows: the same launch as data, which winhost.ts runs.
+ * The host writes the lock with claude's pid once it has started it.
+ */
+export function buildSpawnSpec(o: SpawnWrapperOptions): SpawnSpec {
+  const env: Record<string, string> = {
+    DISCORD_BOT_TOKEN: o.config.token,
+    DISCORD_BOT_NAME: o.botName,
+    DISCORD_STATE_DIR: o.channelDir,
+    CLAUDE_PROJECT_DIR: o.project,
+  }
+  if (o.config.approval_channel) {
+    env.DISCORD_APPROVE_BOT_TOKEN = o.config.token
+    env.DISCORD_APPROVE_CHANNEL_ID = o.config.approval_channel
+    env.DISCORD_APPROVE_USER_ID = o.ownerId
+  }
+  return {
+    argv: claudeLaunchArgs({
+      claudeBin: o.claudeBin,
+      resume: o.resume,
+      model: o.config.model,
+      effort: o.config.effort,
+      permissionMode: o.config.permission_mode,
+      settingsPath: o.settingsPath,
+      wake: o.wake,
+      name: `bot-${o.botName}`,
+    }),
+    cwd: o.project,
+    createCwd: o.createProject !== false,
+    env,
+    unset: INHERITED_SESSION_VARS,
+    lock: o.lockPath,
+  }
+}
+
 /**
  * Start the wrapper in a detached screen and wait for the lock it writes.
  * Returns the PID of the running session, or null when none came up.
@@ -158,7 +214,7 @@ export async function launchInScreen(
   quitScreen(screenName)  // An orphan with the same name would shadow the new session
   try { unlinkSync(lockPath) } catch {}
 
-  execFileSync('screen', ['-dmS', screenName, wrapperScript], { timeout: 10000, stdio: 'ignore' })
+  screenExec(['-dmS', screenName, wrapperScript], { timeout: 10000, stdio: 'ignore' })
 
   for (let i = 0; i < attempts; i++) {
     await new Promise(r => setTimeout(r, 500))
@@ -180,6 +236,7 @@ export async function launchInScreen(
 /** SENTINEL_CLAUDE_BIN if set, else the first common install location, else PATH. */
 export function resolveClaudeBin(): string {
   if (process.env.SENTINEL_CLAUDE_BIN) return process.env.SENTINEL_CLAUDE_BIN
+  if (isWindows) return Bun.which('claude') ?? join(homedir(), '.local', 'bin', 'claude.exe')
   const claudePaths = [
     join(homedir(), '.local', 'bin', 'claude'),
     '/usr/local/bin/claude',
@@ -276,11 +333,11 @@ export async function spawnSession(
         : 'fresh'
       log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}${current.named ? ` · project ${current.name}` : ''}`)
 
-      const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
+      const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.${isWindows ? 'json' : 'sh'}`)
       // Written for every launch: the hook of a failed one may have consumed it.
       if (wake) writePrivateFile(join(runDir, 'wake.txt'), isNotesWake(wake) ? buildNotesWakeFile(wake) : buildWakeFile(wake))
       ensurePrivateDir(LOCKS_DIR)
-      writePrivateFile(wrapperScript, buildSpawnWrapper({
+      const spawnOptions: SpawnWrapperOptions = {
         botName,
         config,
         project,
@@ -292,7 +349,10 @@ export async function spawnSession(
         settingsPath,
         wake: wake && isNotesWake(wake) ? 'notes' : !!wake,
         createProject: !current.named,
-      }), 0o700)
+      }
+      writePrivateFile(wrapperScript, isWindows
+        ? JSON.stringify(buildSpawnSpec(spawnOptions), null, 2) + '\n'
+        : buildSpawnWrapper(spawnOptions), 0o700)
       return launchInScreen(screenNameFor(botName), wrapperScript, getLockPath(botName))
     }
 

@@ -42,6 +42,10 @@ quit_screen() {
 resolve_path() {
   local path="$1" out="" part
   local -a parts
+  # Git Bash on Windows: C:\x or C:/x is absolute too.
+  case "$path" in
+    [A-Za-z]:[\\/]*) path="$(cygpath -u "$path")" ;;
+  esac
   case "$path" in
     /*) ;;
     *) path="${PWD}/${path}" ;;
@@ -108,6 +112,15 @@ case "${OS}" in
     echo "Removed systemd user service."
     ;;
 
+  MINGW* | MSYS* | CYGWIN*)
+    if [ -f "${SENTINEL_DIR}/winhost.ts" ] && command -v bun &>/dev/null; then
+      echo "Stopping sentinel service..."
+      bun "${SENTINEL_DIR}/winhost.ts" service-stop 2>/dev/null || true
+    fi
+    rm -f "$(cygpath -u "${APPDATA}")/Microsoft/Windows/Start Menu/Programs/Startup/discord-sentinel.cmd"
+    echo "Removed the Startup folder entry."
+    ;;
+
   *)
     echo "Warning: unsupported OS '${OS}'. Skipping service removal."
     ;;
@@ -122,6 +135,11 @@ for lock in "${SENTINEL_DIR}"/locks/*.lock; do
   botname=$(basename "$lock" .lock)
   quit_screen "claude-${botname}"
 done
+
+# The screen stand-in install-daemon.sh wrote on Windows; never a real screen.
+if grep -qs '^# discord-sentinel: screen for Windows' "${HOME}/.local/bin/screen"; then
+  rm -f "${HOME}/.local/bin/screen"
+fi
 
 # Remove the deployed files, as listed by the manifest installed with them (or,
 # for an install that predates it, the one in the plugin this script came from).

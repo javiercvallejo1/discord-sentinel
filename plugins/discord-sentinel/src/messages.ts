@@ -9,7 +9,9 @@ export const MESSAGES: Record<string, string> = {
   failure_billing_error: '⚠️ **{label}**: a turn failed with a billing error from Claude. Check your plan or API credits.',
   failure_model_not_found: '⚠️ **{label}**: the configured model `{model}` was not found. Fix "model" in bots.json; it applies from the next session.',
   trust_prompt: "⚠️ **{label}** is blocked by Claude Code's workspace-trust prompt for `{project}`. I ended the session. Open a terminal, run `claude` in that folder once, accept the prompt, then DM the bot again.",
-  not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
+  not_ready: process.platform === 'win32'
+    ? '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: look at the window claude-{bot}.'
+    : '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
   already_idle: '**{label}** is already asleep. Send any message to wake it.',

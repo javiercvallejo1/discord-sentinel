@@ -13,9 +13,11 @@ Run these checks:
 - `which bun` — bun runtime is required
 - `which claude` — Claude CLI must be installed
 - `which jq` — jq is needed for bot management
-- `which screen` — screen is needed for session spawning
+- `which screen` — screen is needed for session spawning (not on Windows: see below)
 
 If any are missing, tell the user how to install them and stop.
+
+On Windows (Git Bash, `uname -s` starts with MINGW or MSYS) there is no screen and none is needed: each session runs in a window of its own, and the install script puts a stand-in `screen` in `~/.local/bin`. bun must be 1.5 or later (`winget upgrade Oven-sh.Bun`). If `which bun` fails right after installing it, Claude Code was started before: ask the user to restart it.
 
 ## Step 2: Check for plugins
 
@@ -54,7 +56,7 @@ Run the install script:
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/install-daemon.sh" "${CLAUDE_PLUGIN_ROOT}"
 ```
 
-This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, registers the service (launchd on macOS, a systemd user unit on Linux), and starts it.
+This copies sentinel files to `~/.claude/discord-sentinel/`, installs dependencies, registers the service (launchd on macOS, a systemd user unit on Linux, a Startup folder entry on Windows), and starts it.
 
 ## Step 4: Configure owner
 

@@ -1,4 +1,5 @@
 sentinel/sentinel.ts	sentinel.ts	644
+sentinel/winhost.ts	winhost.ts	644
 sentinel/runtime-files.txt	runtime-files.txt	644
 package.json	package.json	644
 bun.lock	bun.lock	644

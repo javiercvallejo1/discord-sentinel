@@ -365,7 +365,7 @@ SHIM
     ;;
 
   *)
-    echo "Error: unsupported OS '${OS}'. This plugin supports macOS and Linux."
+    echo "Error: unsupported OS '${OS}'. This plugin supports macOS, Linux and Windows (Git Bash)."
     exit 1
     ;;
 esac

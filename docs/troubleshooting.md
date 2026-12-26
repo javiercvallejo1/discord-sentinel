@@ -64,6 +64,8 @@ screen -r claude-agent-1    # claude-<bot>
 
 Detach with **Ctrl-A** then **D**. This leaves the session running.
 
+On Windows each session has a window of its own, titled `claude-agent-1`. Minimize it; closing it ends the session.
+
 ## Logs and files
 
 Use `/sentinel logs`. Everything is under `~/.claude/discord-sentinel/` unless noted.
@@ -77,5 +79,6 @@ Use `/sentinel logs`. Everything is under `~/.claude/discord-sentinel/` unless n
 | Per-bot session state | `run/<bot>/`, `locks/` |
 | Pending notes | `run/<bot>/notes/` |
 | Channel config | `~/.claude/channels/discord-<bot>/` |
+| Service (Windows) | `discord-sentinel.cmd` in the Startup folder (`shell:startup`) |
 | Service (macOS) | `~/Library/LaunchAgents/com.claude.discord-sentinel.plist` |
 | Service (Linux) | `~/.config/systemd/user/claude-discord-sentinel.service` |

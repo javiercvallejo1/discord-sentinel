@@ -3993,6 +3993,7 @@ var OBSOLETE_FILES = ["sentinel-lock.sh", "session-start-hook.sh"];
 var RESERVED_NAMES = [".", "..", "bots.json", "locks", "logs", "personalities", "run"];
 var DEFAULT_RUNTIME_FILES = [
   { src: "sentinel/sentinel.ts", dst: "sentinel.ts", mode: 420 },
+  { src: "sentinel/winhost.ts", dst: "winhost.ts", mode: 420 },
   { src: "sentinel/runtime-files.txt", dst: "runtime-files.txt", mode: 420 },
   { src: "package.json", dst: "package.json", mode: 420 },
   { src: "bun.lock", dst: "bun.lock", mode: 420 },

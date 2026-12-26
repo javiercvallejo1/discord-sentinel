@@ -101,6 +101,10 @@ live_lock_pid() {
 resolve_path() {
   local path="$1" out="" part
   local -a parts
+  # Git Bash on Windows: C:\x or C:/x is absolute too.
+  case "$path" in
+    [A-Za-z]:[\\/]*) path="$(cygpath -u "$path")" ;;
+  esac
   case "$path" in
     /*) ;;
     *) path="${PWD}/${path}" ;;

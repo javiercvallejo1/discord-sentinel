@@ -347,7 +347,9 @@ SHIM
 
     mkdir -p "${STARTUP_DIR}"
     printf '@echo off\r\nstart "" conhost.exe --headless "%s" "%s" service\r\n' "$BUN_WIN" "$HOST_WIN" > "${STARTUP_FILE}"
-    cmd.exe //c "$(win "${STARTUP_FILE}")" </dev/null
+    # Not inheriting this script's output: the service would hold it open, and
+    # whatever reads it (Claude Code's shell) would wait for it forever.
+    cmd.exe //c "$(win "${STARTUP_FILE}")" </dev/null >/dev/null 2>&1
     sleep 3
 
     echo ""

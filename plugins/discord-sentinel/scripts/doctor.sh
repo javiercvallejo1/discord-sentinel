@@ -427,6 +427,12 @@ file_mode() {
   stat -L -c %a "$1" 2>/dev/null || stat -L -f %Lp "$1" 2>/dev/null
 }
 
+# Windows keeps a profile private with ACLs; there a Unix mode means nothing.
+on_windows() {
+  case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) return 0 ;; esac
+  return 1
+}
+
 # The claude binary the daemon would launch.
 claude_bin() {
   local candidate
@@ -541,7 +547,7 @@ check_registry() {
     return
   fi
   mode="$(file_mode "$BOTS_FILE")"
-  if [ "$mode" != "600" ]; then
+  if [ "$mode" != "600" ] && ! on_windows; then
     fails="bots.json is mode ${mode}, must be 0600 (chmod 600 ${BOTS_FILE})"
   fi
   if ! is_json_object "$BOTS_FILE"; then
@@ -983,7 +989,7 @@ check_logs() {
     return
   fi
   mode="$(file_mode "$LOGS_DIR")"
-  if [ "$mode" != "700" ]; then
+  if [ "$mode" != "700" ] && ! on_windows; then
     report FAIL logs "${LOGS_DIR} is mode ${mode}, must be 0700 (chmod 700 ${LOGS_DIR})"
     found=1
   fi

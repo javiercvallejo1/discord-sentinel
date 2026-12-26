@@ -211,7 +211,7 @@ repeat_time() {
 
 # add_note <when> [--from-bot] [--origin <label>] [--every day|weekday] <text>...
 add_note() {
-  local when="$1" from="local" origin="" every="" repeats="" text created due length id random tmp count
+  local when="$1" from="local" origin="" every="" repeats="" text created due length id random tmp count raw
   shift
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -259,12 +259,17 @@ add_note() {
   [ $# -gt 0 ] || fail 2 "note: the text is empty"
   # Kept as a JSON string throughout, so that the shell never changes it. Read
   # with --rawfile: jq 1.7's -R breaks a character that falls across two reads.
+  # From a file: a native Windows jq cannot open /dev/stdin.
+  raw="$(mktemp "${TMPDIR:-/tmp}/sentinel-note.XXXXXX")" || fail 1 "note: could not read the text"
   if [ $# -eq 1 ] && [ "$1" = "-" ]; then
-    text="$(LC_ALL=C tr -d '\000' | jq -n --rawfile raw /dev/stdin "$(note_jq_defs) \$raw | clean")" || fail 1 "note: could not read the text"
+    LC_ALL=C tr -d '\000' >"$raw"
   else
     local IFS=' '
-    text="$(printf '%s' "$*" | jq -n --rawfile raw /dev/stdin "$(note_jq_defs) \$raw | clean")" || fail 1 "note: could not read the text"
+    printf '%s' "$*" >"$raw"
   fi
+  text="$(jq -n --rawfile raw "$raw" "$(note_jq_defs) \$raw | clean")" || text=""
+  rm -f "$raw"
+  [ -n "$text" ] || fail 1 "note: could not read the text"
   length="$(jq 'length' <<<"$text")"
   [ "$length" -gt 0 ] || fail 2 "note: the text is empty"
   [ "$length" -le "$MAX_TEXT" ] || fail 2 "note: the text has ${length} characters, at most ${MAX_TEXT} fit in a note"

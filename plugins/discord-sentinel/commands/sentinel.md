@@ -1,13 +1,13 @@
 ---
 name: sentinel
 description: Manage the sentinel daemon — start, stop, status, or view logs
-allowed-tools: Bash(~/.claude/discord-sentinel/doctor:*), Bash(uname:*), Bash(launchctl list:*), Bash(systemctl --user is-active:*), Bash(systemctl --user status:*)
+allowed-tools: Bash(~/.claude/discord-sentinel/doctor:*), Bash(uname:*), Bash(launchctl list:*), Bash(systemctl --user is-active:*), Bash(systemctl --user status:*), Bash(bun ~/.claude/discord-sentinel/winhost.ts service-status)
 argument-hint: "<start|stop|status|logs>"
 ---
 
 # Sentinel Daemon Management
 
-Manage the Discord Sentinel daemon service: launchd on macOS (`com.claude.discord-sentinel`), a systemd user unit on Linux (`claude-discord-sentinel`).
+Manage the Discord Sentinel daemon service: launchd on macOS (`com.claude.discord-sentinel`), a systemd user unit on Linux (`claude-discord-sentinel`), a Startup folder entry on Windows (`discord-sentinel.cmd`).
 
 `bots.json` holds the bot tokens. Never open it with Read or `cat`.
 
@@ -23,7 +23,7 @@ Always check the OS first:
 ```bash
 uname -s
 ```
-`Darwin` is macOS.
+`Darwin` is macOS. `MINGW` or `MSYS` at the start is Windows (Git Bash).
 
 ## Actions
 
@@ -37,6 +37,11 @@ launchctl load ~/Library/LaunchAgents/com.claude.discord-sentinel.plist
 **Linux:**
 ```bash
 systemctl --user start claude-discord-sentinel
+```
+
+**Windows** (keep the redirections: without them the command does not return):
+```bash
+cmd.exe //c "$(cygpath -w "$APPDATA/Microsoft/Windows/Start Menu/Programs/Startup/discord-sentinel.cmd")" </dev/null >/dev/null 2>&1
 ```
 
 Confirm it started by checking status.
@@ -53,6 +58,11 @@ launchctl unload ~/Library/LaunchAgents/com.claude.discord-sentinel.plist
 systemctl --user stop claude-discord-sentinel
 ```
 
+**Windows** (bot sessions keep running; the daemon starts again at the next sign-in):
+```bash
+bun ~/.claude/discord-sentinel/winhost.ts service-stop
+```
+
 ### status
 
 1. Check the service.
@@ -65,6 +75,11 @@ launchctl list com.claude.discord-sentinel 2>/dev/null || echo "Sentinel: not lo
 **Linux:**
 ```bash
 systemctl --user status claude-discord-sentinel --no-pager
+```
+
+**Windows** (running only if both the service and the daemon show a number):
+```bash
+bun ~/.claude/discord-sentinel/winhost.ts service-status
 ```
 
 2. Read the daemon and bot state. Run exactly this, with no wrapper, pipe or extra command:
@@ -82,9 +97,9 @@ When `source` is `fallback`, `daemon` is null: the daemon's status is missing or
 
 ### logs
 
-Both services write to files in `~/.claude/discord-sentinel/logs/`. The daemon writes one log per UTC day, `sentinel-YYYY-MM-DD.log`; a quiet day may have none, so read the newest one. Keep the `sed` filter: it masks bot tokens that may appear in logs. Never show log lines without it.
+Every service writes to files in `~/.claude/discord-sentinel/logs/`. The daemon writes one log per UTC day, `sentinel-YYYY-MM-DD.log`; a quiet day may have none, so read the newest one. Keep the `sed` filter: it masks bot tokens that may appear in logs. Never show log lines without it.
 
-**macOS and Linux:**
+**On every system:**
 ```bash
 L=~/.claude/discord-sentinel/logs
 MASK='s/[A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,}/[redacted token]/g'

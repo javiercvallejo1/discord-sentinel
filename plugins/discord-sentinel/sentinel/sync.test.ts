@@ -102,9 +102,9 @@ describe('parseRuntimeManifest', () => {
 
   test('reads the contract entries', () => {
     const files = parseRuntimeManifest(contract)
-    expect(files).toHaveLength(11)
+    expect(files).toHaveLength(12)
     expect(files).toEqual(DEFAULT_RUNTIME_FILES)
-    expect(files.map(f => f.mode)).toEqual([0o644, 0o644, 0o644, 0o644, 0o755, 0o755, 0o755, 0o755, 0o755, 0o755, 0o755])
+    expect(files.map(f => f.mode)).toEqual([0o644, 0o644, 0o644, 0o644, 0o644, 0o755, 0o755, 0o755, 0o755, 0o755, 0o755, 0o755])
     expect(files.at(-1)).toEqual({ src: 'scripts/note.sh', dst: 'note', mode: 0o755 })
   })
 

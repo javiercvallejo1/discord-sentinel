@@ -336,7 +336,7 @@ describe('resolveClaudeBin', () => {
 
   test('falls back to an installed claude', () => {
     delete process.env.SENTINEL_CLAUDE_BIN
-    expect(resolveClaudeBin()).toEndWith('claude')
+    expect(resolveClaudeBin()).toMatch(process.platform === 'win32' ? /claude\.exe$/ : /claude$/)
     expect(resolveClaudeBin()).not.toContain('/tmp/')
   })
 })

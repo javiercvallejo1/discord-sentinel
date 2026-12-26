@@ -2,9 +2,22 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.6.0-beta.1] - 2026-12-23
+## [2.7.0-beta.1] - 2026-12-25
 
-A beta, for a test bot. Updating needs nothing in `bots.json`. The new commands also reach a running session, if it was started by 2.3.0 or later.
+Updating needs nothing in `bots.json`. Nothing changes on macOS and Linux.
+
+### Added
+
+- **Windows without WSL2.** The daemon and the bots run natively, under Git Bash. Each session has a window of its own, where you can watch and type; `screen` is not needed. The service starts from the Startup folder when you sign in, and restarting it leaves the sessions alone. It needs Bun 1.5 or later.
+- `/install`, `/update`, `/sentinel` and `/doctor` cover Windows. See [Windows](docs/setup.md#windows).
+
+### Fixed
+
+- `note` works with a native Windows `jq`, which cannot open `/dev/stdin`. Until now every note failed there with "could not read the text".
+
+## [2.6.0] - 2026-12-24
+
+Updating from 2.5 needs nothing in `bots.json`: `/update`. The new commands also reach a running session, if it was started by 2.3.0 or later.
 
 ### Added
 

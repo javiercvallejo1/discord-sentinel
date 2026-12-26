@@ -5,7 +5,7 @@ description: Update the sentinel daemon to match the latest plugin version
 
 # Update Discord Sentinel
 
-Refresh the plugin, let the daemon at `~/.claude/discord-sentinel/` update itself from it, then check the result. Works on macOS (launchd) and Linux (systemd). `bots.json`, personalities, locks and logs are preserved.
+Refresh the plugin, let the daemon at `~/.claude/discord-sentinel/` update itself from it, then check the result. Works on macOS (launchd), Linux (systemd) and Windows (Startup folder). `bots.json`, personalities, locks and logs are preserved.
 
 ## Step 1: Refresh the plugin
 

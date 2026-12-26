@@ -5,7 +5,8 @@
 # Usage: install-daemon.sh <plugin-root>
 #
 # Copies sentinel files to ~/.claude/discord-sentinel/, installs dependencies,
-# and sets up the appropriate service manager (launchd on macOS, systemd on Linux).
+# and sets up the appropriate service manager (launchd on macOS, systemd on Linux,
+# a Startup folder entry on Windows under Git Bash).
 
 set -euo pipefail
 
@@ -19,6 +20,10 @@ OS="$(uname -s)"
 resolve_path() {
   local path="$1" out="" part
   local -a parts
+  # Git Bash on Windows: C:\x or C:/x is absolute too.
+  case "$path" in
+    [A-Za-z]:[\\/]*) path="$(cygpath -u "$path")" ;;
+  esac
   case "$path" in
     /*) ;;
     *) path="${PWD}/${path}" ;;
@@ -74,10 +79,22 @@ if ! command -v jq &>/dev/null; then
   exit 1
 fi
 
+# Windows has no screen: winhost.ts stands in for it, and needs a bun that can
+# run a pseudo console.
+case "${OS}" in
+  MINGW* | MSYS* | CYGWIN*)
+    if ! bun -e 'Bun.spawn(["cmd.exe","/c","exit"],{terminal:{cols:20,rows:5}})' &>/dev/null; then
+      echo "Error: this bun cannot run a terminal on Windows. Upgrade it: winget upgrade Oven-sh.Bun (1.5 or later)"
+      exit 1
+    fi
+    ;;
+  *)
 if ! command -v screen &>/dev/null; then
   echo "Error: screen is required. Install it via your package manager (brew install screen / apt install screen / dnf install screen)"
   exit 1
 fi
+    ;;
+esac
 
 if [ "${SENTINEL_SKIP_SERVICE:-}" != "1" ] && ! command -v claude &>/dev/null; then
   echo "Error: claude CLI is required. Install Claude Code from https://claude.ai/code"
@@ -305,8 +322,50 @@ SERVICE
     echo "         or: ${SENTINEL_DIR}/logs/"
     ;;
 
+  MINGW* | MSYS* | CYGWIN*)
+    # Windows — a supervisor (winhost.ts service) started from the Startup folder.
+    # It restarts the daemon as systemd would, and leaves the sessions alone.
+    win() { cygpath -w "$1"; }
+    BUN_WIN="$(win "$BUN_PATH")"
+    HOST_WIN="$(win "${SENTINEL_DIR}/winhost.ts")"
+    STARTUP_DIR="$(cygpath -u "${APPDATA}")/Microsoft/Windows/Start Menu/Programs/Startup"
+    STARTUP_FILE="${STARTUP_DIR}/discord-sentinel.cmd"
+
+    # `screen` for the scripts (remove-bot, uninstall, doctor).
+    mkdir -p "${HOME}/.local/bin"
+    cat > "${HOME}/.local/bin/screen" <<SHIM
+#!/bin/bash
+# discord-sentinel: screen for Windows (winhost.ts)
+exec "${BUN_PATH}" "\${SENTINEL_DIR:-${SENTINEL_DIR}}/winhost.ts" screen "\$@"
+SHIM
+    chmod 755 "${HOME}/.local/bin/screen"
+
+    if "$BUN_PATH" "${SENTINEL_DIR}/winhost.ts" service-status &>/dev/null; then
+      echo "Stopping existing sentinel service..."
+      "$BUN_PATH" "${SENTINEL_DIR}/winhost.ts" service-stop || true
+    fi
+
+    mkdir -p "${STARTUP_DIR}"
+    printf '@echo off\r\nstart "" conhost.exe --headless "%s" "%s" service\r\n' "$BUN_WIN" "$HOST_WIN" > "${STARTUP_FILE}"
+    # Not inheriting this script's output: the service would hold it open, and
+    # whatever reads it (Claude Code's shell) would wait for it forever.
+    cmd.exe //c "$(win "${STARTUP_FILE}")" </dev/null >/dev/null 2>&1
+    sleep 3
+
+    echo ""
+    if "$BUN_PATH" "${SENTINEL_DIR}/winhost.ts" service-status; then
+      echo "Sentinel daemon installed and running (Windows)."
+    else
+      echo "WARNING: the service did not start. Look at ${SENTINEL_DIR}/logs/ and run: ${STARTUP_FILE}"
+    fi
+    echo "  Daemon: ${SENTINEL_DIR}/sentinel.ts"
+    echo "  Service: ${STARTUP_FILE} (starts at logon)"
+    echo "  Status: bun ${SENTINEL_DIR}/winhost.ts service-status"
+    echo "  Logs: ${SENTINEL_DIR}/logs/"
+    ;;
+
   *)
-    echo "Error: unsupported OS '${OS}'. This plugin supports macOS and Linux."
+    echo "Error: unsupported OS '${OS}'. This plugin supports macOS, Linux and Windows (Git Bash)."
     exit 1
     ;;
 esac

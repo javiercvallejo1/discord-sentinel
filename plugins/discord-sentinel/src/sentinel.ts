@@ -169,6 +169,7 @@ export {
   type GoalFacts,
   goalFacts,
 } from './claude/transcript.ts'
+import { markAlive } from './winscreen.ts'
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { gatherTick } from './monitor-inputs.ts'
@@ -206,6 +207,7 @@ if (import.meta.main) {
   createSentinelDirs()
   restrictLogPermissions()
   log('Discord Sentinel starting...')
+  await markAlive()  // Windows: how the service knows this process is the daemon
   try { chmodSync(SENTINEL_DIR, 0o700) } catch {}  // tokens live here: bots.json and the spawn wrappers
   pruneOldLogs()
   setInterval(pruneOldLogs, DAY_MS)

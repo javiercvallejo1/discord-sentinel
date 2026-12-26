@@ -13,7 +13,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { readNotes } from '../sentinel/sentinel.ts'
-import { outer, mode, useSentinelDir } from './test-helpers.ts'
+import { outer, mode, standIn, useSentinelDir } from './test-helpers.ts'
 
 useSentinelDir()
 
@@ -109,6 +109,18 @@ describe('note.sh', () => {
     const r = note([NOTE_BOT, 'now', '-'], { stdin: ' \n\t a\r\nb\rc d e\u0001\u0000\u007f\u001bf\tg "$HOME" `x` \\ \n\n' })
     expect(r.code).toBe(0)
     expect(only().text).toBe('a\nb\nc\nd\ne' + 'f\tg "$HOME" `x` \\')
+  })
+
+  test('the text does not need a jq that can open /dev/stdin, as on Windows', () => {
+    const bin = join(outer, 'windows-jq')
+    const tmp = join(outer, 'note-tmp')
+    for (const folder of [bin, tmp]) mkdirSync(folder, { recursive: true })
+    standIn(join(bin, 'jq'), '#!/bin/bash\nfor a in "$@"; do [ "$a" != /dev/stdin ] || exit 2; done\nPATH="${PATH#*:}" exec jq "$@"\n')
+    const env = { PATH: `${bin}:${process.env.PATH}`, TMPDIR: tmp }
+    expect(note([NOTE_BOT, 'now', 'from', 'arguments'], { env }).code).toBe(0)
+    expect(note([NOTE_BOT, 'now', '-'], { stdin: 'from input', env }).code).toBe(0)
+    expect(stored().map(n => n.text).sort()).toEqual(['from arguments', 'from input'])
+    expect(readdirSync(tmp)).toEqual([])
   })
 
   test('2000 code points are accepted, counted after cleaning', () => {

@@ -14,7 +14,7 @@ A small background daemon keeps your bots online. When you DM a sleeping bot, it
 
 ## Quickstart
 
-You need macOS or Linux with systemd (on Windows, use WSL2), the Claude Code CLI logged in with a claude.ai or Console account, [Bun](https://bun.sh), `jq`, `screen` and `curl`.
+You need macOS, Linux with systemd, or [Windows with Git Bash](docs/setup.md#windows), the Claude Code CLI logged in with a claude.ai or Console account, [Bun](https://bun.sh), `jq`, `curl` and, except on Windows, `screen`.
 
 **1. Create a Discord bot** in the [Developer Portal](https://discord.com/developers/applications), one application per bot.
 

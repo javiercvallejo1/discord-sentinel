@@ -46,6 +46,7 @@ export interface RuntimeFile {
 /** For a source without sentinel/runtime-files.txt. */
 export const DEFAULT_RUNTIME_FILES: RuntimeFile[] = [
   { src: 'sentinel/sentinel.ts',        dst: 'sentinel.ts',        mode: 0o644 },
+  { src: 'sentinel/winhost.ts',        dst: 'winhost.ts',        mode: 0o644 },
   { src: 'sentinel/runtime-files.txt',  dst: 'runtime-files.txt',  mode: 0o644 },
   { src: 'package.json',                dst: 'package.json',       mode: 0o644 },
   { src: 'bun.lock',                    dst: 'bun.lock',           mode: 0o644 },

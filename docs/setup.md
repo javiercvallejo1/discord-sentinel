@@ -2,7 +2,7 @@
 
 ## 1. Prerequisites
 
-- macOS, or Linux with systemd user services (Ubuntu, Debian, Fedora, Arch, etc.). On Windows, use [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) and follow the Linux instructions inside it.
+- macOS, or Linux with systemd user services (Ubuntu, Debian, Fedora, Arch, etc.). On Windows, see [below](#windows).
 - [Claude Code](https://claude.ai/code) CLI, logged in with a claude.ai or Console account. Bots receive messages through Claude Code channels, which are a research preview and need that login.
 - [Bun](https://bun.sh): `curl -fsSL https://bun.sh/install | bash`
 - `jq`, `screen` and `curl`:
@@ -13,6 +13,20 @@
 | Ubuntu / Debian | `sudo apt install jq screen curl` |
 | Fedora / RHEL | `sudo dnf install jq screen curl` |
 | Arch | `sudo pacman -S jq screen curl` |
+
+### Windows
+
+Native Windows needs [Git for Windows](https://git-scm.com) (Git Bash), Bun 1.5 or later and `jq`. `screen` is not needed.
+
+```powershell
+winget install Git.Git Oven-sh.Bun jqlang.jq
+```
+
+Open a new terminal afterwards, so that Claude Code finds them. Then follow the steps below as on any other system; the commands are for Git Bash.
+
+- Each awake bot has a console window. You can watch and type there; closing the window ends the session. While you type, and for a minute after, the sentinel types nothing there.
+- The service starts when you sign in to Windows, not when the computer starts. It has no window. `/sentinel` starts, stops and shows it.
+- Or use [WSL2](https://learn.microsoft.com/en-us/windows/wsl/install) and follow the Linux instructions inside it. Register each bot in only one of the two.
 
 ## 2. Create a Discord bot
 

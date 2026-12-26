@@ -1,7 +1,7 @@
 // Typing the note line into a running Claude Code session.
 
 import { readFileSync } from 'fs'
-import { execFileSync, spawnSync } from 'child_process'
+import { spawnSync } from 'child_process'
 import { join } from 'path'
 import {
   stripAnsi,
@@ -12,6 +12,8 @@ import {
   dialogUnderTyping,
 } from '../claude/prompts.ts'
 import { runDirFor } from '../paths.ts'
+import { screenExec } from '../screen.ts'
+import { isWindows } from '../winscreen.ts'
 
 // ── Typing into a session ──────────────────────────────────────────────────────
 // Text that starts with "/" or "!" runs, so what is typed is chosen here:
@@ -70,7 +72,9 @@ export function literalForScreen(text: string, version: string): string {
   return /version 4\.0?0\./.test(version) ? text : text.replace(/[\\^$]/g, '\\$&')
 }
 
-const screenVersion = () => String(spawnSync('screen', ['--version'], { encoding: 'utf8', timeout: 5000 }).stdout ?? '')
+const screenVersion = () => isWindows
+  ? screenExec(['--version'])
+  : String(spawnSync('screen', ['--version'], { encoding: 'utf8', timeout: 5000 }).stdout ?? '')
 
 // A rule of the prompt box. hardcopy writes the low byte of "─", a NUL, and a
 // screen that is not in UTF-8 mode the character itself. The upper one has the
@@ -145,7 +149,7 @@ export interface TypeIO {
 const screenTypeIO: TypeIO = {
   list: () => {
     try {
-      return execFileSync('screen', ['-ls'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
+      return screenExec(['-ls'], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] })
     } catch (err: any) {
       return err.code || err.signal ? '' : err.stdout?.toString() ?? ''  // As in listScreenIds
     }
@@ -155,7 +159,7 @@ const screenTypeIO: TypeIO = {
   stuff: (screenId, text) => {
     const version = /[\\^$]/.test(text) ? screenVersion() : ''
     for (const part of stuffChunks(text)) {
-      execFileSync('screen', ['-S', screenId, '-p', '0', '-X', 'stuff', literalForScreen(part, version)], { timeout: 5000, stdio: 'ignore' })
+      screenExec(['-S', screenId, '-p', '0', '-X', 'stuff', literalForScreen(part, version)], { timeout: 5000, stdio: 'ignore' })
     }
   },
   settle: (ms = TYPE_SETTLE_MS) => pause(ms),

@@ -3786,13 +3786,35 @@ var RUN_DIR = join(SENTINEL_DIR, "run");
 // src/winscreen.ts
 import { spawn, execFileSync } from "child_process";
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { createServer } from "net";
 import { join as join2 } from "path";
 var isWindows = process.platform === "win32";
 var ATTACHED_MS = 60000;
 var screensDirFor = (sentinelDir) => join2(sentinelDir, "locks", "screens");
 var seq = 0;
 var uniqueName = () => `${Date.now().toString().padStart(15, "0")}-${process.pid}-${String(seq++).padStart(6, "0")}`;
+var PIPES = "\\\\.\\pipe\\";
+var pipeName = (pid) => `discord-sentinel-${pid}`;
+function markAlive() {
+  if (!isWindows)
+    return Promise.resolve();
+  return new Promise((resolve2, reject) => {
+    const server = createServer((socket) => socket.destroy());
+    server.once("error", reject);
+    server.listen(PIPES + pipeName(process.pid), () => {
+      server.unref();
+      resolve2();
+    });
+  });
+}
 function alive(pid) {
+  if (isWindows) {
+    try {
+      return readdirSync(PIPES).includes(pipeName(pid));
+    } catch {
+      return false;
+    }
+  }
   try {
     process.kill(pid, 0);
     return true;
@@ -3932,6 +3954,7 @@ async function host(screensDir, name, specPath) {
   const id = `${process.pid}.${name}`;
   const dir = join3(screensDir, id);
   const inbox = join3(dir, "in");
+  await markAlive();
   mkdirSync2(inbox, { recursive: true });
   process.stdout.write(`\x1B]0;${name}\x07`);
   const fail = async (message) => {
@@ -4032,10 +4055,7 @@ var RESTART_MS = 5000;
 function readPidFile(path) {
   try {
     const pid = Number(readFileSync(path, "utf8").trim());
-    if (!(pid > 0))
-      return null;
-    process.kill(pid, 0);
-    return pid;
+    return pid > 0 && alive(pid) ? pid : null;
   } catch {
     return null;
   }
@@ -4049,6 +4069,7 @@ async function service(sentinelDir) {
   const daemonPid = join3(locks, "daemon.pid");
   if (readPidFile(servicePid))
     return 0;
+  await markAlive();
   writeFileSync2(servicePid, `${process.pid}
 `);
   const { openSync } = await import("fs");

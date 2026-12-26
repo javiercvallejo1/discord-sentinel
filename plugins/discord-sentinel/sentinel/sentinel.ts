@@ -801,13 +801,35 @@ import { dirname, join as join9 } from "path";
 // src/winscreen.ts
 import { spawn, execFileSync } from "child_process";
 import { existsSync as existsSync3, mkdirSync as mkdirSync3, readdirSync as readdirSync3, renameSync as renameSync4, rmSync as rmSync5, statSync as statSync3, writeFileSync as writeFileSync4 } from "fs";
+import { createServer } from "net";
 import { join as join8 } from "path";
 var isWindows = process.platform === "win32";
 var ATTACHED_MS = 60000;
 var screensDirFor = (sentinelDir) => join8(sentinelDir, "locks", "screens");
 var seq = 0;
 var uniqueName = () => `${Date.now().toString().padStart(15, "0")}-${process.pid}-${String(seq++).padStart(6, "0")}`;
+var PIPES = "\\\\.\\pipe\\";
+var pipeName = (pid) => `discord-sentinel-${pid}`;
+function markAlive() {
+  if (!isWindows)
+    return Promise.resolve();
+  return new Promise((resolve4, reject) => {
+    const server = createServer((socket) => socket.destroy());
+    server.once("error", reject);
+    server.listen(PIPES + pipeName(process.pid), () => {
+      server.unref();
+      resolve4();
+    });
+  });
+}
 function alive(pid) {
+  if (isWindows) {
+    try {
+      return readdirSync3(PIPES).includes(pipeName(pid));
+    } catch {
+      return false;
+    }
+  }
   try {
     process.kill(pid, 0);
     return true;
@@ -4314,7 +4336,6 @@ function selfCheckDaemon(cwd, file) {
     execFile(process.execPath, [file, "--selfcheck"], { cwd, timeout: SELFCHECK_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
   });
 }
-
 // src/sentinel.ts
 async function shutdown() {
   log("Shutting down...");
@@ -4336,6 +4357,7 @@ if (import.meta.main) {
   createSentinelDirs();
   restrictLogPermissions();
   log("Discord Sentinel starting...");
+  await markAlive();
   try {
     chmodSync7(SENTINEL_DIR, 448);
   } catch {}

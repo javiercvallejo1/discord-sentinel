@@ -12,7 +12,7 @@ import { Terminal } from '@xterm/headless'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { resolveSentinelDir } from './paths.ts'
-import { runScreen, screensDirFor } from './winscreen.ts'
+import { alive, markAlive, runScreen, screensDirFor } from './winscreen.ts'
 
 export interface SpawnSpec {
   argv: string[]
@@ -36,6 +36,7 @@ async function host(screensDir: string, name: string, specPath: string): Promise
   const id = `${process.pid}.${name}`
   const dir = join(screensDir, id)
   const inbox = join(dir, 'in')
+  await markAlive()  // First: a folder without a live host is removed
   mkdirSync(inbox, { recursive: true })
   process.stdout.write(`\x1b]0;${name}\x07`)
 
@@ -123,9 +124,7 @@ const RESTART_MS = 5000
 function readPidFile(path: string): number | null {
   try {
     const pid = Number(readFileSync(path, 'utf8').trim())
-    if (!(pid > 0)) return null
-    process.kill(pid, 0)
-    return pid
+    return pid > 0 && alive(pid) ? pid : null
   } catch {
     return null
   }
@@ -139,6 +138,7 @@ async function service(sentinelDir: string): Promise<number> {
   const servicePid = join(locks, 'service.pid')
   const daemonPid = join(locks, 'daemon.pid')
   if (readPidFile(servicePid)) return 0  // Already running
+  await markAlive()
   writeFileSync(servicePid, `${process.pid}\n`)
   const { openSync } = await import('fs')
   for (;;) {

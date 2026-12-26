@@ -8,6 +8,7 @@
 
 import { spawn, execFileSync } from 'child_process'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
+import { createServer } from 'net'
 import { join } from 'path'
 
 export const isWindows = process.platform === 'win32'
@@ -20,7 +21,31 @@ export const screensDirFor = (sentinelDir: string) => join(sentinelDir, 'locks',
 let seq = 0
 const uniqueName = () => `${Date.now().toString().padStart(15, '0')}-${process.pid}-${String(seq++).padStart(6, '0')}`
 
-function alive(pid: number): boolean {
+// Windows gives a dead process's id to a new one, and a pid file outlives a restart
+// of the computer. So a host, the service and the daemon each hold a named pipe with
+// their pid in its name, which Windows removes when they end, however they end.
+const PIPES = '\\\\.\\pipe\\'
+const pipeName = (pid: number) => `discord-sentinel-${pid}`
+
+/** Hold this process's pipe. Await it before writing the pid where others read it. */
+export function markAlive(): Promise<void> {
+  if (!isWindows) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const server = createServer(socket => socket.destroy())
+    server.once('error', reject)
+    server.listen(PIPES + pipeName(process.pid), () => {
+      server.unref()
+      resolve()
+    })
+  })
+}
+
+/** Whether `pid` is a running process of the sentinel, not another one with its number. */
+export function alive(pid: number): boolean {
+  if (isWindows) {
+    // Listed, not opened: opening a pipe connects to it.
+    try { return readdirSync(PIPES).includes(pipeName(pid)) } catch { return false }
+  }
   try {
     process.kill(pid, 0)
     return true

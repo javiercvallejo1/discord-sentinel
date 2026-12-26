@@ -1,13 +1,16 @@
 // The Windows stand-in for screen: its listing, and a real host on Windows.
-import { afterAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { matchScreenSessions } from '../src/screen.ts'
-import { listing, runScreen, sessionIds } from '../src/winscreen.ts'
+import { listing, markAlive, runScreen, sessionIds } from '../src/winscreen.ts'
 
 const root = mkdtempSync(join(tmpdir(), 'winscreen-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+// The listing tests pass this process off as a host.
+beforeAll(markAlive)
 
 describe('listing', () => {
   test('reads like screen -ls with no session', () => {
@@ -95,6 +98,42 @@ describe.if(onWindows)('a host on Windows', () => {
     return check()
   }
   const idNow = () => sessionIds(dir).map(s => s.id).find(id => id.endsWith(`.${name}`))
+
+  // After a restart of the computer, the number of a host or service that is gone
+  // may belong to any other program.
+  const reused = () => Bun.spawn(['cmd.exe', '/q', '/k'], { stdin: 'pipe', stdout: 'ignore' } as any)
+
+  test("another program with a dead host's pid is not a session, and quit leaves it alone", () => {
+    const other = reused()
+    try {
+      const folder = join(dir, `${other.pid}.${name}`)
+      mkdirSync(join(folder, 'in'), { recursive: true })
+      runScreen(dir, host, ['-S', `${other.pid}.${name}`, '-X', 'quit'])
+      Bun.sleepSync(500)
+      expect(() => process.kill(other.pid, 0)).not.toThrow()
+      mkdirSync(join(folder, 'in'), { recursive: true })
+      expect(idNow()).toBeUndefined()
+      expect(existsSync(folder)).toBe(false)
+    } finally {
+      ;(other as any).kill()
+    }
+  })
+
+  test("another program with the service's old pid does not pass for it, and stopping leaves it alone", () => {
+    const other = reused()
+    try {
+      const home = join(root, 'service')
+      const run = (mode: string) => Bun.spawnSync([process.execPath, host, mode], { env: { ...process.env, SENTINEL_DIR: home } } as any)
+      mkdirSync(join(home, 'locks'), { recursive: true })
+      for (const f of ['service.pid', 'daemon.pid']) writeFileSync(join(home, 'locks', f), `${other.pid}\n`)
+      expect(run('service-status').exitCode).toBe(1)
+      run('service-stop')
+      Bun.sleepSync(500)
+      expect(() => process.kill(other.pid, 0)).not.toThrow()
+    } finally {
+      ;(other as any).kill()
+    }
+  })
 
   test('starts, is typed into, shows its screen and quits', async () => {
     process.env.SENTINEL_HOST_HIDDEN = '1'

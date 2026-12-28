@@ -80,12 +80,11 @@ export function wakeFromPayload(data: any): WakeMessage {
 }
 
 /** What handling a DM does beyond files and processes. Tests replace it. */
-export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegistered'> {
+export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegistered' | 'take'> {
   reply: (data: any, text: string) => Promise<void>
   disconnect: (botName: string, state: BotState) => Promise<void>
   spawn: typeof spawnSession
   claudeDir?: string  // Where the saved conversations are (tests)
-  take?: TakeDeps  // What /take looks at (tests)
 }
 
 /** A bot a restart would cost a DM: its session is starting, or has not answered, or an answer to a command is owed. */
@@ -93,7 +92,7 @@ export function wakingBot(states: Map<string, BotState>): string | undefined {
   for (const [name, s] of states) {
     // A typed note: a restart now would type it again.
     const delivering = s.typedNote || (s.noteReceiptAt !== undefined && Date.now() - s.noteReceiptAt < WAKE_PENDING_MS)
-    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand || s.typed || s.clearing || delivering) return name
+    if (s.status === 'spawning' || s.pendingWake || s.pendingCommand || s.pendingTake || s.typed || s.clearing || delivering) return name
   }
   return undefined
 }

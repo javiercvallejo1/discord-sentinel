@@ -9,7 +9,7 @@ A beta, for a test bot. Updating needs nothing in `bots.json`.
 ### Added
 
 - **`/sessions`** lists your own Claude Code sessions that are open on the computer: name, folder, state, how long, and the last thing each said. The numbers it gives are what `/take` uses.
-- **`/take <number>`** puts a bot on a copy of one of those sessions, in its folder, with permissions never looser than that session's. Your next message carries on with it and the session at your desk stays as it is; `/take <number> <text>` hands over the text at once and `/take last` goes back to the copy the bot left. **`/back`** returns the bot to its own conversation and says how to open the copy at your desk. `/new`, `/continue` and `/project <name>` return first.
+- **`/take <number>`** puts a bot on a copy of one of those sessions, in its folder, with permissions never looser than that session's. Your next message carries on with it and the session at your desk stays as it is; `/take <number> <text>` hands over the text at once and `/take last` goes back to the copy the bot left. **`/back`** returns the bot to its own conversation and says how to open the copy at your desk. `/new`, `/continue` and `/project <name>` return first. To a bot at work, `/take` and `/back` wait for its turn to end (10 minutes at most).
 - Text from other sessions that a bot sends to Discord never pings anyone: replies no longer resolve mentions.
 
 ## [2.6.0] - 2026-12-24

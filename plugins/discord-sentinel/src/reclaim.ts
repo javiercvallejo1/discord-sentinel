@@ -5,16 +5,19 @@ import { join } from 'path'
 import { REJECTED_PIN } from './claude/conversation.ts'
 import { spawnSession } from './claude/launch.ts'
 import { discardWakeFile } from './claude/wake-text.ts'
-import { takeCommandRequest, changesText, answerCommand, handleCommandRequest } from './commands.ts'
+import { takeCommandRequest, changesText, answerCommand, handleCommandRequest, answerLater } from './commands.ts'
+import { carryOutTake, defaultTakeDeps } from './take.ts'
 import { notifyOwner } from './discord-api.ts'
 import { log } from './log.ts'
+import { refreshIdlePresence } from './presence.ts'
+import { publishStatus } from './status-file.ts'
 import { renderMessage } from './messages.ts'
 import type { MonitorIO } from './monitor.ts'
 import { notifyBot } from './notify.ts'
 import { runDirFor, ensurePrivateDir, RUN_DIR, writePrivateFile } from './paths.ts'
 import { settleProject } from './projects.ts'
 import { honourRequests, announceHonoured } from './requests.ts'
-import { type BotState, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
+import { type BotState, bots, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
 import { FATAL_FAILURES } from './tick.ts'
 import { dropTyped } from './typed-command.ts'
 import { consumeTakeLost, noteTakeLost, readTaken, returnOnDisk, settleTake, takenDisplayName } from './taken.ts'
@@ -55,6 +58,7 @@ export async function reclaimBot(
   // A /compact or /goal still on its way, before the requests below replace the pin it is confirmed by.
   if (io.isRegistered(botName, state)) dropTyped(botName, state, io)
   const owed = state.pendingCommand
+  const owedTake = state.pendingTake
   // A take a crash left half done is finished before the bot's files are read by anything else.
   const settledTake = settleTake(botName)
   if (settledTake.repaired && 'was' in settledTake) noteTakeLost(botName, settledTake.was)
@@ -83,6 +87,13 @@ export async function reclaimBot(
     const moved = honoured.reset || honoured.continued?.ok || honoured.switched?.ok || settled.removed
     const vars = { label: state.config.label, changes: changesText(owed.saved), where: moved ? '' : ' in the same conversation' }
     answerCommand(botName, state, io, owed, renderMessage('setting_applied', vars))
+  }
+  if (owedTake) {
+    answerLater(botName, state, io, owedTake.ref, carryOutTake(botName, state, owedTake, io.take ?? defaultTakeDeps(() => bots)).then(out => {
+      publishStatus()
+      refreshIdlePresence(botName, state)
+      return out.text
+    }))
   }
   if (unread) handleCommandRequest(botName, state, io, unread, false)
 

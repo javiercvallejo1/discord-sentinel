@@ -9,7 +9,7 @@ import {
   nextConversationText,
 } from './claude/conversation.ts'
 import { log } from './log.ts'
-import { agoText } from './messages.ts'
+import { agoText, renderMessage } from './messages.ts'
 import type { MonitorIO } from './monitor.ts'
 import { notifyBot } from './notify.ts'
 import { runDirFor, mtimeOf, SENTINEL_DIR } from './paths.ts'
@@ -27,7 +27,7 @@ import {
   SWITCH_FAILED_REASONS,
 } from './projects.ts'
 import type { BotConfig, BotState } from './state.ts'
-import { readTaken, returnOnDisk } from './taken.ts'
+import { readTaken, returnOnDisk, takenDisplayName } from './taken.ts'
 
 /**
  * Carry out a `new` request: reset the conversation and remove the request,
@@ -126,6 +126,7 @@ export interface Honoured {
   reset?: boolean  // true: the conversation was reset; false: it could not be
   continued?: ContinueResult
   removed?: string  // A project no longer configured, left before continuing
+  left?: { name: string; copy: boolean }  // The bot was on a take, and left it first: the take's display name, and whether a copy was used
 }
 
 /**
@@ -149,7 +150,10 @@ export function honourRequests(
   // On a take, what these ask for is about the bot's own conversation: it comes back first.
   const wantsNew = !!ended.forNew || newRequestExists(botName)
   const asking = !!asked || wantsNew || !!ended.forContinue || continueRequestExists(botName)
-  if (asking && readTaken(botName) && !returnOnDisk(botName).ok) {
+  const onTake = asking ? readTaken(botName) : null
+  const returned = onTake ? returnOnDisk(botName) : null
+  if (onTake && returned?.ok) out.left = { name: takenDisplayName(onTake.name), copy: !!returned.copy }
+  if (onTake && !returned?.ok) {
     // The take stays: nothing below may touch the pin of a taken conversation.
     clearSwitchRequests(botName)
     rmSync(join(runDirFor(botName), 'new'), { force: true })
@@ -188,7 +192,8 @@ export function continueNotice(r: ContinueResult): [string, Record<string, strin
 
 /** Tells the owner what honourRequests did. One message for a switch that also reset. */
 export function announceHonoured(botName: string, state: BotState, honoured: Honoured, io: Pick<MonitorIO, 'notify'>) {
-  const { switched, reset, continued, removed } = honoured
+  const { switched, reset, continued, removed, left } = honoured
+  if (left) notifyBot(botName, state, 'take_left', io, { urgent: true, vars: { name: left.name, last: left.copy ? renderMessage('take_left_last', {}) : '' } })
   const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
   for (const name of honoured.unknown ?? []) {
     notifyBot(botName, state, 'project_unknown', io, { urgent: true, vars: { name: cleanProjectText(name), names } })

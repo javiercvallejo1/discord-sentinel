@@ -14,13 +14,15 @@ import type { MonitorIO } from './monitor.ts'
 import { readNotes, noteDueText, clearNotes, notesList } from './notes.ts'
 import { runDirFor } from './paths.ts'
 import { resolveProject, cleanProjectText } from './projects.ts'
-import type { BotConfig, BotState } from './state.ts'
+import { type BotConfig, type BotState, bots } from './state.ts'
 import { publishStatus } from './status-file.ts'
+import { refreshIdlePresence } from './presence.ts'
 import { goalHolds, type TickInput, IDLE_TRANSCRIPT_SLACK_MS, SETTINGS_IDLE_MS } from './tick.ts'
 import { type TypedRequest, typedRequest, requestTyped, asleepAnswer, goalReport, goalStatusLine } from './typed-command.ts'
 import { updateAnswer } from './update.ts'
 import { usageAnswer } from './usage.ts'
 import type { WakeIO } from './wake.ts'
+import { type PendingTake, type TakeRequest, carryOutTake, defaultTakeDeps, parseTake, refuseTakeNow } from './take.ts'
 
 // ── Owner commands ────────────────────────────────────────────────────────────
 // Answered by the daemon, whether the bot is asleep or awake. bot-hook.sh keeps
@@ -139,17 +141,36 @@ export function answerCommand(botName: string, state: BotState, io: Pick<Monitor
 }
 
 /** An answer that takes a moment. It must not hold up the monitor. */
-function answerLater(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, to: CommandRef, text: Promise<string>) {
+export function answerLater(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, to: CommandRef, text: Promise<string>) {
   text.then(t => answerCommand(botName, state, io, to, t), err => {
     log(`[${botName}] A command failed: ${err.message}`)
     answerCommand(botName, state, io, to, renderMessage('command_failed', { label: state.config.label }))
   })
 }
 
+/** The bot is asleep: do the /take or /back, and answer it. */
+export function carryOutTakeCommand(botName: string, state: BotState, io: Pick<MonitorIO, 'notify' | 'take'>, to: CommandRef, request: TakeRequest | 'back') {
+  answerLater(botName, state, io, to, carryOutTake(botName, state, { request }, io.take ?? defaultTakeDeps(() => bots)).then(out => {
+    publishStatus()
+    refreshIdlePresence(botName, state)
+    return out.text
+  }))
+}
+
 /** Run a command a session's hook left. `awake`: that session is still there. */
-export function handleCommandRequest(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, request: CommandRequest, awake: boolean) {
+export function handleCommandRequest(botName: string, state: BotState, io: Pick<MonitorIO, 'notify' | 'take'>, request: CommandRequest, awake: boolean) {
   const command = parseIdleCommand(request.text)
   if (!command || !isOwnerCommand(command.name)) return log(`[${botName}] Dropped command.json: not a command of the sentinel`)
+  if (command.name === 'take' || command.name === 'back') {
+    const asked = command.name === 'back' ? 'back' as const : parseTake(command.rest)
+    if (!awake) return carryOutTakeCommand(botName, state, io, request, asked)
+    const refusal = refuseTakeNow(botName, state, asked, Date.now())
+    if (refusal) return answerCommand(botName, state, io, request, refusal)
+    // A newer one replaces one that has not taken effect.
+    state.pendingTake = { request: asked, ref: request, at: request.at }
+    const words = asked !== 'back' && asked.kind !== 'usage' && asked.text ? renderMessage('take_later_text', {}) : ''
+    return answerCommand(botName, state, io, request, renderMessage('take_later', { label: state.config.label, text: words }))
+  }
   const result = runOwnerCommand(botName, state, command.name, command.rest)
   if ('answer' in result) return answerCommand(botName, state, io, request, result.answer)
   if ('later' in result) return answerLater(botName, state, io, request, result.later)

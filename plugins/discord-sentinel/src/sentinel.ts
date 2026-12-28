@@ -125,7 +125,7 @@ export {
   sessionNumbers,
   forgetSessionList,
 } from './claude/open-sessions.ts'
-export { type TakeRequest, parseTake, takeAsleep, backAsleep, leaveTake } from './take.ts'
+export { type PendingTake, TAKE_WAIT_MS, carryOutTake, refuseTakeNow, type TakeRequest, parseTake, takeAsleep, backAsleep, leaveTake } from './take.ts'
 export {
   type Taken,
   readTaken,
@@ -178,6 +178,7 @@ export { isOwnerDm, type ConnectDeps, connectBot, connectAndMonitor } from './ga
 export { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
 export {
   type CommandRequest,
+  handleCommandRequest,
   type PendingCommand,
   type Activity,
   IDLE_COMMANDS,

@@ -37,6 +37,7 @@ import { type BotConfig, type BotState, bots, poolConfig, resetSessionState } fr
 import { publishStatus } from './status-file.ts'
 import { NOTE_TYPE_BLOCKED_MS, decideTick } from './tick.ts'
 import { noteWakeNow, wakeForNotes } from './wake.ts'
+import { type TakeDeps, TAKE_WAIT_MS } from './take.ts'
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
 const MONITOR_INTERVAL_MS = 3000
@@ -57,6 +58,7 @@ export interface MonitorIO {
   spawn?: typeof spawnSession
   typeLine?: (screenId: string, line: string) => Promise<TypeResult>  // Without it notes wake by restart only
   typeCommand?: (screenId: string, line: string) => Promise<TypeResult>
+  take?: TakeDeps  // What /take looks at (tests)
 }
 
 export const monitorIO: MonitorIO = {
@@ -120,10 +122,12 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     if (request) handleCommandRequest(botName, state, io, request, true)
     else if (awake) state.activity = activityOf(input)
     input.settingsAt = state.pendingCommand?.at
+    input.takeAt = state.pendingTake?.at
     // A compaction must not be cut off, and looks like idleness until it is done.
     if (compacting(state)) {
       input.noteDue = false
       input.settingsAt = undefined
+      input.takeAt = undefined
       input.idleTimeoutMinutes = 0
       input.timeoutHours = 0
     }
@@ -152,6 +156,11 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       if (awake && owed && !kill && settingHasToWait(input, owed.at)) {
         state.pendingCommand = undefined
         answerCommand(botName, state, io, owed, renderMessage('setting_later', { label: state.config.label, changes: changesText(owed.saved) }))
+      }
+      const waiting = state.pendingTake
+      if (awake && waiting && !kill && input.now - waiting.at >= TAKE_WAIT_MS) {
+        state.pendingTake = undefined
+        answerCommand(botName, state, io, waiting.ref, renderMessage('take_expired', { label: state.config.label }))
       }
       const failed = notify?.startsWith('failure_') ? input.failure : undefined
       const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at
@@ -196,7 +205,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || kill === 'settings' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || kill === 'settings' || kill === 'take' || notify) state.pendingWake = undefined
         if (kill === 'new') state.newPending = true
         if (kill === 'continue') state.continuePending = true
         state.screenMisses = 0

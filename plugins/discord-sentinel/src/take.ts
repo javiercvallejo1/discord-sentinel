@@ -13,6 +13,7 @@ import { nextConversationText } from './claude/conversation.ts'
 import { normalizePermissionMode, permissionFromTranscript, stricterMode } from './claude/settings.ts'
 import { isSessionActive } from './locks.ts'
 import { renderMessage } from './messages.ts'
+import { type CommandRef } from './discord-api.ts'
 import { type BotState } from './state.ts'
 import { type Taken, type ReturnResult, readTaken, readLastCopy, takeOnDisk, returnOnDisk, takenDisplayName } from './taken.ts'
 
@@ -27,6 +28,37 @@ export function parseTake(rest: string): TakeRequest {
   if (!match) return { kind: 'usage' }
   const text = (match[3] ?? '').trim()
   return match[1] ? { kind: 'number', n: Number(match[1]), text } : { kind: 'last', text }
+}
+
+export const TAKE_WAIT_MS = 10 * 60_000  // An awake bot gets this long to finish its work before a /take or /back is dropped
+
+/** A /take or /back that waits for an awake bot's work to end. */
+export interface PendingTake {
+  request: TakeRequest | 'back'
+  ref: CommandRef
+  at: number
+}
+
+/**
+ * What an awake bot can be told at once about /take or /back: a refusal that needs no wait, or
+ * undefined when the request has to wait for the bot's work to end. Nothing here changes a file.
+ */
+export function refuseTakeNow(botName: string, state: BotState, request: TakeRequest | 'back', now: number): string | undefined {
+  const { label } = state.config
+  if (request === 'back') return readTaken(botName) ? undefined : renderMessage('back_none', { label })
+  if (request.kind === 'usage') return renderMessage('take_usage', { label })
+  if (readTaken(botName)) return renderMessage('take_already', { label })
+  if (request.kind === 'last') return readLastCopy(botName) ? undefined : renderMessage('take_last_none', { label })
+  const ids = sessionNumbers(botName, now)
+  if (!ids) return renderMessage('take_no_list', { label })
+  return ids[request.n - 1] ? undefined : renderMessage('take_unknown_number', { label, n: String(request.n) })
+}
+
+/** The command's own answer once the bot is asleep: its text is not carried over. */
+export function carryOutTake(botName: string, state: BotState, pending: Pick<PendingTake, 'request'>, deps: TakeDeps): Promise<TakeOutcome> {
+  if (pending.request === 'back') return Promise.resolve(backAsleep(botName, state))
+  const text = pending.request.kind !== 'usage' && pending.request.text ? renderMessage('take_text_dropped', {}) : ''
+  return takeAsleep(botName, state, pending.request, deps).then(out => ({ ...out, text: out.ok && text ? `${out.text}\n${text}` : out.text }))
 }
 
 export interface TakeDeps {

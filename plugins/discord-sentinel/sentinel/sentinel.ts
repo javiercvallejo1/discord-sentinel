@@ -81,6 +81,7 @@ function resetSessionState(state) {
   state.newPending = undefined;
   state.continuePending = undefined;
   state.pendingCommand = undefined;
+  state.pendingTake = undefined;
   state.typedNote = undefined;
   state.noteReceiptAt = undefined;
   state.noteTypeRetryAt = undefined;
@@ -1285,6 +1286,10 @@ It is due again {when}.`,
   take_already: "**{label}** is on a copy of a session already. Send **/back** first.",
   take_raced: "**{label}** started something meanwhile. Send that again.",
   take_failed: "\u26A0\uFE0F **{label}** could not take that session: its saved conversation files could not be updated. Nothing changed. Run /doctor.",
+  take_later: "**{label}** is at work. It switches when the current work is done.{text}",
+  take_later_text: " The words after the command are not carried over: send them again then.",
+  take_text_dropped: "The words after the command were not passed on: send them as your next message.",
+  take_expired: "\u26A0\uFE0F **{label}** did not finish its work within 10 minutes, so nothing was switched. Send the command again when it is done.",
   take_unavailable: "\u26A0\uFE0F I could not look at your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.",
   take_last_none: "There is no copy to go back to: it was never used, or its conversation is gone. Send **/sessions**.",
   take_lost: "\u26A0\uFE0F **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.",
@@ -1445,7 +1450,11 @@ function honourRequests(botName, config, ended = {}, claudeDir) {
     out.unknown = unknown;
   const wantsNew = !!ended.forNew || newRequestExists(botName);
   const asking = !!asked || wantsNew || !!ended.forContinue || continueRequestExists(botName);
-  if (asking && readTaken(botName) && !returnOnDisk(botName).ok) {
+  const onTake = asking ? readTaken(botName) : null;
+  const returned = onTake ? returnOnDisk(botName) : null;
+  if (onTake && returned?.ok)
+    out.left = { name: takenDisplayName(onTake.name), copy: !!returned.copy };
+  if (onTake && !returned?.ok) {
     clearSwitchRequests(botName);
     rmSync6(join10(runDirFor(botName), "new"), { force: true });
     removeContinueRequest(botName);
@@ -1486,7 +1495,9 @@ function continueNotice(r) {
   return [r.reason === "none" ? "continue_none" : "continue_failed", { path: r.folder }];
 }
 function announceHonoured(botName, state, honoured, io) {
-  const { switched, reset, continued, removed } = honoured;
+  const { switched, reset, continued, removed, left } = honoured;
+  if (left)
+    notifyBot(botName, state, "take_left", io, { urgent: true, vars: { name: left.name, last: left.copy ? renderMessage("take_left_last", {}) : "" } });
   const names = projectNames(parseProjects(state.config.projects).projects).join(", ");
   for (const name of honoured.unknown ?? []) {
     notifyBot(botName, state, "project_unknown", io, { urgent: true, vars: { name: cleanProjectText(name), names } });
@@ -1983,7 +1994,7 @@ async function typeCommand(screenId, line, io = screenTypeIO) {
 }
 
 // src/commands.ts
-import { readFileSync as readFileSync12, statSync as statSync5, rmSync as rmSync11 } from "fs";
+import { readFileSync as readFileSync12, statSync as statSync6, rmSync as rmSync11 } from "fs";
 import { join as join18 } from "path";
 
 // src/bot-settings.ts
@@ -2111,13 +2122,15 @@ function decideTick(i) {
   const { sessionStartedAt: started, stoppedAt } = i;
   if (i.noteDue && !i.noteByTyping && !goalHolds(i) && !lastTurnFailed(i) && stoppedAt !== undefined && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= NOTE_IDLE_GRACE_MS)
     return { kill: "note" };
+  if (i.takeAt !== undefined && !goalHolds(i) && stoppedAt !== undefined && stoppedAt >= i.takeAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= SETTINGS_IDLE_MS)
+    return { kill: "take" };
   if (i.settingsAt !== undefined && !goalHolds(i) && stoppedAt !== undefined && stoppedAt >= i.settingsAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= SETTINGS_IDLE_MS)
     return { kill: "settings" };
   if (i.timeoutHours > 0 && started && i.now - started >= i.timeoutHours * 3600000)
     return { kill: "timeout" };
   if (i.idleTimeoutMinutes > 0 && !goalHolds(i) && stoppedAt && i.transcriptMtime !== undefined && i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS && i.now - stoppedAt >= i.idleTimeoutMinutes * 60000)
     return { kill: "idle" };
-  if (i.noteDue && i.typeNote && i.readyAt !== undefined && !lastTurnFailed(i) && i.screen === null && i.settingsAt === undefined) {
+  if (i.noteDue && i.typeNote && i.readyAt !== undefined && !lastTurnFailed(i) && i.screen === null && i.settingsAt === undefined && i.takeAt === undefined) {
     return { type: "note" };
   }
   if (i.expectReady && !i.readyAt && started && i.now - started >= NOT_READY_AFTER_MS && !i.notReadyNotified) {
@@ -3087,6 +3100,162 @@ async function usageAnswer() {
   return "Not available yet.";
 }
 
+// src/take.ts
+import { statSync as statSync5 } from "fs";
+var SAID_CHARS = 1500;
+var MESSAGE_CHARS = 1950;
+function parseTake(rest) {
+  const match = rest.trim().match(/^(?:(\d{1,3})|(last))(?:\s+([\s\S]*))?$/i);
+  if (!match)
+    return { kind: "usage" };
+  const text = (match[3] ?? "").trim();
+  return match[1] ? { kind: "number", n: Number(match[1]), text } : { kind: "last", text };
+}
+var TAKE_WAIT_MS = 10 * 60000;
+function refuseTakeNow(botName, state, request, now) {
+  const { label } = state.config;
+  if (request === "back")
+    return readTaken(botName) ? undefined : renderMessage("back_none", { label });
+  if (request.kind === "usage")
+    return renderMessage("take_usage", { label });
+  if (readTaken(botName))
+    return renderMessage("take_already", { label });
+  if (request.kind === "last")
+    return readLastCopy(botName) ? undefined : renderMessage("take_last_none", { label });
+  const ids = sessionNumbers(botName, now);
+  if (!ids)
+    return renderMessage("take_no_list", { label });
+  return ids[request.n - 1] ? undefined : renderMessage("take_unknown_number", { label, n: String(request.n) });
+}
+function carryOutTake(botName, state, pending, deps) {
+  if (pending.request === "back")
+    return Promise.resolve(backAsleep(botName, state));
+  const text = pending.request.kind !== "usage" && pending.request.text ? renderMessage("take_text_dropped", {}) : "";
+  return takeAsleep(botName, state, pending.request, deps).then((out) => ({ ...out, text: out.ok && text ? `${out.text}
+${text}` : out.text }));
+}
+var defaultTakeDeps = (bots2) => ({ sessions: defaultSessionsDeps(), bots: bots2 });
+var cutEnd = (text, max) => {
+  const chars = Array.from(text);
+  return chars.length > max ? `\u2026${chars.slice(-max).join("")}` : text;
+};
+var quote = (text) => text.split(`
+`).map((line) => `> ${line}`).join(`
+`);
+function takeAnswer(label, taken, ownMode, effective, shown) {
+  const name = takenDisplayName(taken.name);
+  const folder = Array.from(taken.cwd.replace(/[\u0000-\u001f`]/g, " ")).slice(-100).join("");
+  const head = `**${label}** is on a copy of **${name}** (\`${folder}\`).`;
+  const mode = effective === ownMode ? "" : `
+Permissions: ${effective}, as in that session (this bot's own are looser).`;
+  const tail = renderMessage("take_done_tail", {});
+  let said = cutEnd(shown, SAID_CHARS);
+  for (;; ) {
+    const text = [head + mode, said ? quote(said) : "", tail].filter(Boolean).join(`
+
+`);
+    if (text.length <= MESSAGE_CHARS || !said)
+      return text;
+    said = cutEnd(shown, Array.from(said).length - Math.max(50, text.length - MESSAGE_CHARS));
+  }
+}
+function takenBy(sessionId, own, deps) {
+  for (const [name, state] of deps.bots()) {
+    if (name !== own && readTaken(name)?.sessionId === sessionId)
+      return state.config.label;
+  }
+  return;
+}
+var isDir3 = (path) => {
+  try {
+    return statSync5(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+async function takeAsleep(botName, state, request, deps) {
+  const { label } = state.config;
+  const fail = (key, vars = {}) => ({ ok: false, text: renderMessage(key, { label, ...vars }) });
+  if (request.kind === "usage")
+    return fail("take_usage");
+  if (readTaken(botName))
+    return fail("take_already");
+  const ownMode = normalizePermissionMode(state.config.permission_mode);
+  const settled = (taken2, copy, shown2) => {
+    if (state.status !== "idle" || isSessionActive(botName))
+      return fail("take_raced");
+    const effective = stricterMode(ownMode, taken2.permissionMode);
+    if (!takeOnDisk(botName, taken2, copy).ok)
+      return fail("take_failed");
+    return { ok: true, text: takeAnswer(label, taken2, ownMode, effective, shown2) };
+  };
+  if (request.kind === "last") {
+    const last = readLastCopy(botName);
+    if (!last || !isDir3(last.cwd))
+      return fail("take_last_none");
+    const other2 = takenBy(last.sessionId, botName, deps);
+    if (other2)
+      return fail("take_taken", { bot: other2 });
+    const tail2 = readTranscriptTail(last.copyTranscriptPath);
+    return settled(last, last, tail2.lastWords ?? "");
+  }
+  const ids = sessionNumbers(botName, deps.sessions.now());
+  if (!ids)
+    return fail("take_no_list");
+  const id = ids[request.n - 1];
+  if (!id)
+    return fail("take_unknown_number", { n: String(request.n) });
+  const listing = await listOpenSessions(deps.sessions, Infinity);
+  if (!listing.ok)
+    return fail("take_unavailable");
+  const found = listing.sessions.find((s) => s.sessionId === id);
+  if (!found)
+    return fail("take_gone");
+  if (found.state === "busy")
+    return fail("take_busy");
+  const other = takenBy(id, botName, deps);
+  if (other)
+    return fail("take_taken", { bot: other });
+  const tail = readTranscriptTail(found.transcriptPath);
+  const taken = {
+    sessionId: id,
+    name: found.name,
+    cwd: found.cwd,
+    transcriptPath: found.transcriptPath,
+    permissionMode: permissionFromTranscript(tail.permissionMode),
+    at: deps.sessions.now()
+  };
+  const shown = found.state === "waiting" && tail.question ? tail.question : tail.lastWords ?? found.lastWords;
+  return settled(taken, undefined, shown);
+}
+function copyText(ret) {
+  const { copy, taken } = ret;
+  if (!copy)
+    return "";
+  return renderMessage("back_copy", { id: copy.sessionId, folder: taken.cwd.replace(/[\u0000-\u001f`]/g, " ") });
+}
+function backAsleep(botName, state) {
+  const { label } = state.config;
+  if (!readTaken(botName))
+    return { ok: false, text: renderMessage("back_none", { label }) };
+  const ret = returnOnDisk(botName);
+  if (!ret.ok)
+    return { ok: false, text: renderMessage("back_failed", { label }) };
+  const conversation = nextConversationText(botName, state.config, undefined, undefined, "");
+  return { ok: true, text: [renderMessage("back_done", { label, conversation }), copyText(ret)].filter(Boolean).join(`
+`) };
+}
+function leaveTake(botName, state) {
+  const taken = readTaken(botName);
+  if (!taken)
+    return { ok: true, note: "" };
+  const ret = returnOnDisk(botName);
+  if (!ret.ok)
+    return { ok: false, note: renderMessage("back_failed", { label: state.config.label }) };
+  const last = ret.copy ? renderMessage("take_left_last", {}) : "";
+  return { ok: true, note: renderMessage("take_left", { name: takenDisplayName(taken.name), last }) };
+}
+
 // src/commands.ts
 var OWNER_COMMANDS = { "/model": "model", "/effort": "effort", "/status": "status", "/help": "help", "/compact": "compact", "/goal": "goal", "/sessions": "sessions", "/take": "take", "/back": "back", "/usage": "usage", "/update": "update" };
 var isOwnerCommand = (name) => Object.values(OWNER_COMMANDS).includes(name);
@@ -3125,7 +3294,7 @@ function takeCommandRequest(botName, ownerId) {
   const path = join18(runDirFor(botName), "command.json");
   let stat;
   try {
-    stat = statSync5(path);
+    stat = statSync6(path);
   } catch {
     return;
   }
@@ -3201,10 +3370,28 @@ function answerLater(botName, state, io, to, text) {
     answerCommand(botName, state, io, to, renderMessage("command_failed", { label: state.config.label }));
   });
 }
+function carryOutTakeCommand(botName, state, io, to, request) {
+  answerLater(botName, state, io, to, carryOutTake(botName, state, { request }, io.take ?? defaultTakeDeps(() => bots)).then((out) => {
+    publishStatus();
+    refreshIdlePresence(botName, state);
+    return out.text;
+  }));
+}
 function handleCommandRequest(botName, state, io, request, awake) {
   const command = parseIdleCommand(request.text);
   if (!command || !isOwnerCommand(command.name))
     return log(`[${botName}] Dropped command.json: not a command of the sentinel`);
+  if (command.name === "take" || command.name === "back") {
+    const asked = command.name === "back" ? "back" : parseTake(command.rest);
+    if (!awake)
+      return carryOutTakeCommand(botName, state, io, request, asked);
+    const refusal = refuseTakeNow(botName, state, asked, Date.now());
+    if (refusal)
+      return answerCommand(botName, state, io, request, refusal);
+    state.pendingTake = { request: asked, ref: request, at: request.at };
+    const words = asked !== "back" && asked.kind !== "usage" && asked.text ? renderMessage("take_later_text", {}) : "";
+    return answerCommand(botName, state, io, request, renderMessage("take_later", { label: state.config.label, text: words }));
+  }
   const result = runOwnerCommand(botName, state, command.name, command.rest);
   if ("answer" in result)
     return answerCommand(botName, state, io, request, result.answer);
@@ -3315,141 +3502,6 @@ import { join as join20 } from "path";
 // src/wake.ts
 import { existsSync as existsSync8, renameSync as renameSync6 } from "fs";
 import { join as join19 } from "path";
-
-// src/take.ts
-import { statSync as statSync6 } from "fs";
-var SAID_CHARS = 1500;
-var MESSAGE_CHARS = 1950;
-function parseTake(rest) {
-  const match = rest.trim().match(/^(?:(\d{1,3})|(last))(?:\s+([\s\S]*))?$/i);
-  if (!match)
-    return { kind: "usage" };
-  const text = (match[3] ?? "").trim();
-  return match[1] ? { kind: "number", n: Number(match[1]), text } : { kind: "last", text };
-}
-var defaultTakeDeps = (bots2) => ({ sessions: defaultSessionsDeps(), bots: bots2 });
-var cutEnd = (text, max) => {
-  const chars = Array.from(text);
-  return chars.length > max ? `\u2026${chars.slice(-max).join("")}` : text;
-};
-var quote = (text) => text.split(`
-`).map((line) => `> ${line}`).join(`
-`);
-function takeAnswer(label, taken, ownMode, effective, shown) {
-  const name = takenDisplayName(taken.name);
-  const folder = Array.from(taken.cwd.replace(/[\u0000-\u001f`]/g, " ")).slice(-100).join("");
-  const head = `**${label}** is on a copy of **${name}** (\`${folder}\`).`;
-  const mode = effective === ownMode ? "" : `
-Permissions: ${effective}, as in that session (this bot's own are looser).`;
-  const tail = renderMessage("take_done_tail", {});
-  let said = cutEnd(shown, SAID_CHARS);
-  for (;; ) {
-    const text = [head + mode, said ? quote(said) : "", tail].filter(Boolean).join(`
-
-`);
-    if (text.length <= MESSAGE_CHARS || !said)
-      return text;
-    said = cutEnd(shown, Array.from(said).length - Math.max(50, text.length - MESSAGE_CHARS));
-  }
-}
-function takenBy(sessionId, own, deps) {
-  for (const [name, state] of deps.bots()) {
-    if (name !== own && readTaken(name)?.sessionId === sessionId)
-      return state.config.label;
-  }
-  return;
-}
-var isDir3 = (path) => {
-  try {
-    return statSync6(path).isDirectory();
-  } catch {
-    return false;
-  }
-};
-async function takeAsleep(botName, state, request, deps) {
-  const { label } = state.config;
-  const fail = (key, vars = {}) => ({ ok: false, text: renderMessage(key, { label, ...vars }) });
-  if (request.kind === "usage")
-    return fail("take_usage");
-  if (readTaken(botName))
-    return fail("take_already");
-  const ownMode = normalizePermissionMode(state.config.permission_mode);
-  const settled = (taken2, copy, shown2) => {
-    if (state.status !== "idle" || isSessionActive(botName))
-      return fail("take_raced");
-    const effective = stricterMode(ownMode, taken2.permissionMode);
-    if (!takeOnDisk(botName, taken2, copy).ok)
-      return fail("take_failed");
-    return { ok: true, text: takeAnswer(label, taken2, ownMode, effective, shown2) };
-  };
-  if (request.kind === "last") {
-    const last = readLastCopy(botName);
-    if (!last || !isDir3(last.cwd))
-      return fail("take_last_none");
-    const other2 = takenBy(last.sessionId, botName, deps);
-    if (other2)
-      return fail("take_taken", { bot: other2 });
-    const tail2 = readTranscriptTail(last.copyTranscriptPath);
-    return settled(last, last, tail2.lastWords ?? "");
-  }
-  const ids = sessionNumbers(botName, deps.sessions.now());
-  if (!ids)
-    return fail("take_no_list");
-  const id = ids[request.n - 1];
-  if (!id)
-    return fail("take_unknown_number", { n: String(request.n) });
-  const listing = await listOpenSessions(deps.sessions, Infinity);
-  if (!listing.ok)
-    return fail("take_unavailable");
-  const found = listing.sessions.find((s) => s.sessionId === id);
-  if (!found)
-    return fail("take_gone");
-  if (found.state === "busy")
-    return fail("take_busy");
-  const other = takenBy(id, botName, deps);
-  if (other)
-    return fail("take_taken", { bot: other });
-  const tail = readTranscriptTail(found.transcriptPath);
-  const taken = {
-    sessionId: id,
-    name: found.name,
-    cwd: found.cwd,
-    transcriptPath: found.transcriptPath,
-    permissionMode: permissionFromTranscript(tail.permissionMode),
-    at: deps.sessions.now()
-  };
-  const shown = found.state === "waiting" && tail.question ? tail.question : tail.lastWords ?? found.lastWords;
-  return settled(taken, undefined, shown);
-}
-function copyText(ret) {
-  const { copy, taken } = ret;
-  if (!copy)
-    return "";
-  return renderMessage("back_copy", { id: copy.sessionId, folder: taken.cwd.replace(/[\u0000-\u001f`]/g, " ") });
-}
-function backAsleep(botName, state) {
-  const { label } = state.config;
-  if (!readTaken(botName))
-    return { ok: false, text: renderMessage("back_none", { label }) };
-  const ret = returnOnDisk(botName);
-  if (!ret.ok)
-    return { ok: false, text: renderMessage("back_failed", { label }) };
-  const conversation = nextConversationText(botName, state.config, undefined, undefined, "");
-  return { ok: true, text: [renderMessage("back_done", { label, conversation }), copyText(ret)].filter(Boolean).join(`
-`) };
-}
-function leaveTake(botName, state) {
-  const taken = readTaken(botName);
-  if (!taken)
-    return { ok: true, note: "" };
-  const ret = returnOnDisk(botName);
-  if (!ret.ok)
-    return { ok: false, note: renderMessage("back_failed", { label: state.config.label }) };
-  const last = ret.copy ? renderMessage("take_left_last", {}) : "";
-  return { ok: true, note: renderMessage("take_left", { name: takenDisplayName(taken.name), last }) };
-}
-
-// src/wake.ts
 var SPAWN_COOLDOWN_MS = 15000;
 function wakeFromPayload(data) {
   const earlier = data.referenced_message;
@@ -3473,7 +3525,7 @@ function wakeFromPayload(data) {
 function wakingBot(states) {
   for (const [name, s] of states) {
     const delivering = s.typedNote || s.noteReceiptAt !== undefined && Date.now() - s.noteReceiptAt < WAKE_PENDING_MS;
-    if (s.status === "spawning" || s.pendingWake || s.pendingCommand || s.typed || s.clearing || delivering)
+    if (s.status === "spawning" || s.pendingWake || s.pendingCommand || s.pendingTake || s.typed || s.clearing || delivering)
       return name;
   }
   return;
@@ -4031,6 +4083,7 @@ async function reclaimBot(botName, state, io, notify, failure, ended = {}) {
   if (io.isRegistered(botName, state))
     dropTyped(botName, state, io);
   const owed = state.pendingCommand;
+  const owedTake = state.pendingTake;
   const settledTake = settleTake(botName);
   if (settledTake.repaired && "was" in settledTake)
     noteTakeLost(botName, settledTake.was);
@@ -4062,6 +4115,13 @@ async function reclaimBot(botName, state, io, notify, failure, ended = {}) {
     const moved = honoured.reset || honoured.continued?.ok || honoured.switched?.ok || settled.removed;
     const vars = { label: state.config.label, changes: changesText(owed.saved), where: moved ? "" : " in the same conversation" };
     answerCommand(botName, state, io, owed, renderMessage("setting_applied", vars));
+  }
+  if (owedTake) {
+    answerLater(botName, state, io, owedTake.ref, carryOutTake(botName, state, owedTake, io.take ?? defaultTakeDeps(() => bots)).then((out) => {
+      publishStatus();
+      refreshIdlePresence(botName, state);
+      return out.text;
+    }));
   }
   if (unread)
     handleCommandRequest(botName, state, io, unread, false);
@@ -4176,9 +4236,11 @@ async function monitorTick(botName, state, io = monitorIO) {
     else if (awake)
       state.activity = activityOf(input);
     input.settingsAt = state.pendingCommand?.at;
+    input.takeAt = state.pendingTake?.at;
     if (compacting(state)) {
       input.noteDue = false;
       input.settingsAt = undefined;
+      input.takeAt = undefined;
       input.idleTimeoutMinutes = 0;
       input.timeoutHours = 0;
     }
@@ -4206,6 +4268,11 @@ async function monitorTick(botName, state, io = monitorIO) {
       if (awake && owed && !kill && settingHasToWait(input, owed.at)) {
         state.pendingCommand = undefined;
         answerCommand(botName, state, io, owed, renderMessage("setting_later", { label: state.config.label, changes: changesText(owed.saved) }));
+      }
+      const waiting = state.pendingTake;
+      if (awake && waiting && !kill && input.now - waiting.at >= TAKE_WAIT_MS) {
+        state.pendingTake = undefined;
+        answerCommand(botName, state, io, waiting.ref, renderMessage("take_expired", { label: state.config.label }));
       }
       const failed = notify?.startsWith("failure_") ? input.failure : undefined;
       const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at;
@@ -4244,7 +4311,7 @@ async function monitorTick(botName, state, io = monitorIO) {
       if (kill) {
         log(`[${botName}] Ending session: ${kill}`);
         state.expectReady = false;
-        if (kill === "sleep" || kill === "new" || kill === "continue" || kill === "switch" || kill === "note" || kill === "settings" || notify)
+        if (kill === "sleep" || kill === "new" || kill === "continue" || kill === "switch" || kill === "note" || kill === "settings" || kill === "take" || notify)
           state.pendingWake = undefined;
         if (kill === "new")
           state.newPending = true;
@@ -5086,6 +5153,7 @@ export {
   resetConversation,
   renderMessage,
   removeObsoleteFiles,
+  refuseTakeNow,
   redactSecrets,
   reconcileRuntimeFiles,
   reclaimBot,
@@ -5129,6 +5197,7 @@ export {
   idleActivityFor,
   hasResumableSession,
   handleWake,
+  handleCommandRequest,
   goalText,
   goalReport,
   goalFacts,
@@ -5153,6 +5222,7 @@ export {
   claudeLaunchLine,
   classifyScreen,
   chooseResume,
+  carryOutTake,
   captureScreen,
   buildWakeFile,
   buildStatus,
@@ -5167,6 +5237,7 @@ export {
   activityOf,
   WAKE_PROMPT,
   TRANSCRIPT_TAIL_WINDOWS,
+  TAKE_WAIT_MS,
   PROJECT_NAME_RE,
   PERMISSION_MODES,
   NOTE_WAKE_PROMPT,

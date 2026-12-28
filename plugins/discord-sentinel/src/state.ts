@@ -6,6 +6,7 @@ import { join } from 'path'
 import type { ResumeMode } from './claude/conversation.ts'
 import type { Wake, NotesWake } from './claude/wake-text.ts'
 import type { PendingCommand, Activity } from './commands.ts'
+import type { PendingTake } from './take.ts'
 import type { TypedCommand } from './typed-command.ts'
 
 // Bounded retry on gateway reclaim. The lock monitor ticks every 3s; 10 attempts
@@ -69,6 +70,7 @@ export interface BotState {
   sessionId?: string  // From this session's pin, for status.json
   newPending?: boolean  // The session was ended for /new: the conversation is reset once it is gone
   continuePending?: boolean  // The session was ended for /continue: the other conversation is pinned once it is gone
+  pendingTake?: PendingTake  // A /take or /back that waits for this session's work to end; its answer is owed
   pendingCommand?: PendingCommand  // A saved setting that waits for this session to end; its answer is owed
   // These two are answered or dropped by the monitor, not cleared by resetSessionState:
   // the goal of a wake must outlive a fresh relaunch.
@@ -116,6 +118,7 @@ export function resetSessionState(state: BotState) {
   state.newPending = undefined
   state.continuePending = undefined
   state.pendingCommand = undefined
+  state.pendingTake = undefined
   state.typedNote = undefined
   state.noteReceiptAt = undefined
   state.noteTypeRetryAt = undefined

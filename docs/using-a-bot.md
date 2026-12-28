@@ -2,7 +2,7 @@
 
 ## Commands you can send a bot
 
-`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status`, `/help`, `/compact` and `/goal` are different from the [commands in Claude Code](#commands-in-claude-code): send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status`, `/help`, `/compact`, `/goal` and `/usage` are different from the [commands in Claude Code](#commands-in-claude-code): send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
@@ -21,6 +21,7 @@
 | `/goal` | The daemon answers with the goal, its state and the last check, or says there is none. Nothing is typed. | The same. No session starts. |
 | `/goal clear` (also `stop`, `off`, `reset`, `none`, `cancel`) | Typed at once, also in the middle of a turn; the bot confirms when the goal is gone. | With an active goal, the bot says that it carries on at the next message, so send `/goal clear` then. No session starts. |
 | `/help` | The daemon lists the commands a bot takes (`/project` only for a bot with projects). The session goes on. | The same list. No session starts. |
+| `/usage` | The daemon answers for every bot of the pool: the tokens its sessions used today and in the last 7 days. The session goes on. | The same. No session starts. |
 
 A sleeping bot answers any other text after `/notes` with the list too, without waking. See [Notes and follow-ups](notes.md).
 
@@ -91,6 +92,12 @@ Each line of the earlier message is quoted with `> `, so that nothing inside it 
 - If the message was deleted, the bot is told that you replied to an earlier message that is no longer available.
 
 For a sleeping bot this comes with the DM that wakes it, as above. In a running session a hook asks Discord for the message, with the bot's own token, and adds the same lines under one naming your message (the attachments line there gives the chat's ID). If that lookup fails, your message still arrives, without the earlier one, and `logs/hook.log` records `reply=lookup-failed`. This applies from a bot's next session: one already running when the daemon updates keeps its old settings until it ends. A session started before 2.3.0 also has no hook for `/model`, `/effort`, `/status`, `/help` or a typed note: none reach it while it is awake (a due note restarts it once it is idle). `/sleep` and then a new message fix that, and the conversation is kept.
+
+## What your bots use
+
+`/usage` lists every bot with its tokens today and over the last 7 days, in three kinds: **written** (what the bot wrote: output), **new** (input read for the first time) and **re-read** (the conversation, read again from the cache with every turn, so it is by far the largest). A bot that has used none says `none`.
+
+The sentinel counts what a bot's own sessions use, helpers included, in `run/<bot>/usage.json`, which only you can read. The counts start when 2.7 is installed: what was used before is not counted (a session already running at the update is counted from its start), and neither is what you do in a bot's folder in a terminal. They are tokens, not a share of your plan's limit: Claude Code's own `/usage` shows that. A day is the local date; 35 days are kept.
 
 ## Commands in Claude Code
 

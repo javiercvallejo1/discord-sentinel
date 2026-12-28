@@ -116,6 +116,7 @@ export {
 } from './claude/launch.ts'
 export { type Note, nextRepeat, readNotes, noteWhat, notesList } from './notes.ts'
 export { forgetDmChannels } from './dm-channel.ts'
+export { formatTokens, trackUsage, usageAnswerFor, readUsageLedger } from './usage.ts'
 export {
   PERMISSION_MODES,
   normalizePermissionMode,

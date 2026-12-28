@@ -8,6 +8,8 @@ A beta, for a test bot. Updating needs nothing in `bots.json`.
 
 ### Added
 
+- **`/usage`** lists every bot of the pool with the tokens its sessions used today and in the last 7 days: written (output), new (input read for the first time) and re-read (from the cache). The daemon counts them from each session's conversation and its helpers' in `run/<bot>/usage.json`, from the 2.7 install on. They are tokens, not a share of a plan's limit.
+
 ## [2.6.0] - 2026-12-24
 
 Updating from 2.5 needs nothing in `bots.json`: `/update`. The new commands also reach a running session, if it was started by 2.3.0 or later.

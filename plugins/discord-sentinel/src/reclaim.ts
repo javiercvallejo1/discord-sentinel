@@ -17,6 +17,7 @@ import { honourRequests, announceHonoured } from './requests.ts'
 import { type BotState, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
 import { FATAL_FAILURES } from './tick.ts'
 import { dropTyped } from './typed-command.ts'
+import { trackUsage } from './usage.ts'
 import { lostNoteWake, endUnwantedSession } from './wake.ts'
 
 function restorePin(botName: string) {
@@ -40,6 +41,8 @@ export async function reclaimBot(
   ended: { forNew?: boolean; forContinue?: boolean } = {},  // What the session was ended for
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
+  // Before the requests below can change the pin, and the reset forgets when the session began.
+  trackUsage(botName, state, { force: true })
   discardWakeFile(botName)
   // Notes still in delivery: no turn of this session ended cleanly.
   const lostNotes = state.noteLaunch ?? state.typedNote?.wake

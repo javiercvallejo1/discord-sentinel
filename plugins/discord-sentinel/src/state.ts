@@ -51,6 +51,7 @@ export interface BotState {
   lastWakeAt?: number  // Start of the cooldown after a DM started a session
   cooldownAnswered?: boolean  // A DM in this cooldown has been answered
   // About the current session; cleared by resetSessionState.
+  usageAt?: number  // When tokens were last counted
   sessionStartedAt?: number  // For a session this daemon launched: just before the launch
   expectReady?: boolean  // This daemon launched the session with a settings file, so its hooks should report in
   launchedPinned?: boolean  // That launch used --resume <pinned id>

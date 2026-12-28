@@ -7,7 +7,7 @@ import { SESSION_ENV_VARS, resolveClaudeBin } from './claude/launch.ts'
 import { log } from './log.ts'
 import { renderMessage } from './messages.ts'
 import { PLUGINS_DIR, SENTINEL_DIR, writePrivateFile } from './paths.ts'
-import { PLUGIN_KEY, parseSemver, semverCompare, readVersion } from './sync.ts'
+import { PLUGIN_KEY, parseSemver, semverCompare, readVersion, type SyncOutcome } from './sync.ts'
 
 const COMMAND_TIMEOUT_MS = 120_000
 const [PLUGIN_NAME, MARKETPLACE] = PLUGIN_KEY.split('@')
@@ -28,7 +28,8 @@ export interface UpdateIO {
   sentinelDir: string
   autosync: boolean  // False: this install is updated by hand
   run: (args: string[]) => Promise<boolean>  // `claude` with these arguments; whether it exited 0
-  sync: () => Promise<void>  // The daemon's own update from the installed plugin
+  daemonVersion: string | null  // What the running daemon is
+  sync: () => Promise<SyncOutcome>  // The daemon's own update from the installed plugin, now
   notify: (message: string) => Promise<void>
   state: UpdateState
 }
@@ -42,13 +43,14 @@ function runClaude(args: string[]): Promise<boolean> {
   })
 }
 
-const hooks = { sync: async () => {}, notify: async (_message: string) => {} }
+const hooks = { sync: async (): Promise<SyncOutcome> => 'nothing', notify: async (_message: string) => {}, daemonVersion: null as string | null }
 const sharedState = newUpdateState()
 
 /** What the daemon does that this file cannot import: its sync and its messages to the owner. */
-export function setUpdateHooks(sync: () => Promise<void>, notify: (message: string) => Promise<void>) {
+export function setUpdateHooks(sync: () => Promise<SyncOutcome>, notify: (message: string) => Promise<void>, daemonVersion: string | null) {
   hooks.sync = sync
   hooks.notify = notify
+  hooks.daemonVersion = daemonVersion
 }
 
 export function realUpdateIO(): UpdateIO {
@@ -57,6 +59,7 @@ export function realUpdateIO(): UpdateIO {
     sentinelDir: SENTINEL_DIR,
     autosync: process.env.SENTINEL_DISABLE_AUTOSYNC !== '1',
     run: runClaude,
+    daemonVersion: hooks.daemonVersion,
     sync: () => hooks.sync(),
     notify: message => hooks.notify(message),
     state: sharedState,
@@ -97,7 +100,8 @@ function offeredVersion(pluginsDir: string): string | null {
 type Look =
   | { kind: 'refresh_failed' | 'unreadable' }
   | { kind: 'newest'; have: string }
-  | { kind: 'newer'; have: string; latest: string; scope?: string }
+  | { kind: 'newer'; have: string; latest: string; scope?: string }  // The plugin has to be updated
+  | { kind: 'daemon_behind'; latest: string }  // The plugin is current, the running daemon is not
 
 /** Refreshes the marketplace and compares what it offers with what is installed. */
 async function look(io: UpdateIO): Promise<Look> {
@@ -107,7 +111,11 @@ async function look(io: UpdateIO): Promise<Look> {
   const haveSemver = have && parseSemver(have.version)
   const latestSemver = latest && parseSemver(latest)
   if (!have || !latest || !haveSemver || !latestSemver) return { kind: 'unreadable' }
-  if (semverCompare(latestSemver, haveSemver) <= 0) return { kind: 'newest', have: have.version }
+  if (semverCompare(latestSemver, haveSemver) <= 0) {
+    const running = parseSemver(io.daemonVersion)
+    if (running && semverCompare(haveSemver, running) > 0) return { kind: 'daemon_behind', latest: have.version }
+    return { kind: 'newest', have: have.version }
+  }
   return { kind: 'newer', have: have.version, latest, scope: have.scope }
 }
 
@@ -134,15 +142,19 @@ export async function dailyUpdateCheck(io: UpdateIO): Promise<void> {
 }
 
 /** After the answer: update the plugin, then let the daemon update itself from it. */
-async function install(io: UpdateIO, seen: Look & { kind: 'newer' }) {
+async function install(io: UpdateIO, seen: Look & { kind: 'newer' | 'daemon_behind' }) {
   const say = (key: string) => io.notify(renderMessage(key, { latest: seen.latest })).catch(err => log(`Update: notification failed: ${err.message}`))
   try {
-    const scope = seen.scope ? ['--scope', seen.scope] : []
-    if (!await io.run(['plugin', 'update', PLUGIN_KEY, ...scope])) return await say('update_install_failed')
-    await io.sync().catch(async err => {
+    if (seen.kind === 'newer') {
+      const scope = seen.scope ? ['--scope', seen.scope] : []
+      if (!await io.run(['plugin', 'update', PLUGIN_KEY, ...scope])) return await say('update_install_failed')
+    }
+    // A failure the sync has already told the owner about is not told again.
+    const outcome = await io.sync().catch(err => {
       log(`Update: the sync failed: ${err.message}`)
-      await say('update_sync_failed')
+      return 'failed' as const
     })
+    if (outcome === 'failed') await say('update_sync_failed')
   } finally {
     io.state.busy = false
   }
@@ -156,7 +168,7 @@ export async function updateAnswer(io: UpdateIO = realUpdateIO()): Promise<strin
   let started = false
   try {
     const seen = await look(io)
-    if (seen.kind === 'newer') {
+    if (seen.kind === 'newer' || seen.kind === 'daemon_behind') {
       started = true
       io.state.work = install(io, seen)
       return renderMessage('update_installing', { latest: seen.latest })

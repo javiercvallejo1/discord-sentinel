@@ -85,6 +85,7 @@ export {
   createSyncState,
   type SyncOptions,
   runPluginSync,
+  type SyncOutcome,
   selfCheckDaemon,
 } from './sync.ts'
 export { type StatusFile, buildStatus, createStatusPublisher } from './status-file.ts'
@@ -229,9 +230,9 @@ if (import.meta.main) {
   removeObsoleteFiles(SENTINEL_DIR)
   const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== '1'
   const syncState = createSyncState()
-  const sync = (notify: SyncOptions['notify'], holdRestart = false) => runPluginSync({
+  const sync = (notify: SyncOptions['notify'], holdRestart = false, force = false) => runPluginSync({
     destDir: SENTINEL_DIR, pluginsDir: PLUGINS_DIR, state: syncState, now: Date.now,
-    install: installDependencies, selfCheck: selfCheckDaemon, notify, holdRestart,
+    install: installDependencies, selfCheck: selfCheckDaemon, notify, holdRestart, force,
     wakingBot: () => wakingBot(bots),
     restart: () => process.exit(0),  // KeepAlive starts the new code
   })
@@ -252,7 +253,7 @@ if (import.meta.main) {
 
   if (autoSync) setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS)
 
-  setUpdateHooks(() => sync(notifyOwner), notifyOwner)
+  setUpdateHooks(() => sync(notifyOwner, false, true), notifyOwner, version === 'unknown' ? null : version)
   if (autoSync) {
     const lookForUpdate = () => { if (!poolConfig.check_updates_off) void dailyUpdateCheck(realUpdateIO()) }
     setTimeout(() => { lookForUpdate(); setInterval(lookForUpdate, DAY_MS) }, UPDATE_FIRST_CHECK_MS)

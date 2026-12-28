@@ -2787,25 +2787,36 @@ async function syncOnce(o, source, version) {
   o.state.notice = renderMessage("sync_done", { version });
   await restart();
 }
-async function runPluginSync(o) {
+async function runPluginSync(options) {
+  const o = options;
   if (o.state.busy)
-    return;
-  if (o.state.restarting)
-    return restartWhenQuiet(o);
+    return "busy";
+  if (o.state.restarting) {
+    await restartWhenQuiet(o);
+    return "ok";
+  }
   o.state.busy = true;
   let version = null;
+  let told = false;
+  const watched = { ...o, notify: (message) => {
+    told = true;
+    return o.notify(message);
+  } };
   try {
     const source = findSyncSource(o.pluginsDir);
     version = source && readVersion(pluginManifest(source));
     if (!source || !version)
-      return;
-    if (o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS)
-      return;
-    await syncOnce(o, source, version);
+      return "nothing";
+    if (!o.force && o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS)
+      return "nothing";
+    o.state.failedAt.delete(version);
+    await syncOnce(watched, source, version);
+    return o.state.failedAt.has(version) ? told ? "failed_told" : "failed" : "ok";
   } catch (err) {
     if (version)
       o.state.failedAt.set(version, o.now());
     log(`Auto-sync failed: ${err.message}`);
+    return told ? "failed_told" : "failed";
   } finally {
     o.state.busy = false;
   }
@@ -2836,11 +2847,12 @@ function runClaude(args) {
     execFile2(resolveClaudeBin(), args, { env, timeout: COMMAND_TIMEOUT_MS2 }, (err) => resolve4(!err));
   });
 }
-var hooks = { sync: async () => {}, notify: async (_message) => {} };
+var hooks = { sync: async () => "nothing", notify: async (_message) => {}, daemonVersion: null };
 var sharedState = newUpdateState();
-function setUpdateHooks(sync, notify) {
+function setUpdateHooks(sync, notify, daemonVersion) {
   hooks.sync = sync;
   hooks.notify = notify;
+  hooks.daemonVersion = daemonVersion;
 }
 function realUpdateIO() {
   return {
@@ -2848,6 +2860,7 @@ function realUpdateIO() {
     sentinelDir: SENTINEL_DIR,
     autosync: process.env.SENTINEL_DISABLE_AUTOSYNC !== "1",
     run: runClaude,
+    daemonVersion: hooks.daemonVersion,
     sync: () => hooks.sync(),
     notify: (message) => hooks.notify(message),
     state: sharedState
@@ -2892,8 +2905,12 @@ async function look(io) {
   const latestSemver = latest && parseSemver(latest);
   if (!have || !latest || !haveSemver || !latestSemver)
     return { kind: "unreadable" };
-  if (semverCompare(latestSemver, haveSemver) <= 0)
+  if (semverCompare(latestSemver, haveSemver) <= 0) {
+    const running = parseSemver(io.daemonVersion);
+    if (running && semverCompare(haveSemver, running) > 0)
+      return { kind: "daemon_behind", latest: have.version };
     return { kind: "newest", have: have.version };
+  }
   return { kind: "newer", have: have.version, latest, scope: have.scope };
 }
 async function dailyUpdateCheck(io) {
@@ -2926,13 +2943,17 @@ async function dailyUpdateCheck(io) {
 async function install(io, seen) {
   const say = (key) => io.notify(renderMessage(key, { latest: seen.latest })).catch((err) => log(`Update: notification failed: ${err.message}`));
   try {
-    const scope = seen.scope ? ["--scope", seen.scope] : [];
-    if (!await io.run(["plugin", "update", PLUGIN_KEY, ...scope]))
-      return await say("update_install_failed");
-    await io.sync().catch(async (err) => {
+    if (seen.kind === "newer") {
+      const scope = seen.scope ? ["--scope", seen.scope] : [];
+      if (!await io.run(["plugin", "update", PLUGIN_KEY, ...scope]))
+        return await say("update_install_failed");
+    }
+    const outcome = await io.sync().catch((err) => {
       log(`Update: the sync failed: ${err.message}`);
-      await say("update_sync_failed");
+      return "failed";
     });
+    if (outcome === "failed")
+      await say("update_sync_failed");
   } finally {
     io.state.busy = false;
   }
@@ -2946,7 +2967,7 @@ async function updateAnswer(io = realUpdateIO()) {
   let started = false;
   try {
     const seen = await look(io);
-    if (seen.kind === "newer") {
+    if (seen.kind === "newer" || seen.kind === "daemon_behind") {
       started = true;
       io.state.work = install(io, seen);
       return renderMessage("update_installing", { latest: seen.latest });
@@ -4341,7 +4362,7 @@ if (import.meta.main) {
   removeObsoleteFiles(SENTINEL_DIR);
   const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== "1";
   const syncState = createSyncState();
-  const sync = (notify, holdRestart = false) => runPluginSync({
+  const sync = (notify, holdRestart = false, force = false) => runPluginSync({
     destDir: SENTINEL_DIR,
     pluginsDir: PLUGINS_DIR,
     state: syncState,
@@ -4350,6 +4371,7 @@ if (import.meta.main) {
     selfCheck: selfCheckDaemon,
     notify,
     holdRestart,
+    force,
     wakingBot: () => wakingBot(bots),
     restart: () => process.exit(0)
   });
@@ -4369,7 +4391,7 @@ if (import.meta.main) {
   notifyOwner(`Sentinel started \u2014 managing ${bots.size} bot(s)`).catch(() => {});
   if (autoSync)
     setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS);
-  setUpdateHooks(() => sync(notifyOwner), notifyOwner);
+  setUpdateHooks(() => sync(notifyOwner, false, true), notifyOwner, version === "unknown" ? null : version);
   if (autoSync) {
     const lookForUpdate = () => {
       if (!poolConfig.check_updates_off)

@@ -3,7 +3,16 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { dailyUpdateCheck, newUpdateState, updateAnswer, type UpdateIO } from './sentinel.ts'
+import {
+  DEFAULT_RUNTIME_FILES,
+  createSyncState,
+  dailyUpdateCheck,
+  newUpdateState,
+  renderMessage,
+  runPluginSync,
+  updateAnswer,
+  type UpdateIO,
+} from './sentinel.ts'
 
 let root: string
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'update-test-')) })
@@ -52,7 +61,8 @@ function setup(have: string, offered: unknown, opts: Parameters<typeof fakePlugi
       if (args[1] === 'marketplace') opts.refresh?.(pluginsDir)
       return !opts.fail?.(args)
     },
-    sync: async () => { calls.push('sync') },
+    sync: async () => { calls.push('sync'); return 'ok' },
+    daemonVersion: have,
     notify: async message => { told.push(message) },
     state: newUpdateState(),
   }
@@ -226,5 +236,95 @@ describe('/update', () => {
     writeFileSync(join(pluginsDir, 'installed_plugins.json'), JSON.stringify({ plugins: {} }))
     const answer = await updateAnswer(io)
     expect(answer).not.toContain('Installing')
+  })
+})
+
+describe('the plugin is current but the daemon is older', () => {
+  const NEW = '2.7.0'
+  let install: Error | null
+  /** The real sync, on real folders: the plugin at NEW is installed, the daemon runs OLD. */
+  function behind(opts: { breakSource?: boolean } = {}) {
+    const made = setup(NEW, NEW)
+    const { pluginsDir, sentinelDir } = made
+    const source = join(pluginsDir, 'cache', NEW)
+    for (const { src } of DEFAULT_RUNTIME_FILES) {
+      mkdirSync(join(source, src, '..'), { recursive: true })
+      writeFileSync(join(source, src), `${src} ${NEW}\n`)
+    }
+    writeFileSync(join(source, 'package.json'), JSON.stringify({ version: NEW }))
+    writeFileSync(join(source, 'sentinel', 'runtime-files.txt'),
+      DEFAULT_RUNTIME_FILES.map(f => `${f.src}\t${f.dst}\t${f.mode.toString(8)}`).join('\n') + '\n')
+    mkdirSync(join(source, '.claude-plugin'), { recursive: true })
+    writeFileSync(join(source, '.claude-plugin', 'plugin.json'), JSON.stringify({ version: NEW }))
+    if (opts.breakSource) rmSync(join(source, 'scripts', 'note.sh'))
+    writeFileSync(join(sentinelDir, 'package.json'), JSON.stringify({ version: '2.6.0' }))
+    writeFileSync(join(sentinelDir, 'sentinel.ts'), 'old daemon\n')
+    const state = createSyncState()
+    const sync = (force: boolean) => runPluginSync({
+      destDir: sentinelDir, pluginsDir, state, now: () => Date.parse('2026-12-01T00:00:00Z'),
+      install: async () => { if (install) throw install },
+      notify: async message => { made.told.push(message) },
+      selfCheck: async () => {},
+      wakingBot: () => undefined,
+      restart: () => {},
+      force,
+    })
+    made.io.daemonVersion = '2.6.0'
+    made.io.sync = () => sync(true)
+    return { ...made, state, sync }
+  }
+  beforeEach(() => { install = null })
+
+  test('/update installs the daemon without touching the plugin', async () => {
+    const { io, calls, told, sentinelDir } = behind()
+    calls.length = 0
+    expect(await updateAnswer(io)).toContain('Installing 2.7.0.')
+    await finish(io)
+    expect(calls).toEqual(['plugin marketplace update discord-sentinel'])
+    expect(readFileSync(join(sentinelDir, 'sentinel.ts'), 'utf8')).toContain(NEW)
+    expect(told).toEqual([renderMessage('sync_done', { version: NEW })])
+  })
+
+  test('the daily check does not announce it', async () => {
+    const { io, told } = behind()
+    await dailyUpdateCheck(io)
+    expect(told).toEqual([])
+  })
+
+  test('/update goes ahead within the hour after a failure; the timer still waits', async () => {
+    const { io, told, sync, sentinelDir } = behind()
+    install = new Error('offline')
+    expect(await sync(false)).toBe('failed_told')
+    install = null
+    expect(await sync(false)).toBe('nothing')  // the wait
+    expect(readFileSync(join(sentinelDir, 'sentinel.ts'), 'utf8')).toBe('old daemon\n')
+    expect(await updateAnswer(io)).toContain('Installing 2.7.0.')
+    await finish(io)
+    expect(readFileSync(join(sentinelDir, 'sentinel.ts'), 'utf8')).toContain(NEW)
+    expect(told).toEqual([renderMessage('sync_failed', { version: NEW }), renderMessage('sync_done', { version: NEW })])
+  })
+
+  test('a sync that fails with its own message gives one message in total', async () => {
+    const { io, told } = behind()
+    install = new Error('offline')
+    await updateAnswer(io)
+    await finish(io)
+    expect(told).toEqual([renderMessage('sync_failed', { version: NEW })])
+  })
+
+  test('a sync that fails without a message gives one', async () => {
+    const { io, told } = behind({ breakSource: true })
+    await updateAnswer(io)
+    await finish(io)
+    expect(told).toEqual([renderMessage('update_sync_failed', { latest: NEW })])
+  })
+
+  test('a sync that another sync holds gives no failure message', async () => {
+    const { io, told, state } = behind()
+    state.busy = true
+    await updateAnswer(io)
+    await finish(io)
+    expect(told).toEqual([])
+    expect(io.state.busy).toBe(false)
   })
 })

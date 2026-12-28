@@ -124,7 +124,9 @@ export {
   sessionsAnswer,
   sessionNumbers,
   forgetSessionList,
+  sessionNotice,
 } from './claude/open-sessions.ts'
+export { type Watch, readWatch, watchOn, watchOff, watchTick, WATCH_QUIET_MS, WATCH_EVERY_MS } from './sessions-watch.ts'
 export { type PendingTake, TAKE_WAIT_MS, carryOutTake, refuseTakeNow, type TakeRequest, parseTake, takeAsleep, backAsleep, leaveTake } from './take.ts'
 export {
   type Taken,

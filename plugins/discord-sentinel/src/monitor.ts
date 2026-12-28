@@ -39,6 +39,8 @@ import { NOTE_TYPE_BLOCKED_MS, decideTick } from './tick.ts'
 import { noteWakeNow, wakeForNotes } from './wake.ts'
 import { type TakeDeps, TAKE_WAIT_MS, TAKE_OWNER_ACTIVE_MS } from './take.ts'
 import { readTaken } from './taken.ts'
+import { defaultSessionsDeps } from './claude/open-sessions.ts'
+import { watchTick } from './sessions-watch.ts'
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
 const MONITOR_INTERVAL_MS = 3000
@@ -82,6 +84,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
   state.tickRunning = true
   try {
     const hadWake = !!state.pendingWake
+    watchTick(botName, state, io, io.take?.sessions ?? defaultSessionsDeps())
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
     const input = gatherTick(botName, state, sighting, io.claudeDir)

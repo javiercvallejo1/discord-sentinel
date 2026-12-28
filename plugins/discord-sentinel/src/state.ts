@@ -82,6 +82,8 @@ export interface BotState {
   noteTypeBlockedSince?: number  // The first of the tries in a row that could not type
   activity?: Activity  // What the session was doing at the last tick that brought no command
   // About the bot's notes; these outlive a session.
+  watchAt?: number  // The last check of the owner's sessions for /sessions on
+  watching?: boolean  // One is under way
   dmChannel?: { id: string; owner: string }  // The owner's DM channel with this bot
   dmLookup?: boolean  // A lookup of it is under way
   dmLookupFailedAt?: number

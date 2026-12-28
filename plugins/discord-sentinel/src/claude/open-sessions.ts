@@ -248,8 +248,8 @@ export function sessionLine(number: number, s: OpenSession, now: number): string
 }
 
 /** The answer to /sessions: the list, which is also what /take numbers refer to. */
-export async function sessionsAnswer(botName: string, deps: SessionsDeps = defaultSessionsDeps()): Promise<string> {
-  const listing = await listOpenSessions(deps)
+export async function sessionsAnswer(botName: string, deps: SessionsDeps = defaultSessionsDeps(), seen?: Listing): Promise<string> {
+  const listing = seen ?? await listOpenSessions(deps)
   if (!listing.ok) {
     if (!warned) log('claude agents gave nothing usable — /sessions cannot list sessions (needs a newer Claude Code)')
     warned = true
@@ -269,4 +269,23 @@ export async function sessionsAnswer(botName: string, deps: SessionsDeps = defau
   rememberSessionList(botName, listing.sessions.slice(0, lines.length).map(s => s.sessionId), now)
   if (!lines.length) return renderMessage('sessions_none', {})
   return [header, ...lines, footer].join('\n')
+}
+
+const NOTICE_WORDS = 600
+
+/** What the owner is told when a session starts waiting: where it is, the end of what it said, and the /take for it. */
+export function sessionNotice(number: number, s: OpenSession, now: number): string {
+  const words = Array.from(s.lastWords.trim()).slice(-NOTICE_WORDS)
+  const said = words.length ? `\n${(s.lastWords.trim().length > NOTICE_WORDS ? `…${words.join('')}` : words.join('')).split('\n').map(l => `> ${l}`).join('\n')}` : ''
+  const head = `🔔 **${cut(oneLine(s.name) || 'unnamed', 40)}** · \`${cut(oneLine(lastParts(s.cwd)), 40)}\` · ${stateText(s, now)}`
+  return `${head}${said}\nSend **/take ${number}** to carry on with a copy of it here.`
+}
+
+/** The session ids of the list, plus `id` at the end when it is not there; its number. Keeps the list. */
+export function numberFor(botName: string, id: string, now = Date.now()): number {
+  const ids = [...(sessionNumbers(botName, now) ?? [])]
+  let at = ids.indexOf(id)
+  if (at < 0) { ids.push(id); at = ids.length - 1 }
+  rememberSessionList(botName, ids, now)
+  return at + 1
 }

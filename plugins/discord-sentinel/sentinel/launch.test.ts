@@ -197,6 +197,15 @@ describe('v23 name', () => {
   })
 })
 
+// ── 2.7: a copy of the owner's session ────────────────────────────────────────
+test('a bot on a copy may answer the owner without asking, and nothing more', () => {
+  const allow = (taken?: boolean) => buildBotSettings({ sentinelDir: '/s', botName: 'test-a', approval: false, taken }).permissions.allow
+  const discord = ['reply', 'react', 'edit_message', 'fetch_messages'].map(tool => `mcp__plugin_discord_discord__${tool}`)
+  expect(allow(true)).toEqual([...allow(), ...discord])
+  expect(allow(false)).toEqual(allow())
+  expect(allow().join()).not.toContain('mcp__')
+})
+
 // ── 2.3: messages from other sessions ────────────────────────────────────────
 describe('v23 session_messages', () => {
   const settings = (sessionMessages: unknown) => buildBotSettings({ sentinelDir: '/s', botName: 'test-a', approval: false, sessionMessages }) as any

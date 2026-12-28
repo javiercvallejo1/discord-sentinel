@@ -364,7 +364,8 @@ function buildBotSettings(i) {
   const allow = [
     ...["sleep", "new", "continue"].map((name) => `Bash(touch '${sq(join4(runDir, name))}')`),
     ...(i.projectNames ?? []).map((name) => `Bash(touch '${sq(join4(runDir, "switch", name))}')`),
-    `Bash(${script("note")} '${sq(i.botName)}' *)`
+    `Bash(${script("note")} '${sq(i.botName)}' *)`,
+    ...i.taken ? ["reply", "react", "edit_message", "fetch_messages"].map((tool) => `mcp__plugin_discord_discord__${tool}`) : []
   ];
   const inbound = sessionMessages(i.sessionMessages);
   const settings = { permissions: { allow }, hooks, ...inbound ? { crossSessionInbound: inbound } : {} };
@@ -1643,7 +1644,7 @@ function resolveClaudeBin() {
   ];
   return claudePaths.find((p) => existsSync6(p)) ?? "claude";
 }
-function prepareRunDir(botName, config, installedPluginsPath) {
+function prepareRunDir(botName, config, installedPluginsPath, taken = false) {
   const runDir = runDirFor(botName);
   ensurePrivateDir(RUN_DIR);
   ensurePrivateDir(runDir);
@@ -1685,7 +1686,8 @@ function prepareRunDir(botName, config, installedPluginsPath) {
     plugins,
     installedPlugins,
     projectNames: configured.length ? listed : [],
-    sessionMessages: config.session_messages
+    sessionMessages: config.session_messages,
+    taken
   });
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + `
 `);
@@ -1719,7 +1721,7 @@ async function spawnSession(botName, config, wake, options = {}) {
       log(`[${botName}] Not launching in project ${current.name}: its folder does not exist`);
       return null;
     }
-    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath);
+    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath, !!taken);
     const launch = async (resume2) => {
       const how = resume2.kind === "pinned" ? `pinned ${resume2.sessionId.slice(0, 8)}` : resume2.kind === "continue" ? "--continue (no pin yet)" : resume2.why === "reset" ? "fresh (new conversation requested)" : resume2.why === "folder" ? "fresh (saved conversation belongs to another folder)" : resume2.why === "expired" ? `fresh (conversation older than ${config.new_conversation_after_hours} h)` : "fresh";
       log(`[${botName}] Launch: ${how}${resume2.kind === "pinned" && resume2.fork ? " (a copy)" : ""}${config.model ? ` \xB7 model ${config.model}` : ""}${config.effort ? ` \xB7 effort ${config.effort}` : ""} \xB7 permission ${permissionMode}${current.named ? ` \xB7 project ${current.name}` : ""}`);

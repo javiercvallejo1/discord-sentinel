@@ -102,6 +102,7 @@ export function buildBotSettings(i: {
   installedPlugins?: string[] | null  // What is installed; null when that is not known
   projectNames?: string[]  // The names a switch can be requested for (projects.txt); none when the bot has no projects
   sessionMessages?: unknown  // The bot's `session_messages`, as written in bots.json
+  taken?: boolean  // The bot is on a copy of a session of the owner's
 }): {
   permissions: { allow: string[] }
   hooks: Record<string, unknown[]>
@@ -137,6 +138,8 @@ export function buildBotSettings(i: {
     ...(i.projectNames ?? []).map(name => `Bash(touch '${sq(join(runDir, 'switch', name))}')`),
     // Its own notes: bot-hook.sh tells the model a command that starts just so.
     `Bash(${script('note')} '${sq(i.botName)}' *)`,
+    // On a copy the bot may run in a stricter mode than its own, in a folder that allows none of this.
+    ...(i.taken ? ['reply', 'react', 'edit_message', 'fetch_messages'].map(tool => `mcp__plugin_discord_discord__${tool}`) : []),
   ]
   const inbound = sessionMessages(i.sessionMessages)
   const settings = { permissions: { allow }, hooks, ...(inbound ? { crossSessionInbound: inbound } : {}) }

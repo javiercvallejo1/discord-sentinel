@@ -197,7 +197,7 @@ export function resolveClaudeBin(): string {
  * Set up run/<bot>/ for a new session: drop what the last one left and write the
  * settings file. session.json, the pin, stays.
  */
-function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?: string) {
+function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?: string, taken = false) {
   const runDir = runDirFor(botName)
   ensurePrivateDir(RUN_DIR)
   ensurePrivateDir(runDir)
@@ -233,6 +233,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
     projectNames: configured.length ? listed : [],  // The hook prints a switch command for each name only when the bot has projects
     sessionMessages: config.session_messages,
+    taken,
   })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
@@ -285,7 +286,7 @@ export async function spawnSession(
       return null
     }
 
-    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath)
+    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath, !!taken)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`

@@ -53,6 +53,9 @@ Send these to a bot in Discord. Anything else you send is a normal message.
 | `/model <name>`, `/effort <level>` | Change the model or the effort. |
 | `/compact` | Compact the conversation. |
 | `/goal <text>` | Keep the bot working until the goal is met. |
+| `/sessions`, `/take <n>`, `/back` | See your own open sessions, answer one through the bot, and return. |
+| `/usage` | Show the tokens each bot used. |
+| `/update` | Install the newest version. |
 | `/status` | Show what the bot is doing. |
 | `/notes` | List the notes waiting for the bot. |
 | `/help` | List these commands. |

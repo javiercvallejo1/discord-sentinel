@@ -66,7 +66,7 @@ export function buildStatus(i: {
       session_messages: sessionMessages(config.session_messages) ?? 'default',
       notes: { pending: notes.length, next_due: notes.length ? iso(notes[0].due) : null },
       conversation: i.conversationOf?.(name) ?? conversationState(runDirFor(name), {
-        folder: here.folder, hours: config.new_conversation_after_hours, named: here.named,
+        folder: here.folder, hours: config.new_conversation_after_hours, named: here.named, taken: !!here.taken,
       }),
       session: state.status === 'active' && sessionPid !== undefined && sessionStartedAt !== undefined
         ? { pid: sessionPid, started_at: iso(sessionStartedAt), session_id: state.sessionId ?? null, ready: state.readyAt !== undefined }

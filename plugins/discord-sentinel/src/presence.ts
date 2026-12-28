@@ -7,7 +7,7 @@ import type { BotConfig, BotState } from './state.ts'
 /** The idle presence: the folder name of the default project, the name of a named one. Read when applied, so a switch shows. */
 export function idleActivityFor(botName: string, config: BotConfig): string {
   const where = resolveProject(botName, config)
-  const label = where.named ? where.name : where.folder.split('/').filter(Boolean).pop() || where.folder
+  const label = where.taken ? `session "${where.taken.name}"` : where.named ? where.name : where.folder.split('/').filter(Boolean).pop() || where.folder
   return `Idle — ${label} — DM to start`
 }
 

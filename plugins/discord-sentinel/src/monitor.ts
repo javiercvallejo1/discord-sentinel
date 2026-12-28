@@ -38,6 +38,10 @@ import { publishStatus } from './status-file.ts'
 import { NOTE_TYPE_BLOCKED_MS, decideTick } from './tick.ts'
 import { trackUsage } from './usage.ts'
 import { noteWakeNow, wakeForNotes } from './wake.ts'
+import { type TakeDeps, TAKE_WAIT_MS, TAKE_OWNER_ACTIVE_MS } from './take.ts'
+import { readTaken } from './taken.ts'
+import { defaultSessionsDeps } from './claude/open-sessions.ts'
+import { watchTick } from './sessions-watch.ts'
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
 const MONITOR_INTERVAL_MS = 3000
@@ -58,6 +62,7 @@ export interface MonitorIO {
   spawn?: typeof spawnSession
   typeLine?: (screenId: string, line: string) => Promise<TypeResult>  // Without it notes wake by restart only
   typeCommand?: (screenId: string, line: string) => Promise<TypeResult>
+  take?: TakeDeps  // What /take looks at (tests)
 }
 
 export const monitorIO: MonitorIO = {
@@ -80,6 +85,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
   state.tickRunning = true
   try {
     const hadWake = !!state.pendingWake
+    watchTick(botName, state, io, io.take?.sessions ?? defaultSessionsDeps())
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
     const input = gatherTick(botName, state, sighting, io.claudeDir)
@@ -116,16 +122,26 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       // One delivery at a time: noteLaunch holds the notes of one.
       input.typeNote = typable && again && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
     }
+    // A note is never typed into a copy of the owner's session. It waits while the owner is there,
+    // then the session ends, and the bot delivers it in its own conversation.
+    const onTake = state.status === 'active' && input.sessionActive && !!readTaken(botName)
+    if (onTake && input.noteDue) {
+      const ownerThere = (input.promptedAt !== undefined && input.now - input.promptedAt < TAKE_OWNER_ACTIVE_MS) || activityOf(input) !== 'idle'
+      if (ownerThere) input.noteDue = false
+      else { input.noteByTyping = false; input.typeNote = false }
+    }
     const awake = state.status === 'active' && input.sessionActive
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined
     // /status says what the session was doing before the command's own turn.
     if (request) handleCommandRequest(botName, state, io, request, true)
     else if (awake) state.activity = activityOf(input)
     input.settingsAt = state.pendingCommand?.at
+    input.takeAt = state.pendingTake?.at
     // A compaction must not be cut off, and looks like idleness until it is done.
     if (compacting(state)) {
       input.noteDue = false
       input.settingsAt = undefined
+      input.takeAt = undefined
       input.idleTimeoutMinutes = 0
       input.timeoutHours = 0
     }
@@ -154,6 +170,11 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       if (awake && owed && !kill && settingHasToWait(input, owed.at)) {
         state.pendingCommand = undefined
         answerCommand(botName, state, io, owed, renderMessage('setting_later', { label: state.config.label, changes: changesText(owed.saved) }))
+      }
+      const waiting = state.pendingTake
+      if (awake && waiting && !kill && input.now - waiting.at >= TAKE_WAIT_MS) {
+        state.pendingTake = undefined
+        answerCommand(botName, state, io, waiting.ref, renderMessage('take_expired', { label: state.config.label }))
       }
       const failed = notify?.startsWith('failure_') ? input.failure : undefined
       const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at
@@ -198,7 +219,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
         state.expectReady = false
         // The owner asked for it, or is about to be told. Otherwise the DM stays
         // pending, and reclaiming reports it lost.
-        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || kill === 'settings' || notify) state.pendingWake = undefined
+        if (kill === 'sleep' || kill === 'new' || kill === 'continue' || kill === 'switch' || kill === 'note' || kill === 'settings' || kill === 'take' || notify) state.pendingWake = undefined
         if (kill === 'new') state.newPending = true
         if (kill === 'continue') state.continuePending = true
         state.screenMisses = 0
@@ -215,7 +236,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       }
       const typed = awake && !kill && await typeDue(botName, state, io, input)
       if (type === 'note' && !typed && !compacting(state)) await deliverByTyping(botName, state, io, noteWake!)
-      if (awake && !kill) reportWaitingNotes(botName, state, io, input.now)
+      if (awake && !kill && !onTake) reportWaitingNotes(botName, state, io, input.now)
     }
   } finally {
     state.tickRunning = false

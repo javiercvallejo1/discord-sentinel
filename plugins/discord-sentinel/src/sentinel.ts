@@ -49,7 +49,7 @@ import { wakingBot } from './wake.ts'
 export { resolveSentinelDir, createSentinelDirs, BOT_NAME_RE, isValidBotName, runDirFor } from './paths.ts'
 export { type BotState, newBotState, markLaunched } from './state.ts'
 export { redactSecrets, pruneLogs } from './log.ts'
-export { MESSAGES, renderMessage, agoText } from './messages.ts'
+export { MESSAGES, renderMessage, agoText, spanText } from './messages.ts'
 export { type CommandRef, sendReply } from './discord-api.ts'
 export { matchScreenSessions, quitScreen, listScreenIds } from './screen.ts'
 export {
@@ -116,6 +116,32 @@ export {
   resolveClaudeBin,
   spawnSession,
 } from './claude/launch.ts'
+export {
+  type AgentsRun,
+  type OpenSession,
+  type TranscriptTail,
+  type SessionsDeps,
+  listOpenSessions,
+  readTranscriptTail,
+  sessionsAnswer,
+  sessionNumbers,
+  forgetSessionList,
+  sessionNotice,
+} from './claude/open-sessions.ts'
+export { type Watch, readWatch, watchOn, watchOff, watchTick, WATCH_QUIET_MS, WATCH_EVERY_MS } from './sessions-watch.ts'
+export { type PendingTake, TAKE_WAIT_MS, carryOutTake, refuseTakeNow, type TakeRequest, parseTake, takeAsleep, backAsleep, leaveTake } from './take.ts'
+export {
+  type Taken,
+  readTaken,
+  readLastCopy,
+  takeOnDisk,
+  returnOnDisk,
+  settleTake,
+  currentCopy,
+  takenDisplayName,
+  consumeTakeLost,
+} from './taken.ts'
+export { permissionFromTranscript, stricterMode } from './claude/settings.ts'
 export { type Note, nextRepeat, readNotes, noteWhat, notesList } from './notes.ts'
 export { forgetDmChannels } from './dm-channel.ts'
 export { formatTokens, trackUsage, usageAnswerFor, readUsageLedger } from './usage.ts'
@@ -157,6 +183,7 @@ export { isOwnerDm, type ConnectDeps, connectBot, connectAndMonitor } from './ga
 export { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
 export {
   type CommandRequest,
+  handleCommandRequest,
   type PendingCommand,
   type Activity,
   IDLE_COMMANDS,
@@ -172,6 +199,7 @@ export {
   type GoalFacts,
   goalFacts,
 } from './claude/transcript.ts'
+export { respawnFresh, reclaimBot } from './reclaim.ts'
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { gatherTick } from './monitor-inputs.ts'

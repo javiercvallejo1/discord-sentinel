@@ -17,7 +17,7 @@ import {
 import { homedir } from 'os'
 import { join, resolve } from 'path'
 import { log } from '../log.ts'
-import { mtimeOf, SENTINEL_DIR, runDirFor, ensurePrivateDir } from '../paths.ts'
+import { mtimeOf, SENTINEL_DIR, UUID_RE, runDirFor, ensurePrivateDir } from '../paths.ts'
 import { sameFolder, resolveProject } from '../projects.ts'
 import type { BotConfig } from '../state.ts'
 
@@ -54,7 +54,7 @@ export function hasResumableSession(projectDir: string, claudeDir?: string): boo
 export type FreshReason = 'reset' | 'folder' | 'expired'
 
 /** Which conversation a new session picks up. */
-export type ResumeMode = { kind: 'pinned'; sessionId: string } | { kind: 'continue' } | { kind: 'fresh'; why?: FreshReason }
+export type ResumeMode = { kind: 'pinned'; sessionId: string; fork?: true } | { kind: 'continue' } | { kind: 'fresh'; why?: FreshReason }
 
 /** The conversation a bot's last session reported through its SessionStart hook. */
 export interface SessionPin {
@@ -65,7 +65,7 @@ export interface SessionPin {
   at: number  // mtime of session.json in epoch ms; the JSON's own "at" only has second resolution
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export { UUID_RE }
 
 /** Null when there is no usable pin: no file, bad JSON, no UUID session_id or no transcript_path. */
 export function readSessionPin(runDir: string): SessionPin | null {
@@ -134,7 +134,7 @@ export function isResetMarker(runDir: string): boolean {
 
 export function conversationState(
   runDir: string,
-  launch: { folder?: string; hours?: unknown; now?: number; named?: boolean } = {},
+  launch: { folder?: string; hours?: unknown; now?: number; named?: boolean; taken?: boolean } = {},
 ): ConversationState {
   if (!existsSync(join(runDir, 'session.json'))) return 'none'
   const pin = readSessionPin(runDir)
@@ -146,7 +146,8 @@ export function conversationState(
     reset: isResetMarker(runDir),
     sameFolder: launch.folder === undefined || sameFolder(pin?.cwd, launch.folder, launch.named),
     namedProject: launch.named,
-    expired: !!pin && pinExpired(pin, launch.hours, launch.now),
+    expired: !launch.taken && !!pin && pinExpired(pin, launch.hours, launch.now),
+    taken: launch.taken,
   })
   return resume.kind === 'pinned' ? 'pinned' : 'new-on-next-message'
 }
@@ -271,23 +272,26 @@ export function chooseResume(i: {
   sameFolder?: boolean  // The pin's folder is the one this launch runs in (default: yes)
   expired?: boolean  // The conversation is older than the bot's limit
   namedProject?: boolean  // A project other than the default: its folder holds conversations of the owner's own, so never --continue
+  taken?: boolean  // The bot is on a take: never fresh when its copy cannot be opened, and a fresh pin is forked from the original
 }): ResumeMode {
+  // A pin that says `take` is the owner's own session id: only a fork of it may be opened, and only for a bot on a take.
+  if (i.pin?.source === 'take' && !i.taken) i = { ...i, pin: null }
   if (!i.pinFileExists) return { kind: i.projectHasSessions && !i.namedProject ? 'continue' : 'fresh' }
   if (i.reset) return { kind: 'fresh', why: 'reset' }
   if (!i.pin || !i.transcriptExists) return { kind: 'fresh' }
   if (i.sameFolder === false) return { kind: 'fresh', why: 'folder' }
   if (i.expired) return { kind: 'fresh', why: 'expired' }
-  return { kind: 'pinned', sessionId: i.pin.sessionId }
+  return i.pin.source === 'take' && i.taken ? { kind: 'pinned', sessionId: i.pin.sessionId, fork: true } : { kind: 'pinned', sessionId: i.pin.sessionId }
 }
 
 /** What the next message does about the conversation of the bot's current project, by the rule the launch uses. */
-export function nextConversationText(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string): string {
+export function nextConversationText(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, claudeDir?: string, where = ' there'): string {
   const now = resolveProject(botName, config, sentinelDir)
   const state = conversationState(runDirFor(botName, sentinelDir), {
-    folder: now.folder, hours: config.new_conversation_after_hours, named: now.named,
+    folder: now.folder, hours: config.new_conversation_after_hours, named: now.named, taken: !!now.taken,
   })
   const continues = state === 'pinned' || (state === 'none' && !now.named && hasResumableSession(now.folder, claudeDir))
-  return continues ? 'Your next message continues its conversation there.' : 'Your next message starts a new conversation there.'
+  return continues ? `Your next message continues its conversation${where}.` : `Your next message starts a new conversation${where}.`
 }
 
 // A pin that failed to resume is set aside, not lost: the cause may be passing.

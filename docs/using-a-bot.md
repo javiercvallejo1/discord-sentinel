@@ -2,7 +2,7 @@
 
 ## Commands you can send a bot
 
-`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status`, `/help`, `/compact`, `/goal`, `/usage` and `/update` are different from the [commands in Claude Code](#commands-in-claude-code): send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
+`/sleep`, `/new`, `/continue`, `/project`, `/notes`, `/model`, `/effort`, `/status`, `/help`, `/compact`, `/goal`, `/sessions`, `/take`, `/back`, `/usage` and `/update` are different from the [commands in Claude Code](#commands-in-claude-code): send them **to the bot in Discord**, as the owner. Anything else you send, including other messages that start with `/`, is a normal message and wakes the bot.
 
 | You send | Bot awake | Bot asleep |
 |---|---|---|
@@ -20,9 +20,17 @@
 | `/goal some text` | Once the current turn is over, the sentinel sets the goal in the session and tells you. Claude Code then keeps the bot working until the goal is met, and the bot tells you the result. At most about 400 characters, on one line (emoji and other wide characters count twice). | Wakes the bot with `some text` as its message, then sets the goal. |
 | `/goal` | The daemon answers with the goal, its state and the last check, or says there is none. Nothing is typed. | The same. No session starts. |
 | `/goal clear` (also `stop`, `off`, `reset`, `none`, `cancel`) | Typed at once, also in the middle of a turn; the bot confirms when the goal is gone. | With an active goal, the bot says that it carries on at the next message, so send `/goal clear` then. No session starts. |
+| `/sessions` | The daemon lists your own open Claude Code sessions on this computer: number, name, folder, state and how long, and the start of what each said last. The session goes on. | The same. No session starts. |
+| `/sessions on`, `/sessions off` | Turns on, or off, a message from this bot when one of your sessions has been idle or waiting for 2 minutes. See [Working with your other sessions](other-sessions.md#answer-a-session-from-discord). | The same. |
+| `/take 2` | When the turn is over, the session ends and the bot goes onto a copy of session 2 of the last list. It tells you what that session said last. | The same, at once. |
+| `/take 2 some text` | As `/take 2`; the text is not carried over, and the bot says to send it again. | Goes onto the copy and wakes the bot with `some text` as its first message there. |
+| `/take last` | As `/take 2`, onto the copy the bot came back from last. | The same, at once. |
+| `/back` | When the turn is over, the bot returns to its own conversation and project, and says how to open the copy at your desk. | The same, at once. |
 | `/update` | The daemon looks for a newer version of the plugin. If there is none it says so; otherwise it says it is installing it, updates the plugin and the daemon restarts by itself. Sessions keep running. See [Updating](updating.md). | The same. No session starts. |
 | `/help` | The daemon lists the commands a bot takes (`/project` only for a bot with projects). The session goes on. | The same list. No session starts. |
 | `/usage` | The daemon answers for every bot of the pool: the tokens its sessions used today and in the last 7 days. The session goes on. | The same. No session starts. |
+
+`/new`, `/continue` and `/project <name>` on a bot that is on a copy of a session return it to its own conversation first, then do what they say there. `/sleep` changes nothing: the next message carries on with the copy.
 
 A sleeping bot answers any other text after `/notes` with the list too, without waking. See [Notes and follow-ups](notes.md).
 

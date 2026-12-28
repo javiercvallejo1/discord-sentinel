@@ -673,7 +673,7 @@ describe('v24 the answer as a reply', () => {
   test('posts to the command\'s channel as a reply to its message, with a time limit', async () => {
     expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(true)
     expect(calls.map(c => c.url)).toEqual(['https://discord.com/api/v10/channels/200000000000000002/messages'])
-    expect(JSON.parse(calls[0].init.body)).toEqual({ content: 'hi', message_reference: { message_id: '300000000000000003', fail_if_not_exists: false } })
+    expect(JSON.parse(calls[0].init.body)).toEqual({ content: 'hi', allowed_mentions: { parse: [] }, message_reference: { message_id: '300000000000000003', fail_if_not_exists: false } })
     expect(calls[0].init.headers.Authorization).toBe('Bot tok')
     expect(calls[0].init.signal).toBeInstanceOf(AbortSignal)
   })

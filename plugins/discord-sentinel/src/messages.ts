@@ -80,6 +80,37 @@ export const MESSAGES: Record<string, string> = {
   command_busy: '**{label}** is still waiting for your {command} to take effect. Send that again after it.',
   command_unconfirmed: '⚠️ **{label}**: {command} was typed 10 minutes ago, but nothing shows that it took effect.',
   command_not_typed: '⚠️ **{label}**: {command} could not be typed into its session for 10 minutes. It was not done.',
+  sessions_header: '**Your open sessions** that wait for you, then those at work:',
+  sessions_footer: 'Send **/take <number>** to carry on with one of them here.',
+  sessions_none: 'No session of yours is open on this computer.',
+  sessions_unavailable: "⚠️ I could not list your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.",
+  watch_on: "I will tell you here when one of your sessions waits for you: idle or asking something for 2 minutes. Only one bot does this at a time. **/sessions off** ends it.",
+  watch_moved: 'It was on with **{other}**.',
+  watch_off: 'Done: I will not tell you when a session waits any more.',
+  watch_off_none: 'It was not on.',
+  take_usage: 'Send **/take <number>** with a number from **/sessions**, and more words after it to hand them over at once. **/take last** goes back to the copy this bot came back from.',
+  take_no_list: 'Send **/sessions** first: the numbers are those of the list I sent you, and I have none from the last hour.',
+  take_unknown_number: 'There is no number {n} in the list I sent. Send **/sessions** for a new one.',
+  take_gone: 'That session is not open any more, or has no conversation to copy. Send **/sessions** for a new list.',
+  take_busy: 'That session is still working. Take it when it waits for you: **/sessions on** tells you.',
+  take_taken: 'That session is already taken by **{bot}**. Send **/back** to that bot first.',
+  take_already: '**{label}** is on a copy of a session already. Send **/back** first.',
+  take_raced: '**{label}** started something meanwhile. Send that again.',
+  take_failed: '⚠️ **{label}** could not take that session: its saved conversation files could not be updated. Nothing changed. Run /doctor.',
+  take_later: '**{label}** is at work. It switches when the current work is done.{text}',
+  take_later_text: ' The words after the command are not carried over: send them again then.',
+  take_text_dropped: 'The words after the command were not passed on: send them as your next message.',
+  take_expired: '⚠️ **{label}** did not finish its work within 10 minutes, so nothing was switched. Send the command again when it is done.',
+  take_unavailable: '⚠️ I could not look at your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.',
+  take_last_none: 'There is no copy to go back to: it was never used, or its conversation is gone. Send **/sessions**.',
+  take_lost: '⚠️ **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.',
+  take_left: 'Left the copy of **{name}**.{last}',
+  take_left_last: ' **/take last** goes back to it.',
+  take_done_tail: 'Your next message carries on with a copy of it here. The session at your desk stays as it is. **/back** returns to my own conversation.',
+  back_none: '**{label}** is not on a copy of a session.',
+  back_failed: '⚠️ **{label}** could not go back: its saved conversation files could not be updated. Nothing changed. Run /doctor.',
+  back_done: '**{label}** is back on its own conversation. {conversation}',
+  back_copy: 'The copy is session `{id}`: at your desk send `/resume {id}` in the terminal of that session, or run `claude --resume {id}` in `{folder}`.',
   command_lost: '⚠️ **{label}**: the session ended before {command} took effect. It was not done.',
 }
 
@@ -90,10 +121,15 @@ export function renderMessage(key: string, vars: Record<string, string>): string
 
 /** How long ago, for a message: whole minutes, hours or days, rounded down. */
 export function agoText(ms: number): string {
+  return `${spanText(ms)} ago`
+}
+
+/** How long, for a message: whole minutes, hours or days, rounded down. */
+export function spanText(ms: number): string {
   const minutes = Math.floor(ms / 60_000)
-  if (minutes < 1) return 'less than a minute ago'
+  if (minutes < 1) return 'less than a minute'
   const [count, unit] = minutes < 60 ? [minutes, 'minute']
     : minutes < 24 * 60 ? [Math.floor(minutes / 60), 'hour']
     : [Math.floor(minutes / (24 * 60)), 'day']
-  return `${count} ${unit}${count === 1 ? '' : 's'} ago`
+  return `${count} ${unit}${count === 1 ? '' : 's'}`
 }

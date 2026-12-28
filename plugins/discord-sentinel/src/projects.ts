@@ -15,6 +15,7 @@ import { isAbsolute, join, resolve } from 'path'
 import { log } from './log.ts'
 import { SENTINEL_DIR, runDirFor, writePrivateFile, ensurePrivateDir } from './paths.ts'
 import { type BotConfig, poolConfig } from './state.ts'
+import { readTaken, takenDisplayName } from './taken.ts'
 
 /** A path as the file system sees it: links resolved, or just made absolute when it is not there. */
 export function isDirectory(path: string): boolean {
@@ -81,11 +82,15 @@ export interface ResolvedProject {
   folder: string
   named: boolean
   projects: Record<string, string>  // The valid configured entries
+  taken?: { name: string }  // The bot is on a copy of a session of the owner's: its cleaned name. `name` is then the fixed word `taken`
 }
 
 /** Where the bot works now. A name that is no longer configured resolves to the default project. Silent: callers run often. */
 export function resolveProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR, defaultProject = poolConfig.default_project): ResolvedProject {
   const { projects } = parseProjects(config.projects)
+  // On a take the folder is the owner's: like a named project, never created and never --continue.
+  const taken = readTaken(botName, sentinelDir)
+  if (taken) return { name: 'taken', folder: taken.cwd, named: true, projects, taken: { name: takenDisplayName(taken.name) } }
   const name = readCurrentProject(botName, sentinelDir)
   if (name !== 'default' && Object.hasOwn(projects, name)) return { name, folder: projects[name], named: true, projects }
   return { name: 'default', folder: config.project || defaultProject, named: false, projects }
@@ -109,6 +114,7 @@ export function switchProject(botName: string, to: string, config: BotConfig, se
   const { projects } = parseProjects(config.projects)
   const known = to === 'default' || (PROJECT_NAME_RE.test(to) && Object.hasOwn(projects, to))
   if (!known) return { ok: false, reason: 'unknown', current: from }
+  if (readTaken(botName, sentinelDir)) return { ok: false, reason: 'files', current: from }  // On a take the bot's own project waits
   if (from === to) return { ok: true, from, to, changed: false }
   // A named project's folder is the owner's: never created. The default one is made at launch.
   if (to !== 'default' && !isDirectory(projects[to])) return { ok: false, reason: 'folder', current: from }
@@ -200,7 +206,8 @@ export function switchProject(botName: string, to: string, config: BotConfig, se
 export function settleProject(botName: string, config: BotConfig, sentinelDir = SENTINEL_DIR): ResolvedProject & { removed?: string } {
   const name = readCurrentProject(botName, sentinelDir)
   let removed: string | undefined
-  if (name !== 'default' && !Object.hasOwn(parseProjects(config.projects).projects, name)) {
+  // On a take the bot's own project waits, parked: nothing may switch it now.
+  if (name !== 'default' && !readTaken(botName, sentinelDir) && !Object.hasOwn(parseProjects(config.projects).projects, name)) {
     const moved = switchProject(botName, 'default', config, sentinelDir)
     log(`[${botName}] Project ${name} is no longer configured — back to the default project${moved.ok ? '' : ` (${moved.reason})`}`)
     if (moved.ok) removed = name

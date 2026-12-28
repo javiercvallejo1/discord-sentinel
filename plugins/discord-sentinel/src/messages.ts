@@ -106,6 +106,7 @@ export const MESSAGES: Record<string, string> = {
   take_lost: '⚠️ **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.',
   take_left: 'Left the copy of **{name}**.{last}',
   take_left_last: ' **/take last** goes back to it.',
+  take_dialog: 'It has a dialog open on its screen, and I cannot read it from here. Send **ask me again** to get the question here.',
   take_done_tail: 'Your next message carries on with a copy of it here. The session at your desk stays as it is. **/back** returns to my own conversation.',
   back_none: '**{label}** is not on a copy of a session.',
   back_failed: '⚠️ **{label}** could not go back: its saved conversation files could not be updated. Nothing changed. Run /doctor.',

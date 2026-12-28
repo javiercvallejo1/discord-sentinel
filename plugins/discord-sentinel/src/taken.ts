@@ -20,6 +20,7 @@ export interface Taken {
   transcriptPath: string
   permissionMode: PermissionToken  // The original's, as this daemon names modes
   at: number
+  dialog?: true  // It had a dialog open. Claude Code saves that turn only once it is answered: the copy lacks it
 }
 
 /** The copy a bot returned from last, for /take last. */
@@ -52,7 +53,7 @@ function validTaken(raw: any): Taken | null {
   if (typeof name !== 'string' || typeof cwd !== 'string' || !isAbsolute(cwd)) return null
   if (typeof transcriptPath !== 'string' || !isAbsolute(transcriptPath)) return null
   if (!(PERMISSION_TOKENS as string[]).includes(mode) || typeof at !== 'number') return null
-  return { sessionId, name: Array.from(name).slice(0, NAME_MAX).join(''), cwd, transcriptPath, permissionMode: mode as PermissionToken, at }
+  return { sessionId, name: Array.from(name).slice(0, NAME_MAX).join(''), cwd, transcriptPath, permissionMode: mode as PermissionToken, at, ...(raw.dialog === true ? { dialog: true as const } : {}) }
 }
 
 /** The take this bot is on; null when none, or the file is not one. */
@@ -179,7 +180,7 @@ export function takeOnDisk(
     undo.push(() => rmSync(takenPath(runDir), { force: true }))
     writePrivateFile(takenPath(runDir), JSON.stringify({
       session_id: target.sessionId, name: target.name, cwd: target.cwd, transcript_path: target.transcriptPath,
-      permission_mode: target.permissionMode, at: options.now ?? Date.now(),
+      permission_mode: target.permissionMode, at: options.now ?? Date.now(), ...(target.dialog ? { dialog: true } : {}),
     }) + '\n')
     return { ok: true }
   } catch (err: any) {

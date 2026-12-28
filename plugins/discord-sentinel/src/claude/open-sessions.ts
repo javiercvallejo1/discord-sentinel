@@ -33,14 +33,12 @@ export interface OpenSession {
   transcriptPath: string
   lastTurnAt: number
   lastWords: string  // What it said last, whole
-  question?: string  // An open question dialog: the question and its options
 }
 
 /** What the tail of a transcript says. A field is absent when it was not found. */
 export interface TranscriptTail {
   lastTurnAt?: number  // Its newest assistant or user record
   lastWords?: string  // The text of its newest assistant record that has any
-  question?: string  // An AskUserQuestion nothing has answered yet: the question and its options
   permissionMode?: string  // The newest permission-mode record
 }
 
@@ -88,29 +86,8 @@ const textOf = (record: any): string | undefined => {
   return parts.length ? parts.join('\n') : undefined
 }
 
-/** The question and options of an AskUserQuestion block, as plain lines. */
-function questionOf(record: any): string | undefined {
-  const blocks = record?.message?.content
-  if (!Array.isArray(blocks)) return undefined
-  const lines: string[] = []
-  for (const block of blocks) {
-    if (block?.type !== 'tool_use' || block.name !== 'AskUserQuestion' || !Array.isArray(block.input?.questions)) continue
-    for (const q of block.input.questions) {
-      if (typeof q?.question !== 'string') continue
-      lines.push(q.question)
-      const options = Array.isArray(q.options) ? q.options : []
-      options.forEach((o: any, i: number) => {
-        if (typeof o?.label !== 'string') return
-        lines.push(`${i + 1}. ${o.label}${typeof o.description === 'string' && o.description ? `: ${o.description}` : ''}`)
-      })
-    }
-  }
-  return lines.length ? lines.join('\n') : undefined
-}
-
 const tailOf = (lines: string[]): TranscriptTail => {
   const tail: TranscriptTail = {}
-  let answered = false  // A user record is newer than whatever is found from here on
   for (let i = lines.length - 1; i >= 0; i--) {
     let record: any
     try { record = JSON.parse(lines[i]) } catch { continue }
@@ -121,18 +98,16 @@ const tailOf = (lines: string[]): TranscriptTail => {
     const at = typeof record?.timestamp === 'string' ? Date.parse(record.timestamp) : NaN
     if (record?.type === 'user' && record.isMeta !== true && !Number.isNaN(at)) {
       tail.lastTurnAt ??= at
-      answered = true
     } else if (record?.type === 'assistant' && record.isSidechain !== true) {
       if (!Number.isNaN(at)) tail.lastTurnAt ??= at
       const words = textOf(record)
       if (words && tail.lastWords === undefined) tail.lastWords = Array.from(words).slice(-LAST_WORDS_KEPT).join('')
-      if (!answered && tail.question === undefined) tail.question = questionOf(record)
     }
   }
   return tail
 }
 
-/** The newest turn, words, open question and permission mode, read from the end in growing windows. */
+/** The newest turn, words and permission mode, read from the end in growing windows. */
 export function readTranscriptTail(path: string): TranscriptTail {
   let tail: TranscriptTail = {}
   try {
@@ -226,7 +201,6 @@ export async function listOpenSessions(deps: SessionsDeps = defaultSessionsDeps(
       ...(typeof e.waitingFor === 'string' && e.waitingFor ? { waitingFor: e.waitingFor } : {}),
       lastTurnAt: tail.lastTurnAt ?? mtime,
       lastWords: tail.lastWords ?? '',
-      ...(e.status === 'waiting' && tail.question ? { question: tail.question } : {}),
     })
   }
   const rank = (s: OpenSession) => s.state === 'busy' ? 1 : 0
@@ -268,7 +242,7 @@ const stateText = (s: OpenSession, now: number) => {
 
 /** One line of the list. */
 export function sessionLine(number: number, s: OpenSession, now: number): string {
-  const words = oneLine(s.question ?? s.lastWords)
+  const words = oneLine(s.lastWords)
   const parts = [`${number}. **${cut(oneLine(s.name) || 'unnamed', 40)}**`, `\`${cut(oneLine(lastParts(s.cwd)), 40)}\``, stateText(s, now)]
   if (words) parts.push(`"${cut(words, LAST_WORDS_CHARS)}"`)
   return parts.join(' · ')
@@ -302,7 +276,7 @@ const NOTICE_WORDS = 600
 
 /** What the owner is told when a session starts waiting: where it is, the end of what it said, and the /take for it. */
 export function sessionNotice(number: number, s: OpenSession, now: number): string {
-  const text = (s.question ?? s.lastWords).trim()
+  const text = s.lastWords.trim()
   const words = Array.from(text).slice(-NOTICE_WORDS)
   const said = words.length ? `\n${(Array.from(text).length > NOTICE_WORDS ? `…${words.join('')}` : words.join('')).split('\n').map(l => `> ${l}`).join('\n')}` : ''
   const head = `🔔 **${cut(oneLine(s.name) || 'unnamed', 40)}** · \`${cut(oneLine(lastParts(s.cwd)), 40)}\` · ${stateText(s, now)}`

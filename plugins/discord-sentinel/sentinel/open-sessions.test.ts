@@ -29,8 +29,6 @@ afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 const record = (type: string, at: number, extra: object = {}) => JSON.stringify({ type, timestamp: new Date(at).toISOString(), ...extra })
 const said = (at: number, text: string) => record('assistant', at, { message: { content: [{ type: 'text', text }] } })
-const asked = (at: number, input: object) =>
-  record('assistant', at, { message: { content: [{ type: 'tool_use', name: 'AskUserQuestion', input }] } })
 const user = (at: number) => record('user', at, { message: { content: 'hi' } })
 
 /** Writes the transcript of session `n` in folder `cwd`, last written `at`. */
@@ -78,14 +76,6 @@ describe('readTranscriptTail', () => {
     ])
     const tail = readTranscriptTail(path)
     expect(tail.lastWords).toBe('the real one')
-  })
-
-  test('finds the question of the last AskUserQuestion', () => {
-    const path = transcript(1, work, [
-      user(NOW - minutes(5)),
-      asked(NOW - minutes(4), { questions: [{ question: 'Which one?', header: 'Pick', options: [{ label: 'A', description: 'first' }, { label: 'B' }] }] }),
-    ])
-    expect(readTranscriptTail(path).question).toBe('Which one?\n1. A: first\n2. B')
   })
 
   test('a file that cannot be read says nothing', () => {
@@ -180,15 +170,6 @@ describe('sessionsAnswer', () => {
     expect(text).toContain('idle 12 minutes')
     expect(text).toContain('Line one line two')
     expect(text.split('\n').filter(l => l.startsWith('1.')).length).toBe(1)
-  })
-
-  test('a waiting session with a question shows the question, cut the same way', async () => {
-    const e = entry(1, { status: 'waiting', waitingFor: 'input needed' })
-    mkdirSync(e.cwd, { recursive: true })
-    transcript(1, e.cwd, [said(NOW - minutes(4), 'before'), asked(NOW - minutes(3), { questions: [{ question: 'Which one?', options: [{ label: 'A' }, { label: 'B' }] }] })])
-    const text = await sessionsAnswer('test-bot', deps(run([e])))
-    expect(text).toContain('"Which one? 1. A 2. B"')
-    expect(text).not.toContain('before')
   })
 
   test('a waiting session says what it waits for', async () => {

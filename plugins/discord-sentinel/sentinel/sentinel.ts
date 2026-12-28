@@ -403,7 +403,7 @@ function validTaken(raw) {
     return null;
   if (!PERMISSION_TOKENS.includes(mode) || typeof at !== "number")
     return null;
-  return { sessionId, name: Array.from(name).slice(0, NAME_MAX).join(""), cwd, transcriptPath, permissionMode: mode, at };
+  return { sessionId, name: Array.from(name).slice(0, NAME_MAX).join(""), cwd, transcriptPath, permissionMode: mode, at, ...raw.dialog === true ? { dialog: true } : {} };
 }
 function readTaken(botName, sentinelDir = SENTINEL_DIR) {
   return validTaken(readJson(takenPath(runDirFor(botName, sentinelDir))));
@@ -519,7 +519,8 @@ function takeOnDisk(botName, target, copy, options = {}) {
       cwd: target.cwd,
       transcript_path: target.transcriptPath,
       permission_mode: target.permissionMode,
-      at: options.now ?? Date.now()
+      at: options.now ?? Date.now(),
+      ...target.dialog ? { dialog: true } : {}
     }) + `
 `);
     return { ok: true };
@@ -1324,6 +1325,7 @@ It is due again {when}.`,
   take_lost: "\u26A0\uFE0F **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.",
   take_left: "Left the copy of **{name}**.{last}",
   take_left_last: " **/take last** goes back to it.",
+  take_dialog: "It has a dialog open on its screen, and I cannot read it from here. Send **ask me again** to get the question here.",
   take_done_tail: "Your next message carries on with a copy of it here. The session at your desk stays as it is. **/back** returns to my own conversation.",
   back_none: "**{label}** is not on a copy of a session.",
   back_failed: "\u26A0\uFE0F **{label}** could not go back: its saved conversation files could not be updated. Nothing changed. Run /doctor.",
@@ -2407,32 +2409,8 @@ var textOf = (record) => {
   return parts.length ? parts.join(`
 `) : undefined;
 };
-function questionOf(record) {
-  const blocks = record?.message?.content;
-  if (!Array.isArray(blocks))
-    return;
-  const lines = [];
-  for (const block of blocks) {
-    if (block?.type !== "tool_use" || block.name !== "AskUserQuestion" || !Array.isArray(block.input?.questions))
-      continue;
-    for (const q of block.input.questions) {
-      if (typeof q?.question !== "string")
-        continue;
-      lines.push(q.question);
-      const options = Array.isArray(q.options) ? q.options : [];
-      options.forEach((o, i) => {
-        if (typeof o?.label !== "string")
-          return;
-        lines.push(`${i + 1}. ${o.label}${typeof o.description === "string" && o.description ? `: ${o.description}` : ""}`);
-      });
-    }
-  }
-  return lines.length ? lines.join(`
-`) : undefined;
-}
 var tailOf = (lines) => {
   const tail = {};
-  let answered = false;
   for (let i = lines.length - 1;i >= 0; i--) {
     let record;
     try {
@@ -2447,15 +2425,12 @@ var tailOf = (lines) => {
     const at = typeof record?.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
     if (record?.type === "user" && record.isMeta !== true && !Number.isNaN(at)) {
       tail.lastTurnAt ??= at;
-      answered = true;
     } else if (record?.type === "assistant" && record.isSidechain !== true) {
       if (!Number.isNaN(at))
         tail.lastTurnAt ??= at;
       const words = textOf(record);
       if (words && tail.lastWords === undefined)
         tail.lastWords = Array.from(words).slice(-LAST_WORDS_KEPT).join("");
-      if (!answered && tail.question === undefined)
-        tail.question = questionOf(record);
     }
   }
   return tail;
@@ -2577,8 +2552,7 @@ async function listOpenSessions(deps = defaultSessionsDeps(), limit = LIST_MAX) 
       transcriptPath,
       ...typeof e.waitingFor === "string" && e.waitingFor ? { waitingFor: e.waitingFor } : {},
       lastTurnAt: tail.lastTurnAt ?? mtime,
-      lastWords: tail.lastWords ?? "",
-      ...e.status === "waiting" && tail.question ? { question: tail.question } : {}
+      lastWords: tail.lastWords ?? ""
     });
   }
   const rank = (s) => s.state === "busy" ? 1 : 0;
@@ -2608,7 +2582,7 @@ var stateText = (s, now) => {
   return `${word} ${spanText(now - s.lastTurnAt)}`;
 };
 function sessionLine(number, s, now) {
-  const words = oneLine(s.question ?? s.lastWords);
+  const words = oneLine(s.lastWords);
   const parts = [`${number}. **${cut(oneLine(s.name) || "unnamed", 40)}**`, `\`${cut(oneLine(lastParts(s.cwd)), 40)}\``, stateText(s, now)];
   if (words)
     parts.push(`"${cut(words, LAST_WORDS_CHARS)}"`);
@@ -2642,7 +2616,7 @@ async function sessionsAnswer(botName, deps = defaultSessionsDeps(), seen) {
 }
 var NOTICE_WORDS = 600;
 function sessionNotice(number, s, now) {
-  const text = (s.question ?? s.lastWords).trim();
+  const text = s.lastWords.trim();
   const words = Array.from(text).slice(-NOTICE_WORDS);
   const said = words.length ? `
 ${(Array.from(text).length > NOTICE_WORDS ? `\u2026${words.join("")}` : words.join("")).split(`
@@ -4068,10 +4042,11 @@ function takeAnswer(label, taken, ownMode, effective, shown) {
   const head = `**${label}** is on a copy of **${name}** (\`${folder}\`).`;
   const mode = effective === ownMode ? "" : `
 Permissions: ${effective}, as in that session (this bot's own are looser).`;
+  const dialog = taken.dialog ? renderMessage("take_dialog", {}) : "";
   const tail = renderMessage("take_done_tail", {});
   let said = cutEnd(shown, SAID_CHARS);
   for (;; ) {
-    const text = [head + mode, said ? quote(said) : "", tail].filter(Boolean).join(`
+    const text = [head + mode, said ? quote(said) : "", dialog, tail].filter(Boolean).join(`
 
 `);
     if (text.length <= MESSAGE_CHARS || !said)
@@ -4101,13 +4076,13 @@ async function takeAsleep(botName, state, request, deps) {
   if (readTaken(botName))
     return fail("take_already");
   const ownMode = normalizePermissionMode(state.config.permission_mode);
-  const settled = (taken2, copy, shown2) => {
+  const settled = (taken2, copy, shown) => {
     if (state.status !== "idle" || isSessionActive(botName))
       return fail("take_raced");
     const effective = stricterMode(ownMode, taken2.permissionMode);
     if (!takeOnDisk(botName, taken2, copy).ok)
       return fail("take_failed");
-    return { ok: true, text: takeAnswer(label, taken2, ownMode, effective, shown2) };
+    return { ok: true, text: takeAnswer(label, taken2, ownMode, effective, shown) };
   };
   if (request.kind === "last") {
     const last = readLastCopy(botName);
@@ -4143,10 +4118,10 @@ async function takeAsleep(botName, state, request, deps) {
     cwd: found.cwd,
     transcriptPath: found.transcriptPath,
     permissionMode: permissionFromTranscript(tail.permissionMode),
-    at: deps.sessions.now()
+    at: deps.sessions.now(),
+    ...found.state === "waiting" ? { dialog: true } : {}
   };
-  const shown = found.state === "waiting" && tail.question ? tail.question : tail.lastWords ?? found.lastWords;
-  return settled(taken, undefined, shown);
+  return settled(taken, undefined, tail.lastWords ?? found.lastWords);
 }
 function copyText(ret) {
   const { copy, taken } = ret;

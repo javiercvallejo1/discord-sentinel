@@ -869,6 +869,16 @@ describe('bot-hook.sh session-start on a copy of the owner\'s session', () => {
     expect(line).toContain('The original is still open in the same folder')
   })
 
+  test('says that a dialog was open, only when one was', () => {
+    const file = (extra: object) => writeFileSync(join(runDir(), 'taken.json'), JSON.stringify({ session_id: SESSION_ID, name: 'x', cwd: '/p', transcript_path: '/t.jsonl', permission_mode: 'manual', at: 1, ...extra }))
+    file({ dialog: true })
+    expect(taken_line(runHook(['session-start', BOT], startInput('fork')).stdout)).toContain('ask it again')
+    file({ dialog: 'yes' })
+    expect(taken_line(runHook(['session-start', BOT], startInput('fork')).stdout)).not.toContain('ask it again')
+    file({})
+    expect(taken_line(runHook(['session-start', BOT], startInput('fork')).stdout)).not.toContain('ask it again')
+  })
+
   test('says nothing without taken.json, or when it holds no name', () => {
     expect(taken_line(runHook(['session-start', BOT], startInput('resume')).stdout)).toBeUndefined()
     writeFileSync(join(runDir(), 'taken.json'), '{"name":5}')

@@ -84,10 +84,11 @@ function takeAnswer(label: string, taken: Taken, ownMode: string, effective: str
   const folder = Array.from(taken.cwd.replace(/[\u0000-\u001f`]/g, ' ')).slice(-100).join('')
   const head = `**${label}** is on a copy of **${name}** (\`${folder}\`).`
   const mode = effective === ownMode ? '' : `\nPermissions: ${effective}, as in that session (this bot's own are looser).`
+  const dialog = taken.dialog ? renderMessage('take_dialog', {}) : ''
   const tail = renderMessage('take_done_tail', {})
   let said = cutEnd(shown, SAID_CHARS)
   for (;;) {
-    const text = [head + mode, said ? quote(said) : '', tail].filter(Boolean).join('\n\n')
+    const text = [head + mode, said ? quote(said) : '', dialog, tail].filter(Boolean).join('\n\n')
     if (text.length <= MESSAGE_CHARS || !said) return text
     said = cutEnd(shown, Array.from(said).length - Math.max(50, text.length - MESSAGE_CHARS))
   }
@@ -148,9 +149,9 @@ export async function takeAsleep(botName: string, state: BotState, request: Take
   const taken: Taken = {
     sessionId: id, name: found.name, cwd: found.cwd, transcriptPath: found.transcriptPath,
     permissionMode: permissionFromTranscript(tail.permissionMode), at: deps.sessions.now(),
+    ...(found.state === 'waiting' ? { dialog: true as const } : {}),
   }
-  const shown = found.state === 'waiting' && tail.question ? tail.question : tail.lastWords ?? found.lastWords
-  return settled(taken, undefined, shown)
+  return settled(taken, undefined, tail.lastWords ?? found.lastWords)
 }
 
 /** What the owner is told about the copy a return leaves. Said only when the copy was used. */

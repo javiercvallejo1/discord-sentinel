@@ -383,12 +383,18 @@ describe.skipIf(!process.env.SENTINEL_DIR)('/take and /back, with the daemon', (
     expect((await take('1')).text).not.toContain('Permissions:')
   })
 
-  test('for an open question dialog shows the question and its options', async () => {
-    transcript(ORIGINAL, desk, [record('assistant', NOW, { message: { content: [{ type: 'tool_use', name: 'AskUserQuestion', input: { questions: [{ question: 'Which one?', options: [{ label: 'A' }, { label: 'B', description: 'second' }] }] } }] } })])
+  test('for an open dialog says that it cannot be read from here, and the copy is told', async () => {
     agents = [entry({ status: 'waiting', waitingFor: 'input needed' })]
     await list()
     const out = await take('1')
-    expect(out.text).toContain('> Which one?\n> 1. A\n> 2. B: second')
+    expect(out.text).toContain('It has a dialog open on its screen, and I cannot read it from here. Send **ask me again** to get the question here.')
+    expect(out.text.length).toBeLessThan(2000)
+    expect(readTaken(bot)).toMatchObject({ dialog: true })
+    backAsleep(bot, state())
+    agents = [entry({ status: 'idle' })]
+    await list()
+    expect((await take('1')).text).not.toContain('dialog')
+    expect(readTaken(bot)?.dialog).toBeUndefined()
   })
 
   test('cuts a long last message to its end, within one Discord message', async () => {

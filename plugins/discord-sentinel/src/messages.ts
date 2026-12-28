@@ -12,6 +12,7 @@ export const MESSAGES: Record<string, string> = {
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
+  command_failed: '⚠️ **{label}**: that command failed. The daemon log says why.',
   already_idle: '**{label}** is already asleep. Send any message to wake it.',
   new_failed: '⚠️ **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
   continue_done: '**{label}** will pick up the conversation last used {when} in `{path}` with your next message. The one it had is kept on disk.',
@@ -31,6 +32,15 @@ export const MESSAGES: Record<string, string> = {
   sync_failed: '⚠️ Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.',
   reconcile_failed: '⚠️ Discord Sentinel could not reinstall its dependencies. Run /doctor.',
   sync_done: '🔄 Discord Sentinel updated to v{version}. Restarting to load it.',
+  update_available: 'Version {latest} is out (you have {have}). Send /update to install it.',
+  update_newest: 'You have the newest version, {have}.',
+  update_installing: 'Installing {latest}. The daemon restarts by itself; sessions keep running.',
+  update_running: 'An update is already running.',
+  update_by_hand: 'This install is updated by hand, not from Discord.',
+  update_refresh_failed: "⚠️ I could not refresh the plugin's marketplace. In a terminal, run `claude plugin marketplace update discord-sentinel`, then `claude plugin update discord-sentinel@discord-sentinel`.",
+  update_unreadable: "⚠️ I could not read the plugin's versions. In a terminal, run `claude plugin marketplace update discord-sentinel`, then `claude plugin update discord-sentinel@discord-sentinel`.",
+  update_install_failed: '⚠️ I could not update the plugin to {latest}. In a terminal, run `claude plugin update discord-sentinel@discord-sentinel`.',
+  update_sync_failed: '⚠️ The plugin is updated to {latest}, but the daemon could not finish its own update. Run /doctor.',
   note_wake: '🔔 **{label}** is waking up for {what}.',
   note_wake_lost: '⚠️ **{label}** did not get through {what}. Nothing is lost: it will try again.',
   note_given_up: '⚠️ **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.',
@@ -40,6 +50,13 @@ export const MESSAGES: Record<string, string> = {
   notes_list: '**{label}** has {n} pending:',
   notes_none: '**{label}** has no notes pending.',
   notes_cleared: 'Cancelled {n} pending notes of **{label}**.',
+  usage_header: '**Tokens used** (counted since {since})',
+  usage_none: 'Nothing counted yet. A bot is counted from its first session on this version.',
+  usage_line: '**{label}** · today: {today} · 7 days: {week}',
+  usage_line_short: '**{label}** · today {today} · 7 days {week}',
+  usage_more: '… and {count} more bots.',
+  usage_legend: "Written = output. New = input read for the first time. Re-read = the conversation, read again from the cache. These are tokens, not a share of your plan's limit.",
+  usage_legend_short: "Written / new / re-read. Written = output. New = input read for the first time. Re-read = the conversation, read again from the cache. Tokens, not a share of your plan's limit.",
   model_usage: '**{label}** uses {current}. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-… id, or default.',
   model_invalid: '**{label}** knows no model **{value}**. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-… id, or default.',
   effort_usage: '**{label}** uses {current}. Send **/effort <level>**: low, medium, high, xhigh, max or default.',
@@ -63,6 +80,40 @@ export const MESSAGES: Record<string, string> = {
   command_busy: '**{label}** is still waiting for your {command} to take effect. Send that again after it.',
   command_unconfirmed: '⚠️ **{label}**: {command} was typed 10 minutes ago, but nothing shows that it took effect.',
   command_not_typed: '⚠️ **{label}**: {command} could not be typed into its session for 10 minutes. It was not done.',
+  sessions_header: '**Your open sessions** that wait for you, then those at work:',
+  sessions_footer: 'Send **/take <number>** to carry on with one of them here.',
+  sessions_none: 'No session of yours is open on this computer.',
+  sessions_unavailable: "⚠️ I could not list your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.",
+  watch_on: "I will tell you here when one of your sessions waits for you: idle or asking something for 2 minutes. Only one bot does this at a time. **/sessions off** ends it.",
+  watch_moved: 'It was on with **{other}**.',
+  watch_off: 'Done: I will not tell you when a session waits any more.',
+  watch_off_none: 'It was not on.',
+  take_usage: 'Send **/take <number>** with a number from **/sessions**, and more words after it to hand them over at once. **/take last** goes back to the copy this bot came back from.',
+  take_no_list: 'Send **/sessions** first: the numbers are those of the list I sent you, and I have none from the last hour.',
+  take_unknown_number: 'There is no number {n} in the list I sent. Send **/sessions** for a new one.',
+  take_gone: 'That session is not open any more, or has no conversation to copy. Send **/sessions** for a new list.',
+  take_busy: 'That session is still working. Take it when it waits for you: **/sessions on** tells you.',
+  take_taken: 'That session is already taken by **{bot}**. Send **/back** to that bot first.',
+  take_already: '**{label}** is on a copy of a session already. Send **/back** first.',
+  take_raced: '**{label}** started something meanwhile. Send that again.',
+  take_failed: '⚠️ **{label}** could not take that session: its saved conversation files could not be updated. Nothing changed. Run /doctor.',
+  take_later: '**{label}** switches as soon as its current work is done.{text}',
+  take_later_text: ' The words after the command are not carried over: send them again then.',
+  take_text_dropped: 'The words after the command were not passed on: send them as your next message.',
+  take_expired: '⚠️ **{label}** did not finish its work within 10 minutes, so nothing was switched. Send the command again when it is done.',
+  take_unavailable: '⚠️ I could not look at your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.',
+  take_last_open: 'That copy is open at your desk now. Send **/sessions** and take it from the list: I carry on with a copy of it.',
+  take_last_none: 'There is no copy to go back to: it was never used, or its conversation is gone. Send **/sessions**.',
+  take_lost: '⚠️ **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.',
+  take_left: 'Left the copy of **{name}**.{last}',
+  take_left_last: ' **/take last** goes back to it.',
+  take_dialog: 'It has a dialog open on its screen, and I cannot read it from here. Send **ask me again** to get the question here.',
+  take_done_tail: 'Your next message carries on with a copy of it here. The session at your desk stays as it is. **/back** returns to my own conversation.',
+  back_none: '**{label}** is not on a copy of a session.',
+  back_failed: '⚠️ **{label}** could not go back: its saved conversation files could not be updated. Nothing changed. Run /doctor.',
+  back_done: '**{label}** is back on its own conversation. {conversation}',
+  back_copy: 'The copy is session `{id}`: at your desk send `/resume {id}` in the terminal of that session, or run `claude --resume {id}` in `{folder}`.{dialog}',
+  back_dialog: ' If its dialog is still open there, press Esc first: an answer would do the work a second time.',
   command_lost: '⚠️ **{label}**: the session ended before {command} took effect. It was not done.',
 }
 
@@ -73,10 +124,15 @@ export function renderMessage(key: string, vars: Record<string, string>): string
 
 /** How long ago, for a message: whole minutes, hours or days, rounded down. */
 export function agoText(ms: number): string {
+  return `${spanText(ms)} ago`
+}
+
+/** How long, for a message: whole minutes, hours or days, rounded down. */
+export function spanText(ms: number): string {
   const minutes = Math.floor(ms / 60_000)
-  if (minutes < 1) return 'less than a minute ago'
+  if (minutes < 1) return 'less than a minute'
   const [count, unit] = minutes < 60 ? [minutes, 'minute']
     : minutes < 24 * 60 ? [Math.floor(minutes / 60), 'hour']
     : [Math.floor(minutes / (24 * 60)), 'day']
-  return `${count} ${unit}${count === 1 ? '' : 's'} ago`
+  return `${count} ${unit}${count === 1 ? '' : 's'}`
 }

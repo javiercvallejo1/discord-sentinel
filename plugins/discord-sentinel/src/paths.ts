@@ -31,6 +31,9 @@ export function createSentinelDirs() {
   for (const path of [LOCKS_DIR, LOGS_DIR, PERSONALITIES_DIR, RUN_DIR]) ensurePrivateDir(path)
 }
 
+/** A session id: it ends up in file names and on command lines, so it is checked first. */
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 // A bot name becomes part of file paths, screen names and shell lines.
 export const BOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 

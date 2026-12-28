@@ -16,6 +16,7 @@ import {
 import {
   sq,
   normalizePermissionMode,
+  stricterMode,
   validPlugins,
   readInstalledPluginIds,
   resolvePlugins,
@@ -43,6 +44,10 @@ import { parseProjects, isDirectory, settleProject, sameFolder } from '../projec
 import { switchDirUsable, honourRequests } from '../requests.ts'
 import { quitScreen, screenNameFor } from '../screen.ts'
 import { type BotConfig, isNotesWake, poolConfig } from '../state.ts'
+import { returnOnDisk, noteTakeLost, settleTake } from '../taken.ts'
+
+/** Markers of a Claude Code session that a process started from one must not pass on. */
+export const SESSION_ENV_VARS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_PID']
 
 export interface LaunchOptions {
   claudeBin: string
@@ -71,7 +76,7 @@ export function claudeLaunchLine(o: LaunchOptions): string {
   const mode = normalizePermissionMode(o.permissionMode)
   flags.push(mode === 'bypass' ? '--dangerously-skip-permissions' : `--permission-mode '${mode}'`)
   if (o.settingsPath) flags.push(`--settings '${sq(o.settingsPath)}'`)
-  if (o.resume.kind === 'pinned') flags.push(`--resume '${sq(o.resume.sessionId)}'`)
+  if (o.resume.kind === 'pinned') flags.push(`--resume '${sq(o.resume.sessionId)}'${o.resume.fork ? ' --fork-session' : ''}`)
   if (o.resume.kind === 'continue') flags.push('--continue')
   if (o.wake) flags.push(`-- '${sq(o.wake === 'notes' ? NOTE_WAKE_PROMPT : WAKE_PROMPT)}'`)
   return `exec '${sq(o.claudeBin)}' ${flags.join(' ')}`
@@ -101,7 +106,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
     '#!/bin/bash',
     'export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"',
     // A daemon started from a Claude Code shell would otherwise pass on a child-session marker that turns transcript saving off, breaking resume.
-    'unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID',
+    `unset ${SESSION_ENV_VARS.join(' ')}`,
     `export DISCORD_BOT_TOKEN='${sq(o.config.token)}'`,
     `export DISCORD_BOT_NAME='${sq(o.botName)}'`,
     `export DISCORD_STATE_DIR='${sq(o.channelDir)}'`,
@@ -192,7 +197,7 @@ export function resolveClaudeBin(): string {
  * Set up run/<bot>/ for a new session: drop what the last one left and write the
  * settings file. session.json, the pin, stays.
  */
-function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?: string) {
+function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?: string, taken = false) {
   const runDir = runDirFor(botName)
   ensurePrivateDir(RUN_DIR)
   ensurePrivateDir(runDir)
@@ -228,6 +233,7 @@ function prepareRunDir(botName: string, config: BotConfig, installedPluginsPath?
     sentinelDir: SENTINEL_DIR, botName, approval: !!config.approval_channel, plugins, installedPlugins,
     projectNames: configured.length ? listed : [],  // The hook prints a switch command for each name only when the bot has projects
     sessionMessages: config.session_messages,
+    taken,
   })
   writePrivateFile(settingsPath, JSON.stringify(settings, null, 2) + '\n')
   return { runDir, settingsPath }
@@ -246,8 +252,8 @@ export async function spawnSession(
   // Where to read the installed plugins and the saved conversations from (tests)
   options: { installedPluginsPath?: string; claudeDir?: string } = {},
 ): Promise<{ pid: number; resume: ResumeMode['kind'] } | null> {
-  const permissionMode = normalizePermissionMode(config.permission_mode)
-  if (permissionMode === 'manual' && config.permission_mode !== 'manual') {
+  const ownMode = normalizePermissionMode(config.permission_mode)
+  if (ownMode === 'manual' && config.permission_mode !== 'manual') {
     log(`[${botName}] Unrecognised permission_mode ${JSON.stringify(config.permission_mode)} — using "manual"`)
   }
 
@@ -257,6 +263,21 @@ export async function spawnSession(
     // cannot be done the launch is still fresh: the owner asked.
     const honoured = honourRequests(botName, config, {}, options.claudeDir)
     const newFailed = honoured.reset === false
+    // A take whose copy cannot go on is ended, never replaced by an empty conversation in its folder.
+    const settled = settleTake(botName)
+    if (settled.repaired && settled.taken === null && 'was' in settled) {
+      noteTakeLost(botName, settled.was)
+      return null
+    }
+    const taken = settled.taken
+    // Never looser than the session at the owner's desk.
+    const permissionMode = taken ? stricterMode(ownMode, taken.permissionMode) : ownMode
+    const launchConfig = taken ? { ...config, permission_mode: permissionMode } : config
+    const endTake = () => {
+      if (!taken) return
+      returnOnDisk(botName)
+      noteTakeLost(botName, taken)
+    }
     const current = settleProject(botName, config)
     const project = current.folder
     // A named project's folder holds the owner's own work: it is never created.
@@ -265,7 +286,7 @@ export async function spawnSession(
       return null
     }
 
-    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath)
+    const { runDir, settingsPath } = prepareRunDir(botName, config, options.installedPluginsPath, !!taken)
 
     const launch = async (resume: ResumeMode): Promise<number | null> => {
       const how = resume.kind === 'pinned' ? `pinned ${resume.sessionId.slice(0, 8)}`
@@ -274,7 +295,7 @@ export async function spawnSession(
         : resume.why === 'folder' ? 'fresh (saved conversation belongs to another folder)'
         : resume.why === 'expired' ? `fresh (conversation older than ${config.new_conversation_after_hours} h)`
         : 'fresh'
-      log(`[${botName}] Launch: ${how}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}${current.named ? ` · project ${current.name}` : ''}`)
+      log(`[${botName}] Launch: ${how}${resume.kind === 'pinned' && resume.fork ? ' (a copy)' : ''}${config.model ? ` · model ${config.model}` : ''}${config.effort ? ` · effort ${config.effort}` : ''} · permission ${permissionMode}${current.named ? ` · project ${current.name}` : ''}`)
 
       const wrapperScript = join(LOCKS_DIR, `spawn-${botName}.sh`)
       // Written for every launch: the hook of a failed one may have consumed it.
@@ -282,7 +303,7 @@ export async function spawnSession(
       ensurePrivateDir(LOCKS_DIR)
       writePrivateFile(wrapperScript, buildSpawnWrapper({
         botName,
-        config,
+        config: launchConfig,
         project,
         channelDir: join(CHANNELS_DIR, `discord-${botName}`),
         claudeBin: resolveClaudeBin(),
@@ -305,9 +326,15 @@ export async function spawnSession(
       projectHasSessions: hasResumableSession(project),
       reset: isResetMarker(runDir),
       sameFolder: sameFolder(pin?.cwd, project, current.named),
-      expired: !!pin && pinExpired(pin, config.new_conversation_after_hours),
+      expired: !taken && !!pin && pinExpired(pin, config.new_conversation_after_hours),
       namedProject: current.named,
+      taken: !!taken,
     })
+    if (taken && resume.kind !== 'pinned') {
+      log(`[${botName}] The taken session has no conversation to resume — returning to the bot's own`)
+      endTake()
+      return null
+    }
     // The pin itself is not resumable now. Moving it aside is what makes the
     // next launch fresh too, if this one dies before its session starts.
     if (resume.kind === 'fresh' && resume.why === 'expired') {
@@ -320,6 +347,11 @@ export async function spawnSession(
 
     let launched = resume
     let pid = await launch(launched)
+    if (!pid && taken) {
+      log(`[${botName}] The copy of the taken session did not come up — returning to the bot's own conversation`)
+      endTake()
+      return null
+    }
     if (!pid && resume.kind === 'pinned') {
       // Never --continue here: it would pick up some other conversation.
       log(`[${botName}] Pinned conversation did not come up — starting a fresh one`)

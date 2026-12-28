@@ -23,3 +23,9 @@ Claude Code asks you to trust a folder before working in it, even in `bypass` mo
 - Run `claude` in the project folder once and accept the prompt.
 
 If a bot hits the prompt anyway, the daemon ends the session and DMs you. The same goes for every folder in a bot's [`projects`](settings.md#one-bot-several-projects).
+
+## Sessions you take from Discord
+
+`/sessions` and `/take` send text from your own sessions to Discord: names, folders, and the start or end of what a session said. Anyone who reads that DM sees it. The commands work only for the owner in `bots.json`. Text from another session is only ever sent to Discord (cut, with no mention resolved, so `@everyone` pings no one), never written to a log, a command line or a shell; the session name is shown to the bot as a quoted string. Session ids and folders are checked before use.
+
+A bot on a copy never has looser permissions than the original: it takes the stricter of that session's mode and its own. The one thing it may always do there is use its Discord messages (reply, react, edit, read back), or every answer would wait for your permission. A `bypass` bot taking a session in `default` mode asks for permissions, and with no one at the screen a question waits; see `approval_channel` above. The copy runs in the original's folder with the bot's own plugins and personality. The sentinel tells the bot of no file that starts or ends a take: it acts on your command, whose sender it checks. As with the other commands, that is no barrier against a `bypass` session, which can write any file you can, the sentinel's own included.

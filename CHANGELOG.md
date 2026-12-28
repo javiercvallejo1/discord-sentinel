@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.7.0-beta.1] - Unreleased
+
+A beta, for a test bot. Updating needs nothing in `bots.json`.
+
+### Added
+
+- **`/sessions`** lists your own Claude Code sessions that are open on the computer: name, folder, state, how long, and the last thing each said. The numbers it gives are what `/take` uses.
+- **`/take <number>`** puts a bot on a copy of one of those sessions, in its folder, with permissions never looser than that session's. Your next message carries on with it and the session at your desk stays as it is; `/take <number> <text>` hands over the text at once and `/take last` goes back to the copy the bot left. **`/back`** returns the bot to its own conversation and says how to open the copy at your desk. `/new`, `/continue` and `/project <name>` return first. To a bot at work, `/take` and `/back` wait for its turn to end (10 minutes at most).
+- **`/sessions on`** makes one bot tell you when one of your sessions has been idle or waiting for 2 minutes, once per wait, with the end of what it said and the `/take` for it. It survives a restart; `/sessions off` ends it.
+- Text from other sessions that a bot sends to Discord never pings anyone: replies no longer resolve mentions.
+- **`/usage`** lists every bot of the pool with the tokens its sessions used today and in the last 7 days: written (output), new (input read for the first time) and re-read (from the cache). The daemon counts them from each session's conversation and its helpers' in `run/<bot>/usage.json`, from the 2.7 install on. They are tokens, not a share of a plan's limit.
+- **`/update` from Discord** refreshes the plugin, installs a newer version and lets the daemon update itself; the same bot answers at once. Once a day the daemon also looks for a newer version and tells you once per version. `"check_updates": false` in `_config` turns the daily look off.
+
 ## [2.6.0] - 2026-12-24
 
 Updating from 2.5 needs nothing in `bots.json`: `/update`. The new commands also reach a running session, if it was started by 2.3.0 or later.

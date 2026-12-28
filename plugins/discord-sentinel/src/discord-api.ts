@@ -7,6 +7,9 @@ import { type BotConfig, poolConfig, bots } from './state.ts'
 const DISCORD_API = 'https://discord.com/api/v10'
 const DISCORD_TIMEOUT_MS = 10_000  // A note wake waits for its notice: no request may hang
 
+/** Text from another session can hold @everyone or a user id: no message pings anyone. */
+const NO_MENTIONS = { parse: [] as string[] }
+
 /** The id of a bot's DM channel with the owner; null when Discord gives none. */
 export async function openDmChannel(token: string, ownerId: string): Promise<string | null> {
   const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
@@ -31,7 +34,7 @@ export async function sendReply(token: string, to: CommandRef, content: string):
     const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
       method: 'POST',
       headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
+      body: JSON.stringify({ content, allowed_mentions: NO_MENTIONS, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
       signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS),
     })
     if (!res.ok) log(`Reply failed: HTTP ${res.status}`)
@@ -63,7 +66,7 @@ export async function notifyOwner(message: string, viaBot?: BotConfig, replyTo?:
     await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
       method: 'POST',
       headers: { Authorization: `Bot ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: message }),
+      body: JSON.stringify({ content: message, allowed_mentions: NO_MENTIONS }),
       signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS),
     })
   } catch (err: any) {

@@ -42,13 +42,14 @@ import {
   selfCheckDaemon,
   PLUGIN_SYNC_INTERVAL_MS,
 } from './sync.ts'
+import { dailyUpdateCheck, realUpdateIO, setUpdateHooks } from './update.ts'
 import { wakingBot } from './wake.ts'
 
 // The daemon's public names, which the tests import from the built file.
 export { resolveSentinelDir, createSentinelDirs, BOT_NAME_RE, isValidBotName, runDirFor } from './paths.ts'
 export { type BotState, newBotState, markLaunched } from './state.ts'
 export { redactSecrets, pruneLogs } from './log.ts'
-export { MESSAGES, renderMessage, agoText } from './messages.ts'
+export { MESSAGES, renderMessage, agoText, spanText } from './messages.ts'
 export { type CommandRef, sendReply } from './discord-api.ts'
 export { matchScreenSessions, quitScreen, listScreenIds } from './screen.ts'
 export {
@@ -84,6 +85,7 @@ export {
   createSyncState,
   type SyncOptions,
   runPluginSync,
+  type SyncOutcome,
   selfCheckDaemon,
 } from './sync.ts'
 export { type StatusFile, buildStatus, createStatusPublisher } from './status-file.ts'
@@ -114,8 +116,35 @@ export {
   resolveClaudeBin,
   spawnSession,
 } from './claude/launch.ts'
+export {
+  type AgentsRun,
+  type OpenSession,
+  type TranscriptTail,
+  type SessionsDeps,
+  listOpenSessions,
+  readTranscriptTail,
+  sessionsAnswer,
+  sessionNumbers,
+  forgetSessionList,
+  sessionNotice,
+} from './claude/open-sessions.ts'
+export { type Watch, readWatch, watchOn, watchOff, watchTick, WATCH_QUIET_MS, WATCH_EVERY_MS } from './sessions-watch.ts'
+export { type PendingTake, TAKE_WAIT_MS, carryOutTake, refuseTakeNow, type TakeRequest, parseTake, takeAsleep, backAsleep, leaveTake } from './take.ts'
+export {
+  type Taken,
+  readTaken,
+  readLastCopy,
+  takeOnDisk,
+  returnOnDisk,
+  settleTake,
+  currentCopy,
+  takenDisplayName,
+  consumeTakeLost,
+} from './taken.ts'
+export { permissionFromTranscript, stricterMode } from './claude/settings.ts'
 export { type Note, nextRepeat, readNotes, noteWhat, notesList } from './notes.ts'
 export { forgetDmChannels } from './dm-channel.ts'
+export { formatTokens, trackUsage, usageAnswerFor, readUsageLedger } from './usage.ts'
 export {
   PERMISSION_MODES,
   normalizePermissionMode,
@@ -154,6 +183,7 @@ export { isOwnerDm, type ConnectDeps, connectBot, connectAndMonitor } from './ga
 export { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
 export {
   type CommandRequest,
+  handleCommandRequest,
   type PendingCommand,
   type Activity,
   IDLE_COMMANDS,
@@ -169,12 +199,16 @@ export {
   type GoalFacts,
   goalFacts,
 } from './claude/transcript.ts'
+export { respawnFresh, reclaimBot } from './reclaim.ts'
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { gatherTick } from './monitor-inputs.ts'
 export { parseRegistry, usableBots, type RegistryIO, applyRegistry } from './registry.ts'
 export { idleActivityFor } from './presence.ts'
+export { type UpdateState, type UpdateIO, newUpdateState, dailyUpdateCheck, updateAnswer } from './update.ts'
 export { COMMAND_TIMEOUT_MS, type TypedCommand, typedRequest, goalReport } from './typed-command.ts'
+
+const UPDATE_FIRST_CHECK_MS = 5 * 60_000  // After the start, once the bots are up
 
 // ── Graceful shutdown ──────────────────────────────────────────────────────────
 async function shutdown() {
@@ -225,9 +259,9 @@ if (import.meta.main) {
   removeObsoleteFiles(SENTINEL_DIR)
   const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== '1'
   const syncState = createSyncState()
-  const sync = (notify: SyncOptions['notify'], holdRestart = false) => runPluginSync({
+  const sync = (notify: SyncOptions['notify'], holdRestart = false, force = false) => runPluginSync({
     destDir: SENTINEL_DIR, pluginsDir: PLUGINS_DIR, state: syncState, now: Date.now,
-    install: installDependencies, selfCheck: selfCheckDaemon, notify, holdRestart,
+    install: installDependencies, selfCheck: selfCheckDaemon, notify, holdRestart, force,
     wakingBot: () => wakingBot(bots),
     restart: () => process.exit(0),  // KeepAlive starts the new code
   })
@@ -247,4 +281,10 @@ if (import.meta.main) {
   notifyOwner(`Sentinel started — managing ${bots.size} bot(s)`).catch(() => {})
 
   if (autoSync) setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS)
+
+  setUpdateHooks(() => sync(notifyOwner, false, true), notifyOwner, version === 'unknown' ? null : version)
+  if (autoSync) {
+    const lookForUpdate = () => { if (!poolConfig.check_updates_off) void dailyUpdateCheck(realUpdateIO()) }
+    setTimeout(() => { lookForUpdate(); setInterval(lookForUpdate, DAY_MS) }, UPDATE_FIRST_CHECK_MS)
+  }
 }

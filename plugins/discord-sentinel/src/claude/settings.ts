@@ -18,6 +18,23 @@ export function normalizePermissionMode(mode: string | null | undefined): 'bypas
   return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
 }
 
+export type PermissionToken = ReturnType<typeof normalizePermissionMode>
+/** From the strictest to the loosest; `manual` and `dontAsk` are as strict as each other. */
+const STRICTNESS: Record<PermissionToken, number> = { plan: 0, manual: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypass: 4 }
+export const PERMISSION_TOKENS = Object.keys(STRICTNESS) as PermissionToken[]
+
+/** The mode a transcript's `permissionMode` names, as this daemon writes it. Anything unknown is `default`, which is `manual`. */
+export function permissionFromTranscript(mode: string | undefined): PermissionToken {
+  if (mode === 'bypassPermissions') return 'bypass'
+  if (mode === 'auto' || mode === 'acceptEdits' || mode === 'dontAsk' || mode === 'plan') return mode
+  return 'manual'
+}
+
+/** The stricter of two modes; when they are as strict as each other, `own`. */
+export function stricterMode(own: PermissionToken, other: PermissionToken): PermissionToken {
+  return STRICTNESS[other] < STRICTNESS[own] ? other : own
+}
+
 /** The turn failures a session reports through its StopFailure hook. */
 export const FAILURE_TYPES = [
   'rate_limit', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',
@@ -85,6 +102,7 @@ export function buildBotSettings(i: {
   installedPlugins?: string[] | null  // What is installed; null when that is not known
   projectNames?: string[]  // The names a switch can be requested for (projects.txt); none when the bot has no projects
   sessionMessages?: unknown  // The bot's `session_messages`, as written in bots.json
+  taken?: boolean  // The bot is on a copy of a session of the owner's
 }): {
   permissions: { allow: string[] }
   hooks: Record<string, unknown[]>
@@ -120,6 +138,8 @@ export function buildBotSettings(i: {
     ...(i.projectNames ?? []).map(name => `Bash(touch '${sq(join(runDir, 'switch', name))}')`),
     // Its own notes: bot-hook.sh tells the model a command that starts just so.
     `Bash(${script('note')} '${sq(i.botName)}' *)`,
+    // On a copy the bot may run in a stricter mode than its own, in a folder that allows none of this.
+    ...(i.taken ? ['reply', 'react', 'edit_message', 'fetch_messages'].map(tool => `mcp__plugin_discord_discord__${tool}`) : []),
   ]
   const inbound = sessionMessages(i.sessionMessages)
   const settings = { permissions: { allow }, hooks, ...(inbound ? { crossSessionInbound: inbound } : {}) }

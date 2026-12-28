@@ -78,7 +78,7 @@ function createClient(botName: string, config: BotConfig): Client {
         const channel = await client.channels.fetch(data.channel_id)
         if (!channel || !('messages' in channel)) throw new Error('the channel has no messages')
         const msg = await (channel as any).messages.fetch(data.id)
-        await msg.reply(text)
+        await msg.reply({ content: text, allowedMentions: { parse: [] } })
       },
       disconnect: disconnectBot,
       spawn: spawnSession,

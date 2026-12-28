@@ -55,10 +55,11 @@ export interface TickInput {
   noteDue: boolean  // A note is due and a wake for it can be made now
   noteByTyping?: boolean  // Typing is how that note gets there: no restart for it
   typeNote?: boolean  // And a try can be made now
+  takeAt?: number  // When the /take or /back that waits for this session to end arrived
   settingsAt?: number  // When the command whose saved setting waits for a new session arrived
 }
 
-export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'note' | 'settings' | 'timeout' | 'idle'
+export type KillReason = 'stale-screen' | 'sleep' | 'new' | 'continue' | 'switch' | 'trust-prompt' | 'rate-limit' | 'auth' | 'note' | 'settings' | 'take' | 'timeout' | 'idle'
 
 export interface TickDecision {
   transition?: 'handoff' | 'reclaim' | 'respawn-fresh'
@@ -141,6 +142,13 @@ export function decideTick(i: TickInput): TickDecision {
     i.now - stoppedAt >= NOTE_IDLE_GRACE_MS
   ) return { kill: 'note' }
 
+  // The same for a /take or /back: the session ends, and the bot moves while it is gone.
+  if (
+    i.takeAt !== undefined && !goalHolds(i) && stoppedAt !== undefined && stoppedAt >= i.takeAt && i.transcriptMtime !== undefined &&
+    i.transcriptMtime <= stoppedAt + IDLE_TRANSCRIPT_SLACK_MS &&
+    i.now - stoppedAt >= SETTINGS_IDLE_MS
+  ) return { kill: 'take' }
+
   // The turn that carried the command is over and nothing is in flight: the next
   // message resumes the conversation with the new model or effort.
   if (
@@ -158,7 +166,7 @@ export function decideTick(i: TickInput): TickDecision {
   ) return { kill: 'idle' }
 
   // Busy or idle alike. Not while a prompt may be up, or the session is about to end.
-  if (i.noteDue && i.typeNote && i.readyAt !== undefined && !lastTurnFailed(i) && i.screen === null && i.settingsAt === undefined) {
+  if (i.noteDue && i.typeNote && i.readyAt !== undefined && !lastTurnFailed(i) && i.screen === null && i.settingsAt === undefined && i.takeAt === undefined) {
     return { type: 'note' }
   }
 

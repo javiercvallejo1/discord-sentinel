@@ -5,18 +5,23 @@ import { join } from 'path'
 import { REJECTED_PIN } from './claude/conversation.ts'
 import { spawnSession } from './claude/launch.ts'
 import { discardWakeFile } from './claude/wake-text.ts'
-import { takeCommandRequest, changesText, answerCommand, handleCommandRequest } from './commands.ts'
+import { takeCommandRequest, changesText, answerCommand, handleCommandRequest, answerLater } from './commands.ts'
+import { carryOutTake, defaultTakeDeps } from './take.ts'
 import { notifyOwner } from './discord-api.ts'
 import { log } from './log.ts'
+import { refreshIdlePresence } from './presence.ts'
+import { publishStatus } from './status-file.ts'
 import { renderMessage } from './messages.ts'
 import type { MonitorIO } from './monitor.ts'
 import { notifyBot } from './notify.ts'
 import { runDirFor, ensurePrivateDir, RUN_DIR, writePrivateFile } from './paths.ts'
 import { settleProject } from './projects.ts'
 import { honourRequests, announceHonoured } from './requests.ts'
-import { type BotState, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
+import { type BotState, bots, isNotesWake, resetSessionState, MAX_RECLAIM_ATTEMPTS, markLaunched } from './state.ts'
 import { FATAL_FAILURES } from './tick.ts'
 import { dropTyped } from './typed-command.ts'
+import { trackUsage } from './usage.ts'
+import { consumeTakeLost, noteTakeLost, readTaken, returnOnDisk, settleTake, takenDisplayName } from './taken.ts'
 import { lostNoteWake, endUnwantedSession } from './wake.ts'
 
 function restorePin(botName: string) {
@@ -40,6 +45,8 @@ export async function reclaimBot(
   ended: { forNew?: boolean; forContinue?: boolean } = {},  // What the session was ended for
 ) {
   log(`[${botName}] Session ended — reclaiming gateway (idle mode)`)
+  // Before the requests below can change the pin, and the reset forgets when the session began.
+  trackUsage(botName, state, { force: true })
   discardWakeFile(botName)
   // Notes still in delivery: no turn of this session ended cleanly.
   const lostNotes = state.noteLaunch ?? state.typedNote?.wake
@@ -54,6 +61,12 @@ export async function reclaimBot(
   // A /compact or /goal still on its way, before the requests below replace the pin it is confirmed by.
   if (io.isRegistered(botName, state)) dropTyped(botName, state, io)
   const owed = state.pendingCommand
+  const owedTake = state.pendingTake
+  // A take a crash left half done is finished before the bot's files are read by anything else.
+  const settledTake = settleTake(botName)
+  if (settledTake.repaired && 'was' in settledTake) noteTakeLost(botName, settledTake.was)
+  const lostTake = consumeTakeLost(botName)
+  if (lostTake && !notify) notify = 'take_lost'
   const unread = takeCommandRequest(botName, io.ownerId?.())
   const honoured = honourRequests(botName, state.config, ended, io.claudeDir)
   // The configuration may have changed during the session: an idle bot is always settled.
@@ -67,7 +80,8 @@ export async function reclaimBot(
     notifyBot(botName, state, 'failure_exited', io, { urgent, type: failure.type })
   }
   if (lostNotes) lostNoteWake(botName, state, io, lostNotes, reportNotes)
-  if (notify) notifyBot(botName, state, notify, io)
+  if (notify === 'take_lost' && lostTake) notifyBot(botName, state, notify, io, { urgent: true, vars: { name: takenDisplayName(lostTake.name) } })
+  else if (notify) notifyBot(botName, state, notify, io)
   await io.connect(botName, state)
   // Said once the bot is back: the next message is the first of a new conversation, or of another project.
   announceHonoured(botName, state, honoured, io)
@@ -76,6 +90,13 @@ export async function reclaimBot(
     const moved = honoured.reset || honoured.continued?.ok || honoured.switched?.ok || settled.removed
     const vars = { label: state.config.label, changes: changesText(owed.saved), where: moved ? '' : ' in the same conversation' }
     answerCommand(botName, state, io, owed, renderMessage('setting_applied', vars))
+  }
+  if (owedTake) {
+    answerLater(botName, state, io, owedTake.ref, carryOutTake(botName, state, owedTake, io.take ?? defaultTakeDeps(() => bots)).then(out => {
+      publishStatus()
+      refreshIdlePresence(botName, state)
+      return out.text
+    }))
   }
   if (unread) handleCommandRequest(botName, state, io, unread, false)
 
@@ -100,6 +121,14 @@ export async function reclaimBot(
  */
 export async function respawnFresh(botName: string, state: BotState, io: MonitorIO) {
   if (!io.isRegistered(botName, state)) return reclaimBot(botName, state, io)
+  // A copy that would not start is never replaced by an empty conversation in the owner's folder.
+  const taken = readTaken(botName)
+  if (taken) {
+    log(`[${botName}] The copy of the taken session ended before it was ready — returning to the bot's own conversation`)
+    returnOnDisk(botName)
+    noteTakeLost(botName, taken)
+    return reclaimBot(botName, state, io, 'take_lost')
+  }
   log(`[${botName}] Pinned session ended before it was ready — launching a fresh one`)
   const wake = state.pendingWake ?? state.noteLaunch
   state.status = 'spawning'

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'child_process'
 import {
+  appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -168,6 +169,43 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
   // Before any session is ended, one more listing says whether the lock's PID is
   // still that session. process.kill is stubbed: no real process is involved.
   // The model touches run/<bot>/new; the daemon ends the session, then resets.
+  describe('counting tokens', () => {
+    const usageRecord = (id: string, out: number) => JSON.stringify({
+      type: 'assistant', timestamp: new Date().toISOString(),
+      message: { id, usage: { input_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 3, output_tokens: out } },
+    }) + '\n'
+    const written = () => {
+      const days = JSON.parse(readFileSync(join(run(), 'usage.json'), 'utf8')).days
+      return Object.values<any>(days).reduce((sum, day) => sum + day.o, 0)
+    }
+
+    test('a tick of an active session writes the ledger', async () => {
+      liveSession()
+      const state = launched()
+      state.pendingWake = undefined
+      pinNow()
+      appendFileSync(join(dir, 't.jsonl'), usageRecord('m1', 7))
+      await ticks(state)
+      expect(written()).toBe(7)
+    })
+
+    test('reclaiming counts what came after the last tick, before /new replaces the pin', async () => {
+      const child = liveSession()
+      const state = launched()
+      state.pendingWake = undefined
+      pinNow()
+      appendFileSync(join(dir, 't.jsonl'), usageRecord('m1', 7))
+      await ticks(state)
+      appendFileSync(join(dir, 't.jsonl'), usageRecord('m2', 5))
+      put('new')
+      await ticks(state)  // ends the session; counting waits for its 30 seconds
+      await child.exited
+      await ticks(state)  // reclaims
+      expect(conversationState(run())).toBe('new-on-next-message')
+      expect(written()).toBe(12)
+    })
+  })
+
   describe('/new in a session', () => {
     const pin = () => {
       pinNow()
@@ -824,6 +862,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     await ticks(state)
     expect(sent).toEqual([lost(), lost()])
 
+    // File times advance in steps of milliseconds on Linux: two failures this close would look like one.
+    let failures = 0
     const twice = async (arrange: () => void, n: number) => {
       sent = []
       for (let i = 0; i < 2; i++) {
@@ -831,6 +871,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
         liveSession()
         markLaunched(state, Date.now() - 1000, 'fresh', wake)
         arrange()
+        const at = new Date(Date.now() + 50 * ++failures)
+        if (existsSync(join(run(), 'failure.json'))) utimesSync(join(run(), 'failure.json'), at, at)
         await ticks(state, n)
       }
       return sent.length

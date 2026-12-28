@@ -58,7 +58,12 @@ const helpText = (label: string, projects: boolean) => [
   '`/compact` shorten the conversation by summarizing it',
   '`/goal` work until a goal is met: /goal <text>; /goal shows it, /goal clear ends it',
   ...(projects ? ['`/project` list the projects, or switch with /project <name>'] : []),
+  '`/sessions` list your own open sessions on this computer; /sessions on tells you when one waits for you',
+  '`/take` carry on with one of them here: /take <number>',
+  "`/back` return to the bot's own conversation",
   '`/notes` list pending notes; /notes clear cancels them',
+  '`/usage` tokens each bot used today and this week',
+  '`/update` install the newest version of the sentinel',
   '`/sleep` end the session',
   '`/help` this list',
   'Anything else you send is a normal message to the bot.',
@@ -668,7 +673,7 @@ describe('v24 the answer as a reply', () => {
   test('posts to the command\'s channel as a reply to its message, with a time limit', async () => {
     expect(await sendReply('tok', { chatId: '200000000000000002', messageId: '300000000000000003' }, 'hi')).toBe(true)
     expect(calls.map(c => c.url)).toEqual(['https://discord.com/api/v10/channels/200000000000000002/messages'])
-    expect(JSON.parse(calls[0].init.body)).toEqual({ content: 'hi', message_reference: { message_id: '300000000000000003', fail_if_not_exists: false } })
+    expect(JSON.parse(calls[0].init.body)).toEqual({ content: 'hi', allowed_mentions: { parse: [] }, message_reference: { message_id: '300000000000000003', fail_if_not_exists: false } })
     expect(calls[0].init.headers.Authorization).toBe('Bot tok')
     expect(calls[0].init.signal).toBeInstanceOf(AbortSignal)
   })

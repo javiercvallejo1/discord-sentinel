@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.7.0-beta.1] - Unreleased
+
+A beta, for a test bot. Updating needs nothing in `bots.json`.
+
+### Added
+
 ## [2.6.0] - 2026-12-24
 
 Updating from 2.5 needs nothing in `bots.json`: `/update`. The new commands also reach a running session, if it was started by 2.3.0 or later.

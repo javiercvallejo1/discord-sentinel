@@ -12,6 +12,7 @@ export const MESSAGES: Record<string, string> = {
   not_ready: '⚠️ **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.',
   wake_lost: '⚠️ **{label}** exited before answering your message. Run /doctor, then DM the bot again.',
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
+  command_failed: '⚠️ **{label}**: that command failed. The daemon log says why.',
   already_idle: '**{label}** is already asleep. Send any message to wake it.',
   new_failed: '⚠️ **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.',
   continue_done: '**{label}** will pick up the conversation last used {when} in `{path}` with your next message. The one it had is kept on disk.',

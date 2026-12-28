@@ -118,6 +118,13 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   if (command && isOwnerCommand(command.name)) {
     const result = runOwnerCommand(botName, state, command.name, command.rest)
     if ('answer' in result) return say(result.answer)
+    if ('later' in result) {
+      const text = await result.later.catch(err => {
+        log(`[${botName}] A command failed: ${err.message}`)
+        return renderMessage('command_failed', { label: state.config.label })
+      })
+      return say(text)
+    }
     if ('saved' in result) return answer('setting_saved', { changes: changesText(result.saved) })
     if (result.typed.kind !== 'goal') return say(asleepAnswer(botName, state.config.label, result.typed))
     goal = result.typed

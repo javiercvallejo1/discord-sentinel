@@ -921,6 +921,7 @@ Send **/sleep** to end the session.`,
   not_ready: "\u26A0\uFE0F **{label}** was started 2 minutes ago but has not reported ready. It may be waiting on a prompt: attach with `screen -r claude-{bot}` to look.",
   wake_lost: "\u26A0\uFE0F **{label}** exited before answering your message. Run /doctor, then DM the bot again.",
   new_done: "**{label}** will start a new conversation with your next message. The previous one is kept on disk and the bot's memory files are untouched.",
+  command_failed: "\u26A0\uFE0F **{label}**: that command failed. The daemon log says why.",
   already_idle: "**{label}** is already asleep. Send any message to wake it.",
   new_failed: "\u26A0\uFE0F **{label}** could not start a new conversation: its saved conversation file could not be replaced. Nothing changed. Run /doctor.",
   continue_done: "**{label}** will pick up the conversation last used {when} in `{path}` with your next message. The one it had is kept on disk.",
@@ -2459,8 +2460,18 @@ async function typeDue(botName, state, io, i) {
   return true;
 }
 
+// src/update.ts
+async function updateAnswer() {
+  return "Not available yet.";
+}
+
+// src/usage.ts
+async function usageAnswer() {
+  return "Not available yet.";
+}
+
 // src/commands.ts
-var OWNER_COMMANDS = { "/model": "model", "/effort": "effort", "/status": "status", "/help": "help", "/compact": "compact", "/goal": "goal" };
+var OWNER_COMMANDS = { "/model": "model", "/effort": "effort", "/status": "status", "/help": "help", "/compact": "compact", "/goal": "goal", "/sessions": "sessions", "/take": "take", "/back": "back", "/usage": "usage", "/update": "update" };
 var isOwnerCommand = (name) => Object.values(OWNER_COMMANDS).includes(name);
 var HELP_LINES = {
   "/status": "what the bot is doing, its model, context and pending notes",
@@ -2471,7 +2482,12 @@ var HELP_LINES = {
   "/compact": "shorten the conversation by summarizing it",
   "/goal": "work until a goal is met: /goal <text>; /goal shows it, /goal clear ends it",
   "/project": "list the projects, or switch with /project <name>",
+  "/sessions": "list your own open sessions on this computer; /sessions on tells you when one waits for you",
+  "/take": "carry on with one of them here: /take <number>",
+  "/back": "return to the bot's own conversation",
   "/notes": "list pending notes; /notes clear cancels them",
+  "/usage": "tokens each bot used today and this week",
+  "/update": "install the newest version of the sentinel",
   "/sleep": "end the session",
   "/help": "this list"
 };
@@ -2524,6 +2540,12 @@ function runOwnerCommand(botName, state, name, rest) {
     return { answer: statusText(botName, state) };
   if (name === "help")
     return { answer: helpText(botName, state.config) };
+  if (name === "usage")
+    return { later: usageAnswer() };
+  if (name === "update")
+    return { later: updateAnswer() };
+  if (name === "sessions" || name === "take" || name === "back")
+    return { answer: "Not available yet." };
   const { label } = state.config;
   if (name === "compact" || name === "goal") {
     const asked = typedRequest(label, name, rest);
@@ -2554,6 +2576,12 @@ function runOwnerCommand(botName, state, name, rest) {
 function answerCommand(botName, state, io, to, text) {
   io.notify(text, state.config, { chatId: to.chatId, messageId: to.messageId }).catch((err) => log(`[${botName}] Notification failed: ${err.message}`));
 }
+function answerLater(botName, state, io, to, text) {
+  text.then((t) => answerCommand(botName, state, io, to, t), (err) => {
+    log(`[${botName}] A command failed: ${err.message}`);
+    answerCommand(botName, state, io, to, renderMessage("command_failed", { label: state.config.label }));
+  });
+}
 function handleCommandRequest(botName, state, io, request, awake) {
   const command = parseIdleCommand(request.text);
   if (!command || !isOwnerCommand(command.name))
@@ -2561,6 +2589,8 @@ function handleCommandRequest(botName, state, io, request, awake) {
   const result = runOwnerCommand(botName, state, command.name, command.rest);
   if ("answer" in result)
     return answerCommand(botName, state, io, request, result.answer);
+  if ("later" in result)
+    return answerLater(botName, state, io, request, result.later);
   if ("typed" in result) {
     if (awake)
       return requestTyped(botName, state, io, result.typed, request, request.at);
@@ -2709,6 +2739,13 @@ async function handleWake(botName, state, data, io, now = Date.now()) {
     const result = runOwnerCommand(botName, state, command.name, command.rest);
     if ("answer" in result)
       return say(result.answer);
+    if ("later" in result) {
+      const text = await result.later.catch((err) => {
+        log(`[${botName}] A command failed: ${err.message}`);
+        return renderMessage("command_failed", { label: state.config.label });
+      });
+      return say(text);
+    }
     if ("saved" in result)
       return answer("setting_saved", { changes: changesText(result.saved) });
     if (result.typed.kind !== "goal")

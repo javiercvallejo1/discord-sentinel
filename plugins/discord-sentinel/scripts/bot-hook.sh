@@ -16,7 +16,7 @@
 #                  goal typed for the owner (run/<bot>/goal.json, then renamed to
 #                  goal.taken) is answered with whom to report to. A
 #                  command the sentinel handles itself (/model, /effort, /status, /help,
-#                  /compact, /goal)
+#                  /compact, /goal, /sessions, /take, /back, /usage, /update)
 #                  is left for the daemon (run/<bot>/command.json) and the model is
 #                  told to do nothing; otherwise, when the incoming Discord message
 #                  replies to an earlier one, looks that one up (Discord REST, with
@@ -468,7 +468,7 @@ owner_command() {
     | (.[1:] | join("\n") | split("\n</channel>")) as $parts
     | select(($parts | length) == 2 and ($parts[1] | test("\\A\\s*\\z")))
     | $parts[0]
-    | select(test("\\A\\s*/(model|effort|status|help|compact|goal)(\\s|\\z)"; "i"))
+    | select(test("\\A\\s*/(model|effort|status|help|compact|goal|sessions|take|back|usage|update)(\\s|\\z)"; "i"))
     | {at: (now | todate), chat_id: id($tag; "chat_id"), message_id: id($tag; "message_id"),
        user_id: id($tag; "user_id"), text: .[0:2000]}
   ' 2>/dev/null)"

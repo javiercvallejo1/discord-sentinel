@@ -17,12 +17,14 @@ import type { BotConfig, BotState } from './state.ts'
 import { publishStatus } from './status-file.ts'
 import { goalHolds, type TickInput, IDLE_TRANSCRIPT_SLACK_MS, SETTINGS_IDLE_MS } from './tick.ts'
 import { type TypedRequest, typedRequest, requestTyped, asleepAnswer, goalReport, goalStatusLine } from './typed-command.ts'
+import { updateAnswer } from './update.ts'
+import { usageAnswer } from './usage.ts'
 import type { WakeIO } from './wake.ts'
 
 // ── Owner commands ────────────────────────────────────────────────────────────
 // Answered by the daemon, whether the bot is asleep or awake. bot-hook.sh keeps
 // the same list: for an awake bot it leaves them in run/<bot>/command.json.
-const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status', '/help': 'help', '/compact': 'compact', '/goal': 'goal' } as const
+const OWNER_COMMANDS = { '/model': 'model', '/effort': 'effort', '/status': 'status', '/help': 'help', '/compact': 'compact', '/goal': 'goal', '/sessions': 'sessions', '/take': 'take', '/back': 'back', '/usage': 'usage', '/update': 'update' } as const
 type OwnerCommand = typeof OWNER_COMMANDS[keyof typeof OWNER_COMMANDS]
 export const isOwnerCommand = (name: string): name is OwnerCommand => (Object.values(OWNER_COMMANDS) as string[]).includes(name)
 
@@ -36,7 +38,12 @@ const HELP_LINES: Record<Exclude<keyof typeof IDLE_COMMANDS, '/projects'>, strin
   '/compact': 'shorten the conversation by summarizing it',
   '/goal': 'work until a goal is met: /goal <text>; /goal shows it, /goal clear ends it',
   '/project': 'list the projects, or switch with /project <name>',
+  '/sessions': 'list your own open sessions on this computer; /sessions on tells you when one waits for you',
+  '/take': 'carry on with one of them here: /take <number>',
+  '/back': "return to the bot's own conversation",
   '/notes': 'list pending notes; /notes clear cancels them',
+  '/usage': 'tokens each bot used today and this week',
+  '/update': 'install the newest version of the sentinel',
   '/sleep': 'end the session',
   '/help': 'this list',
 }
@@ -95,9 +102,12 @@ export function takeCommandRequest(botName: string, ownerId: string | undefined)
  * The one place a command is run: an answer to give, or the setting it saved,
  * which the caller announces once it knows when the setting applies.
  */
-export function runOwnerCommand(botName: string, state: BotState, name: OwnerCommand, rest: string): { answer: string } | { saved: SavedSettings } | { typed: TypedRequest } {
+export function runOwnerCommand(botName: string, state: BotState, name: OwnerCommand, rest: string): { answer: string } | { later: Promise<string> } | { saved: SavedSettings } | { typed: TypedRequest } {
   if (name === 'status') return { answer: statusText(botName, state) }
   if (name === 'help') return { answer: helpText(botName, state.config) }
+  if (name === 'usage') return { later: usageAnswer() }
+  if (name === 'update') return { later: updateAnswer() }
+  if (name === 'sessions' || name === 'take' || name === 'back') return { answer: 'Not available yet.' }
   const { label } = state.config
   if (name === 'compact' || name === 'goal') {
     const asked = typedRequest(label, name, rest)
@@ -126,12 +136,21 @@ export function answerCommand(botName: string, state: BotState, io: Pick<Monitor
     .catch(err => log(`[${botName}] Notification failed: ${err.message}`))
 }
 
+/** An answer that takes a moment. It must not hold up the monitor. */
+function answerLater(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, to: CommandRef, text: Promise<string>) {
+  text.then(t => answerCommand(botName, state, io, to, t), err => {
+    log(`[${botName}] A command failed: ${err.message}`)
+    answerCommand(botName, state, io, to, renderMessage('command_failed', { label: state.config.label }))
+  })
+}
+
 /** Run a command a session's hook left. `awake`: that session is still there. */
 export function handleCommandRequest(botName: string, state: BotState, io: Pick<MonitorIO, 'notify'>, request: CommandRequest, awake: boolean) {
   const command = parseIdleCommand(request.text)
   if (!command || !isOwnerCommand(command.name)) return log(`[${botName}] Dropped command.json: not a command of the sentinel`)
   const result = runOwnerCommand(botName, state, command.name, command.rest)
   if ('answer' in result) return answerCommand(botName, state, io, request, result.answer)
+  if ('later' in result) return answerLater(botName, state, io, request, result.later)
   if ('typed' in result) {
     if (awake) return requestTyped(botName, state, io, result.typed, request, request.at)
     return answerCommand(botName, state, io, request, asleepAnswer(botName, state.config.label, result.typed))

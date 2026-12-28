@@ -97,7 +97,7 @@ export const MESSAGES: Record<string, string> = {
   take_already: '**{label}** is on a copy of a session already. Send **/back** first.',
   take_raced: '**{label}** started something meanwhile. Send that again.',
   take_failed: '⚠️ **{label}** could not take that session: its saved conversation files could not be updated. Nothing changed. Run /doctor.',
-  take_later: '**{label}** is at work. It switches when the current work is done.{text}',
+  take_later: '**{label}** switches as soon as its current work is done.{text}',
   take_later_text: ' The words after the command are not carried over: send them again then.',
   take_text_dropped: 'The words after the command were not passed on: send them as your next message.',
   take_expired: '⚠️ **{label}** did not finish its work within 10 minutes, so nothing was switched. Send the command again when it is done.',

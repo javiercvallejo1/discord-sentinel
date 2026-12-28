@@ -862,6 +862,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
     await ticks(state)
     expect(sent).toEqual([lost(), lost()])
 
+    // File times advance in steps of milliseconds on Linux: two failures this close would look like one.
+    let failures = 0
     const twice = async (arrange: () => void, n: number) => {
       sent = []
       for (let i = 0; i < 2; i++) {
@@ -869,6 +871,8 @@ describe.skipIf(!hasScreen || !process.env.SENTINEL_DIR)('monitorTick', () => {
         liveSession()
         markLaunched(state, Date.now() - 1000, 'fresh', wake)
         arrange()
+        const at = new Date(Date.now() + 50 * ++failures)
+        if (existsSync(join(run(), 'failure.json'))) utimesSync(join(run(), 'failure.json'), at, at)
         await ticks(state, n)
       }
       return sent.length

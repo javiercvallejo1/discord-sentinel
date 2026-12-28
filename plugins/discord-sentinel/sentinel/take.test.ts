@@ -508,6 +508,37 @@ describe.skipIf(!process.env.SENTINEL_DIR)('/take and /back, with the daemon', (
     expect((await take('last')).text).toBe(renderMessage('take_last_none', {}))
   })
 
+  test('/take last is refused while that copy is open at the desk: one conversation is never opened twice', async () => {
+    await list()
+    await take('1')
+    const copyPath = transcript(COPY, desk, [said(NOW, 'the copy said this')])
+    writeFileSync(file('session.json'), JSON.stringify({ session_id: COPY, transcript_path: copyPath, cwd: desk, source: 'fork' }))
+    backAsleep(bot, state())
+    for (const status of ['idle', 'waiting', 'busy']) {
+      agents = [entry(), entry({ pid: 4002, sessionId: COPY, status })]
+      expect(await take('last')).toEqual({ ok: false, text: renderMessage('take_last_open', {}) })
+      expect(readTaken(bot)).toBeNull()
+      expect(readFileSync(file('session.json'), 'utf8')).toBe(OWN_PIN)
+    }
+    agents = new Error('no such command')
+    expect((await take('last')).text).toBe(renderMessage('take_unavailable', {}))
+    agents = [entry()]
+    expect((await take('last')).ok).toBe(true)
+  })
+
+  test('/back says to leave an open dialog unanswered, only when there was one', async () => {
+    const used = async () => {
+      await list()
+      await take('1')
+      const copyPath = transcript(COPY, desk, [said(NOW, 'copy')])
+      writeFileSync(file('session.json'), JSON.stringify({ session_id: COPY, transcript_path: copyPath, cwd: desk, source: 'fork' }))
+      return backAsleep(bot, state()).text
+    }
+    expect(await used()).not.toContain('Esc')
+    agents = [entry({ status: 'waiting', waitingFor: 'input needed' })]
+    expect(await used()).toContain('press Esc')
+  })
+
   test('a removed bot\'s take leaves the files of the others alone', async () => {
     await list()
     await take('1')

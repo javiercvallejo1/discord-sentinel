@@ -128,6 +128,10 @@ export async function takeAsleep(botName: string, state: BotState, request: Take
     if (!last || !isDir(last.cwd)) return fail('take_last_none')
     const other = takenBy(last.sessionId, botName, deps)
     if (other) return fail('take_taken', { bot: other })
+    // The owner may have gone on with the copy at the desk: one conversation is never open in two places.
+    const listing = await listOpenSessions(deps.sessions, Infinity)
+    if (!listing.ok) return fail('take_unavailable')
+    if (listing.sessions.some(s => s.sessionId === last.copyId)) return fail('take_last_open')
     const tail = readTranscriptTail(last.copyTranscriptPath)
     return settled(last, last, tail.lastWords ?? '')
   }
@@ -158,7 +162,8 @@ export async function takeAsleep(botName: string, state: BotState, request: Take
 function copyText(ret: Extract<ReturnResult, { ok: true }>): string {
   const { copy, taken } = ret
   if (!copy) return ''
-  return renderMessage('back_copy', { id: copy.sessionId, folder: taken.cwd.replace(/[\u0000-\u001f`]/g, ' ') })
+  const dialog = taken.dialog ? renderMessage('back_dialog', {}) : ''
+  return renderMessage('back_copy', { id: copy.sessionId, dialog, folder: taken.cwd.replace(/[\u0000-\u001f`]/g, ' ') })
 }
 
 /** /back for a bot that is asleep. */

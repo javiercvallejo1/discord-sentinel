@@ -102,6 +102,7 @@ export const MESSAGES: Record<string, string> = {
   take_text_dropped: 'The words after the command were not passed on: send them as your next message.',
   take_expired: '⚠️ **{label}** did not finish its work within 10 minutes, so nothing was switched. Send the command again when it is done.',
   take_unavailable: '⚠️ I could not look at your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.',
+  take_last_open: 'That copy is open at your desk now. Send **/sessions** and take it from the list: I carry on with a copy of it.',
   take_last_none: 'There is no copy to go back to: it was never used, or its conversation is gone. Send **/sessions**.',
   take_lost: '⚠️ **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.',
   take_left: 'Left the copy of **{name}**.{last}',
@@ -111,7 +112,8 @@ export const MESSAGES: Record<string, string> = {
   back_none: '**{label}** is not on a copy of a session.',
   back_failed: '⚠️ **{label}** could not go back: its saved conversation files could not be updated. Nothing changed. Run /doctor.',
   back_done: '**{label}** is back on its own conversation. {conversation}',
-  back_copy: 'The copy is session `{id}`: at your desk send `/resume {id}` in the terminal of that session, or run `claude --resume {id}` in `{folder}`.',
+  back_copy: 'The copy is session `{id}`: at your desk send `/resume {id}` in the terminal of that session, or run `claude --resume {id}` in `{folder}`.{dialog}',
+  back_dialog: ' If its dialog is still open there, press Esc first: an answer would do the work a second time.',
   command_lost: '⚠️ **{label}**: the session ended before {command} took effect. It was not done.',
 }
 

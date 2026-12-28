@@ -1322,6 +1322,7 @@ It is due again {when}.`,
   take_text_dropped: "The words after the command were not passed on: send them as your next message.",
   take_expired: "\u26A0\uFE0F **{label}** did not finish its work within 10 minutes, so nothing was switched. Send the command again when it is done.",
   take_unavailable: "\u26A0\uFE0F I could not look at your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.",
+  take_last_open: "That copy is open at your desk now. Send **/sessions** and take it from the list: I carry on with a copy of it.",
   take_last_none: "There is no copy to go back to: it was never used, or its conversation is gone. Send **/sessions**.",
   take_lost: "\u26A0\uFE0F **{label}** could not open its copy of **{name}**: the session, its folder or its conversation is gone, or it would not start. The bot is back on its own conversation and your message was not passed on. Send **/sessions** for a new list.",
   take_left: "Left the copy of **{name}**.{last}",
@@ -1331,7 +1332,8 @@ It is due again {when}.`,
   back_none: "**{label}** is not on a copy of a session.",
   back_failed: "\u26A0\uFE0F **{label}** could not go back: its saved conversation files could not be updated. Nothing changed. Run /doctor.",
   back_done: "**{label}** is back on its own conversation. {conversation}",
-  back_copy: "The copy is session `{id}`: at your desk send `/resume {id}` in the terminal of that session, or run `claude --resume {id}` in `{folder}`.",
+  back_copy: "The copy is session `{id}`: at your desk send `/resume {id}` in the terminal of that session, or run `claude --resume {id}` in `{folder}`.{dialog}",
+  back_dialog: " If its dialog is still open there, press Esc first: an answer would do the work a second time.",
   command_lost: "\u26A0\uFE0F **{label}**: the session ended before {command} took effect. It was not done."
 };
 function renderMessage(key, vars) {
@@ -4093,6 +4095,11 @@ async function takeAsleep(botName, state, request, deps) {
     const other2 = takenBy(last.sessionId, botName, deps);
     if (other2)
       return fail("take_taken", { bot: other2 });
+    const listing2 = await listOpenSessions(deps.sessions, Infinity);
+    if (!listing2.ok)
+      return fail("take_unavailable");
+    if (listing2.sessions.some((s) => s.sessionId === last.copyId))
+      return fail("take_last_open");
     const tail2 = readTranscriptTail(last.copyTranscriptPath);
     return settled(last, last, tail2.lastWords ?? "");
   }
@@ -4129,7 +4136,8 @@ function copyText(ret) {
   const { copy, taken } = ret;
   if (!copy)
     return "";
-  return renderMessage("back_copy", { id: copy.sessionId, folder: taken.cwd.replace(/[\u0000-\u001f`]/g, " ") });
+  const dialog = taken.dialog ? renderMessage("back_dialog", {}) : "";
+  return renderMessage("back_copy", { id: copy.sessionId, dialog, folder: taken.cwd.replace(/[\u0000-\u001f`]/g, " ") });
 }
 function backAsleep(botName, state) {
   const { label } = state.config;

@@ -2,9 +2,17 @@
 
 ## Updating
 
+From Discord, send any bot `/update`. It refreshes the plugin's marketplace and compares versions. If you have the newest, it says so. If a newer one is out, it answers "Installing 2.8.0", updates the plugin, and the daemon then updates itself as described below: you get a message when it restarts, or one with what to run by hand if a step failed. Sessions keep running. A second `/update` while one is running says so.
+
+Once a day, starting a few minutes after the daemon starts, it does the same look by itself and DMs you once per new version: "Version 2.8.0 is out (you have 2.7.0). Send /update to install it." The version it has told you about is kept in `update-told` in the sentinel folder, so a restart does not repeat it. Set `"check_updates": false` in `_config` to turn the daily look off. With `SENTINEL_DISABLE_AUTOSYNC=1` there is no daily look and `/update` answers that the install is updated by hand.
+
+From a terminal, run:
+
 ```
 /update
 ```
+
+(in Claude Code)
 
 It refreshes the plugin, waits for the daemon to update itself from it (about a minute), reinstalls the daemon if that does not happen (unless the new version was rejected), and runs the doctor, rewriting an old service unit if the doctor asks. Restart Claude Code afterwards to load new commands. Your bots and personalities are kept.
 

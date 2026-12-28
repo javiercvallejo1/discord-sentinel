@@ -35,6 +35,7 @@ export interface PoolConfig {
   owner_id: string
   owner_id_malformed?: true  // Set in bots.json, but not as text
   default_project: string
+  check_updates_off?: true  // _config.check_updates is false: no daily look for a newer version
 }
 
 export interface BotState {

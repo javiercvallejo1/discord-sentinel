@@ -42,6 +42,7 @@ import {
   selfCheckDaemon,
   PLUGIN_SYNC_INTERVAL_MS,
 } from './sync.ts'
+import { dailyUpdateCheck, realUpdateIO, setUpdateHooks } from './update.ts'
 import { wakingBot } from './wake.ts'
 
 // The daemon's public names, which the tests import from the built file.
@@ -174,7 +175,10 @@ export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { gatherTick } from './monitor-inputs.ts'
 export { parseRegistry, usableBots, type RegistryIO, applyRegistry } from './registry.ts'
 export { idleActivityFor } from './presence.ts'
+export { type UpdateState, type UpdateIO, newUpdateState, dailyUpdateCheck, updateAnswer } from './update.ts'
 export { COMMAND_TIMEOUT_MS, type TypedCommand, typedRequest, goalReport } from './typed-command.ts'
+
+const UPDATE_FIRST_CHECK_MS = 5 * 60_000  // After the start, once the bots are up
 
 // ── Graceful shutdown ──────────────────────────────────────────────────────────
 async function shutdown() {
@@ -247,4 +251,10 @@ if (import.meta.main) {
   notifyOwner(`Sentinel started — managing ${bots.size} bot(s)`).catch(() => {})
 
   if (autoSync) setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS)
+
+  setUpdateHooks(() => sync(notifyOwner), notifyOwner)
+  if (autoSync) {
+    const lookForUpdate = () => { if (!poolConfig.check_updates_off) void dailyUpdateCheck(realUpdateIO()) }
+    setTimeout(() => { lookForUpdate(); setInterval(lookForUpdate, DAY_MS) }, UPDATE_FIRST_CHECK_MS)
+  }
 }

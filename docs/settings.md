@@ -15,6 +15,7 @@ Bot names (the keys, such as `agent-1`) start with a letter or digit, contain on
 |---|---|---|---|
 | `_config.owner_id` | string | empty | Your Discord user ID, in quotes; while it is empty or not a string, every DM is ignored. |
 | `_config.default_project` | string | `~/Documents` | Project folder for bots without their own `project`. |
+| `_config.check_updates` | boolean | `true` | `false` turns off the daily look for a newer version of the plugin, which tells you in a DM once per version. `/update` still works. |
 | `token` | string | required | The bot's Discord token. |
 | `label` | string | required | Display name used in the daemon's messages; `/add-bot` sets it to the bot name. |
 | `project` | string | `_config.default_project` | Folder the bot's sessions work in. |

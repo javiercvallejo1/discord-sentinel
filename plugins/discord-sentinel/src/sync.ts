@@ -32,7 +32,7 @@ const SYNC_RETRY_AFTER_MS = 60 * 60_000  // After a failure, for the same versio
 const INSTALL_TIMEOUT_MS = 120_000
 const SELFCHECK_TIMEOUT_MS = 60_000
 const STAGED_DAEMON = 'sentinel.next.ts'  // The new daemon, until it has passed its check
-const PLUGIN_KEY = 'discord-sentinel@discord-sentinel'
+export const PLUGIN_KEY = 'discord-sentinel@discord-sentinel'
 const DEPENDENCY_FILES = ['package.json', 'bun.lock']  // Deployed names
 const OBSOLETE_FILES = ['sentinel-lock.sh', 'session-start-hook.sh']
 const RESERVED_NAMES = ['.', '..', 'bots.json', 'locks', 'logs', 'personalities', 'run']
@@ -91,13 +91,13 @@ export function pickInstallPath(installedPluginsJson: string, key = PLUGIN_KEY):
   }
 }
 
-type Semver = { core: number[]; pre: string[] }
+export type Semver = { core: number[]; pre: string[] }
 
 /**
  * Parse a SemVer string; build metadata (+x) is ignored. Returns null when the
  * string isn't parseable (e.g. a commit hash).
  */
-function parseSemver(v: string | null): Semver | null {
+export function parseSemver(v: string | null): Semver | null {
   if (!v) return null
   const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/)
   if (!m) return null
@@ -105,7 +105,7 @@ function parseSemver(v: string | null): Semver | null {
 }
 
 /** semver.org precedence. */
-function semverCompare(a: Semver, b: Semver): number {
+export function semverCompare(a: Semver, b: Semver): number {
   for (let i = 0; i < 3; i++) {
     if (a.core[i] !== b.core[i]) return a.core[i] - b.core[i]
   }

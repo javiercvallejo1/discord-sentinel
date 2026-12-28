@@ -8,6 +8,8 @@ A beta, for a test bot. Updating needs nothing in `bots.json`.
 
 ### Added
 
+- **`/update` from Discord** refreshes the plugin, installs a newer version and lets the daemon update itself; the same bot answers at once. Once a day the daemon also looks for a newer version and tells you once per version. `"check_updates": false` in `_config` turns the daily look off.
+
 ## [2.6.0] - 2026-12-24
 
 Updating from 2.5 needs nothing in `bots.json`: `/update`. The new commands also reach a running session, if it was started by 2.3.0 or later.

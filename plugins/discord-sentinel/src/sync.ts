@@ -32,7 +32,7 @@ const SYNC_RETRY_AFTER_MS = 60 * 60_000  // After a failure, for the same versio
 const INSTALL_TIMEOUT_MS = 120_000
 const SELFCHECK_TIMEOUT_MS = 60_000
 const STAGED_DAEMON = 'sentinel.next.ts'  // The new daemon, until it has passed its check
-const PLUGIN_KEY = 'discord-sentinel@discord-sentinel'
+export const PLUGIN_KEY = 'discord-sentinel@discord-sentinel'
 const DEPENDENCY_FILES = ['package.json', 'bun.lock']  // Deployed names
 const OBSOLETE_FILES = ['sentinel-lock.sh', 'session-start-hook.sh']
 const RESERVED_NAMES = ['.', '..', 'bots.json', 'locks', 'logs', 'personalities', 'run']
@@ -91,13 +91,13 @@ export function pickInstallPath(installedPluginsJson: string, key = PLUGIN_KEY):
   }
 }
 
-type Semver = { core: number[]; pre: string[] }
+export type Semver = { core: number[]; pre: string[] }
 
 /**
  * Parse a SemVer string; build metadata (+x) is ignored. Returns null when the
  * string isn't parseable (e.g. a commit hash).
  */
-function parseSemver(v: string | null): Semver | null {
+export function parseSemver(v: string | null): Semver | null {
   if (!v) return null
   const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/)
   if (!m) return null
@@ -105,7 +105,7 @@ function parseSemver(v: string | null): Semver | null {
 }
 
 /** semver.org precedence. */
-function semverCompare(a: Semver, b: Semver): number {
+export function semverCompare(a: Semver, b: Semver): number {
   for (let i = 0; i < 3; i++) {
     if (a.core[i] !== b.core[i]) return a.core[i] - b.core[i]
   }
@@ -246,6 +246,7 @@ export interface SyncOptions {
   selfCheck: (cwd: string, file: string) => Promise<void>  // Rejects if the daemon in `file` cannot start
   wakingBot: () => string | undefined  // A bot a restart would cost a DM, if any
   holdRestart?: boolean  // Leave a due restart for a later check
+  force?: boolean  // The owner asked: do not wait out an earlier failure of this version
   restart: () => void
 }
 
@@ -395,21 +396,34 @@ async function syncOnce(o: SyncOptions, source: string, version: string) {
   await restart()
 }
 
+/**
+ * How a check ended: the update is deployed or a restart is due (`ok`), it failed
+ * and the owner was told (`failed_told`) or not (`failed`), another check was at
+ * work (`busy`), or there was nothing to do or the wait after a failure holds.
+ */
+export type SyncOutcome = 'ok' | 'failed_told' | 'failed' | 'busy' | 'nothing'
+
 /** One sync check. Once a restart is due, all that is left is to ask for it. */
-export async function runPluginSync(o: SyncOptions): Promise<void> {
-  if (o.state.busy) return
-  if (o.state.restarting) return restartWhenQuiet(o)
+export async function runPluginSync(options: SyncOptions): Promise<SyncOutcome> {
+  const o = options
+  if (o.state.busy) return 'busy'
+  if (o.state.restarting) { await restartWhenQuiet(o); return 'ok' }
   o.state.busy = true
   let version: string | null = null
+  let told = false
+  const watched: SyncOptions = { ...o, notify: message => { told = true; return o.notify(message) } }
   try {
     const source = findSyncSource(o.pluginsDir)
     version = source && readVersion(pluginManifest(source))
-    if (!source || !version) return
-    if (o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS) return
-    await syncOnce(o, source, version)
+    if (!source || !version) return 'nothing'
+    if (!o.force && o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS) return 'nothing'
+    o.state.failedAt.delete(version)  // Any failure from here on is this check's
+    await syncOnce(watched, source, version)
+    return o.state.failedAt.has(version) ? (told ? 'failed_told' : 'failed') : 'ok'
   } catch (err: any) {
     if (version) o.state.failedAt.set(version, o.now())
     log(`Auto-sync failed: ${err.message}`)
+    return told ? 'failed_told' : 'failed'
   } finally {
     o.state.busy = false
   }

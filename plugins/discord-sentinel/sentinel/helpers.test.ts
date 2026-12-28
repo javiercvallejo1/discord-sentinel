@@ -69,6 +69,13 @@ describe('parseRegistry', () => {
     }
   })
 
+  test('"check_updates": false turns the daily update check off; anything else leaves it on', () => {
+    expect(parseRegistry('{"_config":{"check_updates":false}}', DEFAULTS)!.config.check_updates_off).toBe(true)
+    for (const value of ['true', '"false"', '0', 'null']) {
+      expect(parseRegistry(`{"_config":{"check_updates":${value}}}`, DEFAULTS)!.config.check_updates_off).toBeUndefined()
+    }
+  })
+
   // JSON.parse rounds an unquoted snowflake to some other id.
   test('accepts an owner_id and a default_project only as text', () => {
     const parsed = parseRegistry('{"_config":{"owner_id":123456789012345678,"default_project":7}}', DEFAULTS)!

@@ -44,6 +44,9 @@ import { switchDirUsable, honourRequests } from '../requests.ts'
 import { quitScreen, screenNameFor } from '../screen.ts'
 import { type BotConfig, isNotesWake, poolConfig } from '../state.ts'
 
+/** Markers of a Claude Code session that a process started from one must not pass on. */
+export const SESSION_ENV_VARS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_PID']
+
 export interface LaunchOptions {
   claudeBin: string
   resume: ResumeMode
@@ -101,7 +104,7 @@ export function buildSpawnWrapper(o: SpawnWrapperOptions): string {
     '#!/bin/bash',
     'export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"',
     // A daemon started from a Claude Code shell would otherwise pass on a child-session marker that turns transcript saving off, breaking resume.
-    'unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID',
+    `unset ${SESSION_ENV_VARS.join(' ')}`,
     `export DISCORD_BOT_TOKEN='${sq(o.config.token)}'`,
     `export DISCORD_BOT_NAME='${sq(o.botName)}'`,
     `export DISCORD_STATE_DIR='${sq(o.channelDir)}'`,

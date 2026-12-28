@@ -9,6 +9,7 @@ A beta, for a test bot. Updating needs nothing in `bots.json`.
 ### Added
 
 - **`/usage`** lists every bot of the pool with the tokens its sessions used today and in the last 7 days: written (output), new (input read for the first time) and re-read (from the cache). The daemon counts them from each session's conversation and its helpers' in `run/<bot>/usage.json`, from the 2.7 install on. They are tokens, not a share of a plan's limit.
+- **`/update` from Discord** refreshes the plugin, installs a newer version and lets the daemon update itself; the same bot answers at once. Once a day the daemon also looks for a newer version and tells you once per version. `"check_updates": false` in `_config` turns the daily look off.
 
 ## [2.6.0] - 2026-12-24
 

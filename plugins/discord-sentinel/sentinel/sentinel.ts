@@ -4,7 +4,7 @@
 
 // src/sentinel.ts
 import { chmodSync as chmodSync7, rmSync as rmSync17 } from "fs";
-import { join as join25 } from "path";
+import { join as join26 } from "path";
 
 // src/log.ts
 import { writeFileSync as writeFileSync2, mkdirSync as mkdirSync2, unlinkSync, readdirSync, chmodSync as chmodSync2 } from "fs";
@@ -941,6 +941,15 @@ Send **/sleep** to end the session.`,
   sync_failed: "\u26A0\uFE0F Discord Sentinel could not update to v{version} and is still running the previous version. Run /doctor.",
   reconcile_failed: "\u26A0\uFE0F Discord Sentinel could not reinstall its dependencies. Run /doctor.",
   sync_done: "\uD83D\uDD04 Discord Sentinel updated to v{version}. Restarting to load it.",
+  update_available: "Version {latest} is out (you have {have}). Send /update to install it.",
+  update_newest: "You have the newest version, {have}.",
+  update_installing: "Installing {latest}. The daemon restarts by itself; sessions keep running.",
+  update_running: "An update is already running.",
+  update_by_hand: "This install is updated by hand, not from Discord.",
+  update_refresh_failed: "\u26A0\uFE0F I could not refresh the plugin's marketplace. In a terminal, run `claude plugin marketplace update discord-sentinel`, then `claude plugin update discord-sentinel@discord-sentinel`.",
+  update_unreadable: "\u26A0\uFE0F I could not read the plugin's versions. In a terminal, run `claude plugin marketplace update discord-sentinel`, then `claude plugin update discord-sentinel@discord-sentinel`.",
+  update_install_failed: "\u26A0\uFE0F I could not update the plugin to {latest}. In a terminal, run `claude plugin update discord-sentinel@discord-sentinel`.",
+  update_sync_failed: "\u26A0\uFE0F The plugin is updated to {latest}, but the daemon could not finish its own update. Run /doctor.",
   note_wake: "\uD83D\uDD14 **{label}** is waking up for {what}.",
   note_wake_lost: "\u26A0\uFE0F **{label}** did not get through {what}. Nothing is lost: it will try again.",
   note_given_up: "\u26A0\uFE0F **{label}** did not get through a note in 3 tries. The note was set aside as {name} in its notes folder.",
@@ -1184,6 +1193,7 @@ function announceHonoured(botName, state, honoured, io) {
 }
 
 // src/claude/launch.ts
+var SESSION_ENV_VARS = ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID"];
 function claudeLaunchLine(o) {
   const flags = [];
   if (o.model)
@@ -1209,7 +1219,7 @@ function buildSpawnWrapper(o) {
   const lines = [
     "#!/bin/bash",
     'export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"',
-    "unset CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID",
+    `unset ${SESSION_ENV_VARS.join(" ")}`,
     `export DISCORD_BOT_TOKEN='${sq(o.config.token)}'`,
     `export DISCORD_BOT_NAME='${sq(o.botName)}'`,
     `export DISCORD_STATE_DIR='${sq(o.channelDir)}'`,
@@ -1387,8 +1397,8 @@ async function spawnSession(botName, config, wake, options = {}) {
 }
 
 // src/monitor.ts
-import { rmSync as rmSync14 } from "fs";
-import { join as join22 } from "path";
+import { rmSync as rmSync15 } from "fs";
+import { join as join24 } from "path";
 
 // src/claude/prompts.ts
 import { readFileSync as readFileSync5, unlinkSync as unlinkSync4 } from "fs";
@@ -1626,8 +1636,8 @@ async function typeCommand(screenId, line, io = screenTypeIO) {
 }
 
 // src/commands.ts
-import { readFileSync as readFileSync12, statSync as statSync4, rmSync as rmSync10 } from "fs";
-import { join as join17 } from "path";
+import { readFileSync as readFileSync14, statSync as statSync5, rmSync as rmSync11 } from "fs";
+import { join as join19 } from "path";
 
 // src/bot-settings.ts
 import { readFileSync as readFileSync7, realpathSync as realpathSync2 } from "fs";
@@ -2468,13 +2478,519 @@ async function typeDue(botName, state, io, i) {
 }
 
 // src/update.ts
-async function updateAnswer() {
-  return "Not available yet.";
+import { readFileSync as readFileSync12, existsSync as existsSync8 } from "fs";
+import { execFile as execFile2 } from "child_process";
+import { join as join17 } from "path";
+
+// src/sync.ts
+import {
+  readFileSync as readFileSync11,
+  writeFileSync as writeFileSync5,
+  existsSync as existsSync7,
+  readdirSync as readdirSync5,
+  statSync as statSync3,
+  copyFileSync as copyFileSync3,
+  chmodSync as chmodSync5,
+  rmSync as rmSync10,
+  renameSync as renameSync5
+} from "fs";
+import { execFile } from "child_process";
+import { join as join16 } from "path";
+var PLUGIN_SYNC_INTERVAL_MS = 60000;
+var SYNC_RETRY_AFTER_MS = 60 * 60000;
+var INSTALL_TIMEOUT_MS = 120000;
+var SELFCHECK_TIMEOUT_MS = 60000;
+var STAGED_DAEMON = "sentinel.next.ts";
+var PLUGIN_KEY = "discord-sentinel@discord-sentinel";
+var DEPENDENCY_FILES = ["package.json", "bun.lock"];
+var OBSOLETE_FILES = ["sentinel-lock.sh", "session-start-hook.sh"];
+var RESERVED_NAMES = [".", "..", "bots.json", "locks", "logs", "personalities", "run"];
+var DEFAULT_RUNTIME_FILES = [
+  { src: "sentinel/sentinel.ts", dst: "sentinel.ts", mode: 420 },
+  { src: "sentinel/runtime-files.txt", dst: "runtime-files.txt", mode: 420 },
+  { src: "package.json", dst: "package.json", mode: 420 },
+  { src: "bun.lock", dst: "bun.lock", mode: 420 },
+  { src: "scripts/bot-hook.sh", dst: "bot-hook.sh", mode: 493 },
+  { src: "scripts/discord-approve.sh", dst: "discord-approve.sh", mode: 493 },
+  { src: "scripts/add-bot.sh", dst: "add-bot", mode: 493 },
+  { src: "scripts/remove-bot.sh", dst: "remove-bot", mode: 493 },
+  { src: "scripts/uninstall-daemon.sh", dst: "uninstall", mode: 493 },
+  { src: "scripts/doctor.sh", dst: "doctor", mode: 493 },
+  { src: "scripts/note.sh", dst: "note", mode: 493 }
+];
+function parseRuntimeManifest(text) {
+  const files = [];
+  for (const raw of text.split(`
+`)) {
+    const line = raw.split("#")[0];
+    if (!line.trim())
+      continue;
+    const fields = line.replace(/^\t+|\t+$/g, "").split(/\t+/);
+    const [src, dst, mode] = fields;
+    if (fields.length !== 3 || !/^[0-7]{3}$/.test(mode) || src.startsWith("/") || src.split("/").includes("..") || dst.includes("/") || RESERVED_NAMES.includes(dst))
+      throw new Error(`bad line in runtime-files.txt: ${JSON.stringify(raw)}`);
+    files.push({ src, dst, mode: parseInt(mode, 8) });
+  }
+  return files;
+}
+function pickInstallPath(installedPluginsJson, key = PLUGIN_KEY) {
+  try {
+    const entries = JSON.parse(installedPluginsJson).plugins[key];
+    const updated = (e) => Date.parse(e.lastUpdated) || 0;
+    const usable = entries.filter((e) => typeof e?.installPath === "string" && e.installPath);
+    return usable.sort((a, b) => updated(b) - updated(a))[0]?.installPath ?? null;
+  } catch {
+    return null;
+  }
+}
+function parseSemver(v) {
+  if (!v)
+    return null;
+  const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
+  if (!m)
+    return null;
+  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4]?.split(".") ?? [] };
+}
+function semverCompare(a, b) {
+  for (let i = 0;i < 3; i++) {
+    if (a.core[i] !== b.core[i])
+      return a.core[i] - b.core[i];
+  }
+  if (!a.pre.length || !b.pre.length)
+    return b.pre.length - a.pre.length;
+  for (let i = 0;i < Math.min(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i], y = b.pre[i];
+    if (x === y)
+      continue;
+    const xNumber = /^\d+$/.test(x), yNumber = /^\d+$/.test(y);
+    if (xNumber && yNumber)
+      return Number(x) - Number(y);
+    if (xNumber !== yNumber)
+      return xNumber ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return a.pre.length - b.pre.length;
+}
+function decideSync(sourceVersion, deployedVersion) {
+  const source = parseSemver(sourceVersion);
+  if (!source)
+    return "skip";
+  const deployed = parseSemver(deployedVersion);
+  if (!deployed)
+    return "update";
+  const order = semverCompare(source, deployed);
+  return order > 0 ? "update" : order === 0 ? "reconcile" : "skip";
+}
+function readVersion(path) {
+  try {
+    const version = JSON.parse(readFileSync11(path, "utf8")).version;
+    return typeof version === "string" ? version : null;
+  } catch {
+    return null;
+  }
+}
+var pluginManifest = (root) => join16(root, ".claude-plugin", "plugin.json");
+function findCachedPlugin(cacheDir) {
+  let best = null;
+  let names;
+  try {
+    names = readdirSync5(cacheDir);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const path = join16(cacheDir, name);
+    const semver = parseSemver(readVersion(pluginManifest(path)));
+    const mtimeMs = mtimeOf(path);
+    if (!semver || mtimeMs === undefined)
+      continue;
+    const order = best ? semverCompare(semver, best.semver) : 1;
+    if (order > 0 || order === 0 && mtimeMs > best.mtimeMs)
+      best = { path, semver, mtimeMs };
+  }
+  return best?.path ?? null;
+}
+function findSyncSource(pluginsDir) {
+  let installed = null;
+  try {
+    installed = pickInstallPath(readFileSync11(join16(pluginsDir, "installed_plugins.json"), "utf8"));
+  } catch {}
+  if (installed && existsSync7(pluginManifest(installed)))
+    return installed;
+  return findCachedPlugin(join16(pluginsDir, "cache", "discord-sentinel", "discord-sentinel"));
+}
+function runtimeFilesOf(sourceRoot) {
+  const manifest = join16(sourceRoot, "sentinel", "runtime-files.txt");
+  if (existsSync7(manifest))
+    return parseRuntimeManifest(readFileSync11(manifest, "utf8"));
+  return DEFAULT_RUNTIME_FILES.filter((f) => existsSync7(join16(sourceRoot, f.src)));
+}
+function differs(from, to) {
+  const wanted = readFileSync11(from);
+  try {
+    return !wanted.equals(readFileSync11(to));
+  } catch {
+    return true;
+  }
+}
+function reconcileRuntimeFiles(sourceRoot, destDir, files, opts = {}) {
+  for (const f of files) {
+    if (!existsSync7(join16(sourceRoot, f.src)))
+      throw new Error(`${f.src} is missing from ${sourceRoot}`);
+  }
+  const copied = [];
+  for (const f of files) {
+    if (opts.skip?.includes(f.dst))
+      continue;
+    const from = join16(sourceRoot, f.src);
+    const to = join16(destDir, f.dst);
+    if (differs(from, to)) {
+      const temp = `${to}.tmp-${process.pid}`;
+      copyFileSync3(from, temp);
+      chmodSync5(temp, f.mode);
+      renameSync5(temp, to);
+      copied.push(f.dst);
+    } else if ((statSync3(to).mode & 511) !== f.mode) {
+      chmodSync5(to, f.mode);
+    }
+  }
+  return { copied, depsChanged: copied.some((name) => DEPENDENCY_FILES.includes(name)) };
+}
+function removeObsoleteFiles(destDir) {
+  for (const name of OBSOLETE_FILES) {
+    try {
+      rmSync10(join16(destDir, name), { force: true });
+    } catch {}
+  }
+}
+function createSyncState() {
+  return { busy: false, restarting: false, restarted: false, postponed: false, failedAt: new Map, loggedSkips: new Set };
+}
+async function installSourceDependencies(o, source, files, version, failure) {
+  const marker = join16(o.destDir, ".update-pending");
+  const resuming = existsSync7(marker);
+  const deps = files.filter((f) => DEPENDENCY_FILES.includes(f.dst));
+  const previous = deps.map((f) => {
+    const path = join16(o.destDir, f.dst);
+    try {
+      return { path, content: readFileSync11(path) };
+    } catch {
+      return { path, content: null };
+    }
+  });
+  const giveUp = async (reason, reinstall = false) => {
+    log(`Auto-sync: v${version} not installed: ${reason}`);
+    o.state.failedAt.set(version, o.now());
+    for (const { path, content } of previous) {
+      if (content)
+        writeFileSync5(path, content);
+      else
+        rmSync10(path, { force: true });
+    }
+    if (!resuming)
+      rmSync10(marker, { force: true });
+    if (reinstall) {
+      try {
+        await o.install(o.destDir);
+      } catch (err) {
+        log(`Auto-sync: reinstalling the previous dependencies failed: ${err.message}`);
+      }
+    }
+    await o.notify(renderMessage(failure, { version }));
+  };
+  writeFileSync5(marker, `${version}
+`, { mode: 384 });
+  try {
+    reconcileRuntimeFiles(source, o.destDir, deps);
+    await o.install(o.destDir);
+    return giveUp;
+  } catch (err) {
+    await giveUp(`installing dependencies failed: ${err.message}`);
+    return null;
+  }
+}
+async function restartWhenQuiet(o) {
+  if (o.state.restarted || o.holdRestart)
+    return;
+  const postpone = (bot) => {
+    if (!o.state.postponed)
+      log(`Auto-sync: restart waiting for ${bot} to finish waking`);
+    o.state.postponed = true;
+  };
+  const waking = o.wakingBot();
+  if (waking)
+    return postpone(waking);
+  o.state.restarted = true;
+  const { notice } = o.state;
+  if (notice) {
+    o.state.notice = undefined;
+    await o.notify(notice).catch((err) => log(`Auto-sync: notification failed: ${err.message}`));
+    const arrived = o.wakingBot();
+    if (arrived) {
+      o.state.restarted = false;
+      return postpone(arrived);
+    }
+  }
+  o.restart();
+}
+async function syncOnce(o, source, version) {
+  const marker = join16(o.destDir, ".update-pending");
+  let action = decideSync(version, readVersion(join16(o.destDir, "package.json")));
+  if (action === "reconcile" && existsSync7(marker))
+    action = "update";
+  const skip = (why) => {
+    if (!o.state.loggedSkips.has(version))
+      log(`Auto-sync skipped: ${why}`);
+    o.state.loggedSkips.add(version);
+  };
+  if (action === "skip")
+    return skip(`plugin v${version} is older than the deployed version`);
+  const files = runtimeFilesOf(source);
+  const packaged = files.find((f) => f.dst === "package.json");
+  if (packaged && readVersion(join16(source, packaged.src)) !== version) {
+    return skip(`plugin v${version} has a package.json with another version`);
+  }
+  const restart = async () => {
+    rmSync10(marker, { force: true });
+    o.state.restarting = true;
+    await restartWhenQuiet(o);
+  };
+  if (action === "reconcile") {
+    const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
+    if (copied.length)
+      log(`Auto-sync: restored ${copied.join(", ")} from plugin v${version}`);
+    const stale = files.some((f) => DEPENDENCY_FILES.includes(f.dst) && differs(join16(source, f.src), join16(o.destDir, f.dst)));
+    if (stale && await installSourceDependencies(o, source, files, version, "reconcile_failed")) {
+      log(`Auto-sync: dependencies updated for v${version}. Restart due`);
+      await restart();
+    }
+    return;
+  }
+  if (!packaged || !files.some((f) => f.dst === "sentinel.ts")) {
+    throw new Error("the source does not deploy sentinel.ts and package.json");
+  }
+  const missing = files.find((f) => !existsSync7(join16(source, f.src)));
+  if (missing)
+    throw new Error(`${missing.src} is missing from ${source}`);
+  log(`Plugin update detected: v${version}. Syncing from ${source}`);
+  const giveUp = await installSourceDependencies(o, source, files, version, "sync_failed");
+  if (!giveUp)
+    return;
+  const daemon = files.find((f) => f.dst === "sentinel.ts");
+  const staged = join16(o.destDir, STAGED_DAEMON);
+  try {
+    copyFileSync3(join16(source, daemon.src), staged);
+    chmodSync5(staged, daemon.mode);
+    await o.selfCheck(o.destDir, staged);
+  } catch (err) {
+    rmSync10(staged, { force: true });
+    return giveUp(`the new daemon failed its self-check: ${err.message}`, true);
+  }
+  reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
+  renameSync5(staged, join16(o.destDir, "sentinel.ts"));
+  writePrivateFile(join16(o.destDir, ".synced-version"), `${version}
+`);
+  log(`Auto-sync: v${version} deployed. Restart due`);
+  o.state.notice = renderMessage("sync_done", { version });
+  await restart();
+}
+async function runPluginSync(options) {
+  const o = options;
+  if (o.state.busy)
+    return "busy";
+  if (o.state.restarting) {
+    await restartWhenQuiet(o);
+    return "ok";
+  }
+  o.state.busy = true;
+  let version = null;
+  let told = false;
+  const watched = { ...o, notify: (message) => {
+    told = true;
+    return o.notify(message);
+  } };
+  try {
+    const source = findSyncSource(o.pluginsDir);
+    version = source && readVersion(pluginManifest(source));
+    if (!source || !version)
+      return "nothing";
+    if (!o.force && o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS)
+      return "nothing";
+    o.state.failedAt.delete(version);
+    await syncOnce(watched, source, version);
+    return o.state.failedAt.has(version) ? told ? "failed_told" : "failed" : "ok";
+  } catch (err) {
+    if (version)
+      o.state.failedAt.set(version, o.now());
+    log(`Auto-sync failed: ${err.message}`);
+    return told ? "failed_told" : "failed";
+  } finally {
+    o.state.busy = false;
+  }
+}
+function installDependencies(cwd) {
+  return new Promise((resolve4, reject) => {
+    execFile(process.execPath, ["install", "--frozen-lockfile"], { cwd, timeout: INSTALL_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
+  });
+}
+function selfCheckDaemon(cwd, file) {
+  return new Promise((resolve4, reject) => {
+    execFile(process.execPath, [file, "--selfcheck"], { cwd, timeout: SELFCHECK_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
+  });
+}
+
+// src/update.ts
+var COMMAND_TIMEOUT_MS2 = 120000;
+var [PLUGIN_NAME, MARKETPLACE] = PLUGIN_KEY.split("@");
+var TOLD_FILE = "update-told";
+var SCOPES = ["user", "project", "local", "managed"];
+var VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,40})?$/;
+var newUpdateState = () => ({ busy: false });
+function runClaude(args) {
+  const env = { ...process.env };
+  for (const name of SESSION_ENV_VARS)
+    delete env[name];
+  return new Promise((resolve4) => {
+    execFile2(resolveClaudeBin(), args, { env, timeout: COMMAND_TIMEOUT_MS2 }, (err) => resolve4(!err));
+  });
+}
+var hooks = { sync: async () => "nothing", notify: async (_message) => {}, daemonVersion: null };
+var sharedState = newUpdateState();
+function setUpdateHooks(sync, notify, daemonVersion) {
+  hooks.sync = sync;
+  hooks.notify = notify;
+  hooks.daemonVersion = daemonVersion;
+}
+function realUpdateIO() {
+  return {
+    pluginsDir: PLUGINS_DIR,
+    sentinelDir: SENTINEL_DIR,
+    autosync: process.env.SENTINEL_DISABLE_AUTOSYNC !== "1",
+    run: runClaude,
+    daemonVersion: hooks.daemonVersion,
+    sync: () => hooks.sync(),
+    notify: (message) => hooks.notify(message),
+    state: sharedState
+  };
+}
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync12(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+var cleanVersion = (value) => typeof value === "string" && VERSION_RE.test(value) ? value : null;
+function installedEntry(pluginsDir) {
+  const entries = readJson(join17(pluginsDir, "installed_plugins.json"))?.plugins?.[PLUGIN_KEY];
+  if (!Array.isArray(entries))
+    return null;
+  const updated = (e) => Date.parse(e?.lastUpdated) || 0;
+  const usable = entries.filter((e) => e && cleanVersion(e.version)).sort((a, b) => updated(b) - updated(a));
+  const entry = usable[0];
+  if (!entry)
+    return null;
+  return { version: entry.version, scope: SCOPES.includes(entry.scope) ? entry.scope : undefined };
+}
+function offeredVersion(pluginsDir) {
+  const location = readJson(join17(pluginsDir, "known_marketplaces.json"))?.[MARKETPLACE]?.installLocation;
+  if (typeof location !== "string" || !location)
+    return null;
+  const listed = readJson(join17(location, ".claude-plugin", "marketplace.json"))?.plugins;
+  const source = Array.isArray(listed) ? listed.find((p) => p?.name === PLUGIN_NAME)?.source : null;
+  if (typeof source !== "string" || !source.startsWith("./") || source.split("/").includes(".."))
+    return null;
+  const manifest = join17(location, source, ".claude-plugin", "plugin.json");
+  return existsSync8(manifest) ? cleanVersion(readVersion(manifest)) : null;
+}
+async function look(io) {
+  if (!await io.run(["plugin", "marketplace", "update", MARKETPLACE]))
+    return { kind: "refresh_failed" };
+  const have = installedEntry(io.pluginsDir);
+  const latest = offeredVersion(io.pluginsDir);
+  const haveSemver = have && parseSemver(have.version);
+  const latestSemver = latest && parseSemver(latest);
+  if (!have || !latest || !haveSemver || !latestSemver)
+    return { kind: "unreadable" };
+  if (semverCompare(latestSemver, haveSemver) <= 0) {
+    const running = parseSemver(io.daemonVersion);
+    if (running && semverCompare(haveSemver, running) > 0)
+      return { kind: "daemon_behind", latest: have.version };
+    return { kind: "newest", have: have.version };
+  }
+  return { kind: "newer", have: have.version, latest, scope: have.scope };
+}
+async function dailyUpdateCheck(io) {
+  if (!io.autosync || io.state.busy)
+    return;
+  io.state.busy = true;
+  try {
+    const seen = await look(io);
+    if (seen.kind === "refresh_failed" || seen.kind === "unreadable")
+      return log(`Update check: ${seen.kind}`);
+    if (seen.kind !== "newer")
+      return;
+    const toldPath = join17(io.sentinelDir, TOLD_FILE);
+    let told = null;
+    try {
+      told = readFileSync12(toldPath, "utf8").trim();
+    } catch {}
+    const toldSemver = parseSemver(told);
+    if (toldSemver && semverCompare(parseSemver(seen.latest), toldSemver) <= 0)
+      return;
+    await io.notify(renderMessage("update_available", { latest: seen.latest, have: seen.have }));
+    writePrivateFile(toldPath, `${seen.latest}
+`);
+  } catch (err) {
+    log(`Update check failed: ${err.message}`);
+  } finally {
+    io.state.busy = false;
+  }
+}
+async function install(io, seen) {
+  const say = (key) => io.notify(renderMessage(key, { latest: seen.latest })).catch((err) => log(`Update: notification failed: ${err.message}`));
+  try {
+    if (seen.kind === "newer") {
+      const scope = seen.scope ? ["--scope", seen.scope] : [];
+      if (!await io.run(["plugin", "update", PLUGIN_KEY, ...scope]))
+        return await say("update_install_failed");
+    }
+    const outcome = await io.sync().catch((err) => {
+      log(`Update: the sync failed: ${err.message}`);
+      return "failed";
+    });
+    if (outcome === "failed")
+      await say("update_sync_failed");
+  } finally {
+    io.state.busy = false;
+  }
+}
+async function updateAnswer(io = realUpdateIO()) {
+  if (!io.autosync)
+    return renderMessage("update_by_hand", {});
+  if (io.state.busy)
+    return renderMessage("update_running", {});
+  io.state.busy = true;
+  let started = false;
+  try {
+    const seen = await look(io);
+    if (seen.kind === "newer" || seen.kind === "daemon_behind") {
+      started = true;
+      io.state.work = install(io, seen);
+      return renderMessage("update_installing", { latest: seen.latest });
+    }
+    if (seen.kind === "newest")
+      return renderMessage("update_newest", { have: seen.have });
+    return renderMessage(seen.kind === "refresh_failed" ? "update_refresh_failed" : "update_unreadable", {});
+  } finally {
+    if (!started)
+      io.state.busy = false;
+  }
 }
 
 // src/usage.ts
-import { closeSync as closeSync3, fstatSync as fstatSync3, openSync as openSync3, readFileSync as readFileSync11, readdirSync as readdirSync5, readSync as readSync2 } from "fs";
-import { join as join16 } from "path";
+import { closeSync as closeSync3, fstatSync as fstatSync3, openSync as openSync3, readFileSync as readFileSync13, readdirSync as readdirSync6, readSync as readSync2 } from "fs";
+import { join as join18 } from "path";
 var EVERY_MS = 30000;
 var KEEP_DAYS = 35;
 var START_SLACK_MS = 5000;
@@ -2489,11 +3005,11 @@ var dayKey = (at) => {
   const d = new Date(at);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 };
-var ledgerPath = (botName, sentinelDir) => join16(runDirFor(botName, sentinelDir), "usage.json");
+var ledgerPath = (botName, sentinelDir) => join18(runDirFor(botName, sentinelDir), "usage.json");
 var freshLedger = (now) => ({ version: 1, since: now, ids: [], days: {}, files: {} });
 function readUsageLedger(botName, sentinelDir = SENTINEL_DIR, now = Date.now()) {
   try {
-    const raw = JSON.parse(readFileSync11(ledgerPath(botName, sentinelDir), "utf8"));
+    const raw = JSON.parse(readFileSync13(ledgerPath(botName, sentinelDir), "utf8"));
     const ok = raw?.version === 1 && Number.isFinite(raw.since) && Array.isArray(raw.ids) && raw.days && typeof raw.days === "object" && raw.files && typeof raw.files === "object";
     return ok ? raw : freshLedger(now);
   } catch {
@@ -2547,7 +3063,7 @@ function countUsage(botName, startedAt, now, sentinelDir) {
   if (!dirty)
     return;
   ledger.ids = ledger.ids.slice(-KEEP_IDS);
-  ensurePrivateDir(join16(sentinelDir, "run"));
+  ensurePrivateDir(join18(sentinelDir, "run"));
   ensurePrivateDir(runDirFor(botName, sentinelDir));
   writePrivateFile(ledgerPath(botName, sentinelDir), JSON.stringify(ledger));
 }
@@ -2556,14 +3072,14 @@ function helperFiles(transcriptPath) {
   const walk = (dir, depth) => {
     let entries;
     try {
-      entries = readdirSync5(dir, { withFileTypes: true });
+      entries = readdirSync6(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       if (found.length >= MAX_HELPER_FILES)
         return;
-      const path = join16(dir, entry.name);
+      const path = join18(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < MAX_HELPER_DEPTH)
           walk(path, depth + 1);
@@ -2572,7 +3088,7 @@ function helperFiles(transcriptPath) {
     }
   };
   if (transcriptPath.endsWith(".jsonl"))
-    walk(join16(transcriptPath.slice(0, -".jsonl".length), "subagents"), 1);
+    walk(join18(transcriptPath.slice(0, -".jsonl".length), "subagents"), 1);
   return found;
 }
 function readFile(ledger, seenIds, path, main, cutoff, now) {
@@ -2774,10 +3290,10 @@ var SETTINGS_WAIT_MS = 10 * 60000;
 var settingText = (key, value) => `${key} ${value ? `\`${value}\`` : "Claude Code's default"}`;
 var changesText = (saved) => Object.entries(saved).map(([key, value]) => settingText(key, value)).join(", ");
 function takeCommandRequest(botName, ownerId) {
-  const path = join17(runDirFor(botName), "command.json");
+  const path = join19(runDirFor(botName), "command.json");
   let stat;
   try {
-    stat = statSync4(path);
+    stat = statSync5(path);
   } catch {
     return;
   }
@@ -2786,7 +3302,7 @@ function takeCommandRequest(botName, ownerId) {
     if (!stat.isFile() || stat.size > COMMAND_FILE_MAX)
       why = "it is not a file of a command's size";
     else {
-      const raw = JSON.parse(readFileSync12(path, "utf8"));
+      const raw = JSON.parse(readFileSync14(path, "utf8"));
       const id = (v) => typeof v === "string" && DM_CHANNEL_RE.test(v);
       if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof raw.text !== "string")
         why = "it is not a command";
@@ -2799,7 +3315,7 @@ function takeCommandRequest(botName, ownerId) {
     }
   } catch {} finally {
     try {
-      rmSync10(path, { recursive: true, force: true });
+      rmSync11(path, { recursive: true, force: true });
     } catch {}
   }
   log(`[${botName}] Dropped command.json: ${why}`);
@@ -2953,16 +3469,16 @@ async function answerNotes(botName, state, data, rest, io) {
 }
 
 // src/monitor-inputs.ts
-import { rmSync as rmSync12 } from "fs";
-import { join as join20 } from "path";
+import { rmSync as rmSync13 } from "fs";
+import { join as join22 } from "path";
 
 // src/note-delivery.ts
-import { rmSync as rmSync11 } from "fs";
-import { join as join19 } from "path";
+import { rmSync as rmSync12 } from "fs";
+import { join as join21 } from "path";
 
 // src/wake.ts
-import { existsSync as existsSync7, renameSync as renameSync5 } from "fs";
-import { join as join18 } from "path";
+import { existsSync as existsSync9, renameSync as renameSync6 } from "fs";
+import { join as join20 } from "path";
 var SPAWN_COOLDOWN_MS = 15000;
 function wakeFromPayload(data) {
   const earlier = data.referenced_message;
@@ -3132,8 +3648,8 @@ function lostNoteWake(botName, state, io, wake, report = true) {
   let kept = 0;
   const setAside = [];
   for (const { id } of wake.notes) {
-    const path = join18(notesDirFor(botName), `${id}.json`);
-    if (!existsSync7(path)) {
+    const path = join20(notesDirFor(botName), `${id}.json`);
+    if (!existsSync9(path)) {
       state.noteAttempts.delete(id);
       continue;
     }
@@ -3150,7 +3666,7 @@ function lostNoteWake(botName, state, io, wake, report = true) {
         continue;
       }
       try {
-        renameSync5(path, `${path}.failed`);
+        renameSync6(path, `${path}.failed`);
         state.noteAttempts.delete(id);
         setAside.push(`${id}.json.failed`);
         continue;
@@ -3247,7 +3763,7 @@ function deleteDeliveredNotes(botName, state) {
     if (rearmNote(botName, state, id))
       continue;
     try {
-      rmSync11(join19(notesDirFor(botName), `${id}.json`), { force: true });
+      rmSync12(join21(notesDirFor(botName), `${id}.json`), { force: true });
     } catch (err) {
       log(`[${botName}] Could not delete note ${id}: ${err.message}`);
     }
@@ -3260,10 +3776,10 @@ function deleteDeliveredNotes(botName, state) {
 }
 async function deliverByTyping(botName, state, io, wake) {
   const runDir = runDirFor(botName);
-  const file = join19(runDir, "note.txt");
+  const file = join21(runDir, "note.txt");
   let result = "not-now";
   try {
-    rmSync11(join19(runDir, "note.taken"), { force: true });
+    rmSync12(join21(runDir, "note.taken"), { force: true });
     writePrivateFile(file, buildNotesWakeFile(wake));
     const id = io.listScreenIds()?.find((id2) => listsScreen([id2], botName));
     if (id)
@@ -3280,21 +3796,21 @@ async function deliverByTyping(botName, state, io, wake) {
     log(`[${botName}] ${wake.notes.length} note(s) due \u2014 typed into the session`);
     return;
   }
-  rmSync11(file, { force: true });
+  rmSync12(file, { force: true });
   state.noteTypeRetryAt = now + NOTE_TYPE_RETRY_MS;
   state.noteTypeBlockedSince ??= now;
 }
 function settleTypedNote(botName, state, io, i) {
   const typed = state.typedNote;
   if (typed) {
-    const receipt = mtimeOf(join19(runDirFor(botName), "note.taken"));
+    const receipt = mtimeOf(join21(runDirFor(botName), "note.taken"));
     if (receipt !== undefined) {
       state.noteLaunch = typed.wake;
       state.noteReceiptAt = receipt;
       state.typedNote = undefined;
     } else if (i.sessionActive && i.now - typed.at >= NOTE_RECEIPT_MS) {
       state.typedNote = undefined;
-      rmSync11(join19(runDirFor(botName), "note.txt"), { force: true });
+      rmSync12(join21(runDirFor(botName), "note.txt"), { force: true });
       state.noteByKill ??= new Map;
       for (const { id } of typed.wake.notes)
         state.noteByKill.set(id, i.now);
@@ -3351,7 +3867,7 @@ function gatherTick(botName, state, sighting, claudeDir) {
       state.sessionId = pin.sessionId;
   }
   const during = (name) => {
-    const at = mtimeOf(join20(runDir, name));
+    const at = mtimeOf(join22(runDir, name));
     return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined;
   };
   let switchRequested = false;
@@ -3386,12 +3902,12 @@ function gatherTick(botName, state, sighting, claudeDir) {
   const readyAt = during("ready");
   if (state.status === "active" && state.readyAt === undefined && state.sessionStartedAt !== undefined && readyAt !== undefined) {
     state.readyAt = readyAt;
-    rmSync12(join20(runDir, REJECTED_PIN), { force: true });
+    rmSync13(join22(runDir, REJECTED_PIN), { force: true });
     log(`[${botName}] Session ready`);
   }
   const stoppedAt = during("stopped-at");
   const failedAt = during("failure.json");
-  const failure = failedAt === undefined ? undefined : readFailure(join20(runDir, "failure.json"), failedAt);
+  const failure = failedAt === undefined ? undefined : readFailure(join22(runDir, "failure.json"), failedAt);
   const turnEndedAt = during("turn-ended");
   const promptedAt = during("prompted");
   if (state.status === "active" && state.noteLaunch && state.noteReceiptAt === undefined && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
@@ -3461,14 +3977,14 @@ function gatherTick(botName, state, sighting, claudeDir) {
 }
 
 // src/reclaim.ts
-import { existsSync as existsSync8, rmSync as rmSync13, renameSync as renameSync6 } from "fs";
-import { join as join21 } from "path";
+import { existsSync as existsSync10, rmSync as rmSync14, renameSync as renameSync7 } from "fs";
+import { join as join23 } from "path";
 function restorePin(botName) {
   const runDir = runDirFor(botName);
-  if (!existsSync8(join21(runDir, REJECTED_PIN)))
+  if (!existsSync10(join23(runDir, REJECTED_PIN)))
     return;
   try {
-    renameSync6(join21(runDir, REJECTED_PIN), join21(runDir, "session.json"));
+    renameSync7(join23(runDir, REJECTED_PIN), join23(runDir, "session.json"));
     log(`[${botName}] The fresh session never became ready \u2014 keeping the earlier conversation pinned`);
   } catch (err) {
     log(`[${botName}] Could not restore the pin: ${err.message}`);
@@ -3480,7 +3996,7 @@ async function reclaimBot(botName, state, io, notify, failure, ended = {}) {
   discardWakeFile(botName);
   const lostNotes = state.noteLaunch ?? state.typedNote?.wake;
   const launchNotes = state.noteReceiptAt === undefined ? state.noteLaunch : undefined;
-  rmSync13(join21(runDirFor(botName), "note.txt"), { force: true });
+  rmSync14(join23(runDirFor(botName), "note.txt"), { force: true });
   const reportNotes = !state.endReported && !failure;
   if (notify === "wake_lost" && (launchNotes || state.pendingWake && isNotesWake(state.pendingWake)))
     notify = undefined;
@@ -3536,9 +4052,9 @@ async function respawnFresh(botName, state, io) {
     const runDir = runDirFor(botName);
     ensurePrivateDir(RUN_DIR);
     ensurePrivateDir(runDir);
-    const pinPath = join21(runDir, "session.json");
-    if (existsSync8(pinPath))
-      renameSync6(pinPath, join21(runDir, REJECTED_PIN));
+    const pinPath = join23(runDir, "session.json");
+    if (existsSync10(pinPath))
+      renameSync7(pinPath, join23(runDir, REJECTED_PIN));
     writePrivateFile(pinPath, `{}
 `);
     startedAt = Date.now();
@@ -3702,7 +4218,7 @@ async function monitorTick(botName, state, io = monitorIO) {
         else
           killSession(botName);
         if (kill === "sleep")
-          rmSync14(join22(runDirFor(botName), "sleep"), { recursive: true, force: true });
+          rmSync15(join24(runDirFor(botName), "sleep"), { recursive: true, force: true });
       }
       if (notify && !alreadySent) {
         const answersWake = !!failed2 && hadWake;
@@ -3875,11 +4391,11 @@ async function disconnectBot(botName, state) {
 }
 
 // src/registry.ts
-import { readFileSync as readFileSync14, watch, statSync as statSync5, chmodSync as chmodSync5, rmSync as rmSync15 } from "fs";
+import { readFileSync as readFileSync16, watch, statSync as statSync6, chmodSync as chmodSync6, rmSync as rmSync16 } from "fs";
 
 // src/channels.ts
-import { readFileSync as readFileSync13, mkdirSync as mkdirSync3, existsSync as existsSync9 } from "fs";
-import { join as join23 } from "path";
+import { readFileSync as readFileSync15, mkdirSync as mkdirSync3, existsSync as existsSync11 } from "fs";
+import { join as join25 } from "path";
 function updateAllowlist(allowFrom, owner, previousOwner) {
   if (!owner && !previousOwner)
     return null;
@@ -3891,7 +4407,7 @@ function updateAllowlist(allowFrom, owner, previousOwner) {
 }
 function allowOwner(botName, accessFile, owner, previousOwner) {
   try {
-    const access = JSON.parse(readFileSync13(accessFile, "utf8"));
+    const access = JSON.parse(readFileSync15(accessFile, "utf8"));
     const allowFrom = updateAllowlist(access.allowFrom, owner, previousOwner);
     if (!allowFrom)
       return;
@@ -3905,10 +4421,10 @@ function provisionChannels(registry, owner) {
   const entries = Object.entries(registry);
   if (!entries.length)
     return;
-  const record = join23(SENTINEL_DIR, ".owner");
+  const record = join25(SENTINEL_DIR, ".owner");
   let previousOwner = "";
   try {
-    previousOwner = readFileSync13(record, "utf8").trim();
+    previousOwner = readFileSync15(record, "utf8").trim();
   } catch {}
   for (const [name, config] of entries)
     provisionChannel(name, config, owner, previousOwner);
@@ -3918,13 +4434,13 @@ function provisionChannels(registry, owner) {
 `);
 }
 function provisionChannel(botName, config, owner, previousOwner) {
-  const channelDir = join23(CHANNELS_DIR, `discord-${botName}`);
+  const channelDir = join25(CHANNELS_DIR, `discord-${botName}`);
   mkdirSync3(channelDir, { recursive: true, mode: 448 });
-  const envFile = join23(channelDir, ".env");
+  const envFile = join25(channelDir, ".env");
   writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}
 `);
-  const accessFile = join23(channelDir, "access.json");
-  if (existsSync9(accessFile)) {
+  const accessFile = join25(channelDir, "access.json");
+  if (existsSync11(accessFile)) {
     if (owner !== null)
       allowOwner(botName, accessFile, owner, previousOwner);
   } else if (owner) {
@@ -3935,8 +4451,8 @@ function provisionChannel(botName, config, owner, previousOwner) {
       pending: {}
     }, null, 2));
   }
-  mkdirSync3(join23(channelDir, "approved"), { recursive: true });
-  mkdirSync3(join23(channelDir, "inbox"), { recursive: true });
+  mkdirSync3(join25(channelDir, "approved"), { recursive: true });
+  mkdirSync3(join25(channelDir, "inbox"), { recursive: true });
   log(`[${botName}] Channel config provisioned at ${channelDir}`);
 }
 
@@ -3956,6 +4472,8 @@ function parseRegistry(text, defaults) {
     owner_id: typeof owner === "string" ? owner : "",
     default_project: typeof _config?.default_project === "string" && _config.default_project || defaults.default_project
   };
+  if (_config?.check_updates === false)
+    config.check_updates_off = true;
   if (owner !== undefined && owner !== null && typeof owner !== "string")
     config.owner_id_malformed = true;
   return { config, bots: botEntries };
@@ -3963,7 +4481,7 @@ function parseRegistry(text, defaults) {
 function loadBots() {
   let text;
   try {
-    text = readFileSync14(BOTS_FILE, "utf8");
+    text = readFileSync16(BOTS_FILE, "utf8");
   } catch {
     log("No bots.json found \u2014 empty registry");
     return { config: DEFAULT_POOL, bots: {} };
@@ -4008,7 +4526,7 @@ async function applyRegistry(registry, running, io = registryIO) {
     } else if (existing.config.token !== config.token) {
       existing.config = config;
       existing.dmChannel = undefined;
-      rmSync15(dmChannelFile(name), { force: true });
+      rmSync16(dmChannelFile(name), { force: true });
       settleIdle(name, existing, io);
       log(`[${name}] Token changed \u2014 reconnecting`);
       io.stopMonitor(existing);
@@ -4050,8 +4568,8 @@ async function syncBots() {
   else if (!poolConfig.owner_id)
     log("owner_id is not set in bots.json \u2014 DMs are ignored until it is");
   try {
-    if (statSync5(BOTS_FILE).mode & 63)
-      chmodSync5(BOTS_FILE, 384);
+    if (statSync6(BOTS_FILE).mode & 63)
+      chmodSync6(BOTS_FILE, 384);
   } catch {}
   provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id);
   await applyRegistry(registry, bots);
@@ -4071,353 +4589,8 @@ function watchRegistry() {
   });
 }
 
-// src/sync.ts
-import {
-  readFileSync as readFileSync15,
-  writeFileSync as writeFileSync5,
-  existsSync as existsSync10,
-  readdirSync as readdirSync6,
-  statSync as statSync6,
-  copyFileSync as copyFileSync3,
-  chmodSync as chmodSync6,
-  rmSync as rmSync16,
-  renameSync as renameSync7
-} from "fs";
-import { execFile } from "child_process";
-import { join as join24 } from "path";
-var PLUGIN_SYNC_INTERVAL_MS = 60000;
-var SYNC_RETRY_AFTER_MS = 60 * 60000;
-var INSTALL_TIMEOUT_MS = 120000;
-var SELFCHECK_TIMEOUT_MS = 60000;
-var STAGED_DAEMON = "sentinel.next.ts";
-var PLUGIN_KEY = "discord-sentinel@discord-sentinel";
-var DEPENDENCY_FILES = ["package.json", "bun.lock"];
-var OBSOLETE_FILES = ["sentinel-lock.sh", "session-start-hook.sh"];
-var RESERVED_NAMES = [".", "..", "bots.json", "locks", "logs", "personalities", "run"];
-var DEFAULT_RUNTIME_FILES = [
-  { src: "sentinel/sentinel.ts", dst: "sentinel.ts", mode: 420 },
-  { src: "sentinel/runtime-files.txt", dst: "runtime-files.txt", mode: 420 },
-  { src: "package.json", dst: "package.json", mode: 420 },
-  { src: "bun.lock", dst: "bun.lock", mode: 420 },
-  { src: "scripts/bot-hook.sh", dst: "bot-hook.sh", mode: 493 },
-  { src: "scripts/discord-approve.sh", dst: "discord-approve.sh", mode: 493 },
-  { src: "scripts/add-bot.sh", dst: "add-bot", mode: 493 },
-  { src: "scripts/remove-bot.sh", dst: "remove-bot", mode: 493 },
-  { src: "scripts/uninstall-daemon.sh", dst: "uninstall", mode: 493 },
-  { src: "scripts/doctor.sh", dst: "doctor", mode: 493 },
-  { src: "scripts/note.sh", dst: "note", mode: 493 }
-];
-function parseRuntimeManifest(text) {
-  const files = [];
-  for (const raw of text.split(`
-`)) {
-    const line = raw.split("#")[0];
-    if (!line.trim())
-      continue;
-    const fields = line.replace(/^\t+|\t+$/g, "").split(/\t+/);
-    const [src, dst, mode] = fields;
-    if (fields.length !== 3 || !/^[0-7]{3}$/.test(mode) || src.startsWith("/") || src.split("/").includes("..") || dst.includes("/") || RESERVED_NAMES.includes(dst))
-      throw new Error(`bad line in runtime-files.txt: ${JSON.stringify(raw)}`);
-    files.push({ src, dst, mode: parseInt(mode, 8) });
-  }
-  return files;
-}
-function pickInstallPath(installedPluginsJson, key = PLUGIN_KEY) {
-  try {
-    const entries = JSON.parse(installedPluginsJson).plugins[key];
-    const updated = (e) => Date.parse(e.lastUpdated) || 0;
-    const usable = entries.filter((e) => typeof e?.installPath === "string" && e.installPath);
-    return usable.sort((a, b) => updated(b) - updated(a))[0]?.installPath ?? null;
-  } catch {
-    return null;
-  }
-}
-function parseSemver(v) {
-  if (!v)
-    return null;
-  const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/);
-  if (!m)
-    return null;
-  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4]?.split(".") ?? [] };
-}
-function semverCompare(a, b) {
-  for (let i = 0;i < 3; i++) {
-    if (a.core[i] !== b.core[i])
-      return a.core[i] - b.core[i];
-  }
-  if (!a.pre.length || !b.pre.length)
-    return b.pre.length - a.pre.length;
-  for (let i = 0;i < Math.min(a.pre.length, b.pre.length); i++) {
-    const x = a.pre[i], y = b.pre[i];
-    if (x === y)
-      continue;
-    const xNumber = /^\d+$/.test(x), yNumber = /^\d+$/.test(y);
-    if (xNumber && yNumber)
-      return Number(x) - Number(y);
-    if (xNumber !== yNumber)
-      return xNumber ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  return a.pre.length - b.pre.length;
-}
-function decideSync(sourceVersion, deployedVersion) {
-  const source = parseSemver(sourceVersion);
-  if (!source)
-    return "skip";
-  const deployed = parseSemver(deployedVersion);
-  if (!deployed)
-    return "update";
-  const order = semverCompare(source, deployed);
-  return order > 0 ? "update" : order === 0 ? "reconcile" : "skip";
-}
-function readVersion(path) {
-  try {
-    const version = JSON.parse(readFileSync15(path, "utf8")).version;
-    return typeof version === "string" ? version : null;
-  } catch {
-    return null;
-  }
-}
-var pluginManifest = (root) => join24(root, ".claude-plugin", "plugin.json");
-function findCachedPlugin(cacheDir) {
-  let best = null;
-  let names;
-  try {
-    names = readdirSync6(cacheDir);
-  } catch {
-    return null;
-  }
-  for (const name of names) {
-    const path = join24(cacheDir, name);
-    const semver = parseSemver(readVersion(pluginManifest(path)));
-    const mtimeMs = mtimeOf(path);
-    if (!semver || mtimeMs === undefined)
-      continue;
-    const order = best ? semverCompare(semver, best.semver) : 1;
-    if (order > 0 || order === 0 && mtimeMs > best.mtimeMs)
-      best = { path, semver, mtimeMs };
-  }
-  return best?.path ?? null;
-}
-function findSyncSource(pluginsDir) {
-  let installed = null;
-  try {
-    installed = pickInstallPath(readFileSync15(join24(pluginsDir, "installed_plugins.json"), "utf8"));
-  } catch {}
-  if (installed && existsSync10(pluginManifest(installed)))
-    return installed;
-  return findCachedPlugin(join24(pluginsDir, "cache", "discord-sentinel", "discord-sentinel"));
-}
-function runtimeFilesOf(sourceRoot) {
-  const manifest = join24(sourceRoot, "sentinel", "runtime-files.txt");
-  if (existsSync10(manifest))
-    return parseRuntimeManifest(readFileSync15(manifest, "utf8"));
-  return DEFAULT_RUNTIME_FILES.filter((f) => existsSync10(join24(sourceRoot, f.src)));
-}
-function differs(from, to) {
-  const wanted = readFileSync15(from);
-  try {
-    return !wanted.equals(readFileSync15(to));
-  } catch {
-    return true;
-  }
-}
-function reconcileRuntimeFiles(sourceRoot, destDir, files, opts = {}) {
-  for (const f of files) {
-    if (!existsSync10(join24(sourceRoot, f.src)))
-      throw new Error(`${f.src} is missing from ${sourceRoot}`);
-  }
-  const copied = [];
-  for (const f of files) {
-    if (opts.skip?.includes(f.dst))
-      continue;
-    const from = join24(sourceRoot, f.src);
-    const to = join24(destDir, f.dst);
-    if (differs(from, to)) {
-      const temp = `${to}.tmp-${process.pid}`;
-      copyFileSync3(from, temp);
-      chmodSync6(temp, f.mode);
-      renameSync7(temp, to);
-      copied.push(f.dst);
-    } else if ((statSync6(to).mode & 511) !== f.mode) {
-      chmodSync6(to, f.mode);
-    }
-  }
-  return { copied, depsChanged: copied.some((name) => DEPENDENCY_FILES.includes(name)) };
-}
-function removeObsoleteFiles(destDir) {
-  for (const name of OBSOLETE_FILES) {
-    try {
-      rmSync16(join24(destDir, name), { force: true });
-    } catch {}
-  }
-}
-function createSyncState() {
-  return { busy: false, restarting: false, restarted: false, postponed: false, failedAt: new Map, loggedSkips: new Set };
-}
-async function installSourceDependencies(o, source, files, version, failure) {
-  const marker = join24(o.destDir, ".update-pending");
-  const resuming = existsSync10(marker);
-  const deps = files.filter((f) => DEPENDENCY_FILES.includes(f.dst));
-  const previous = deps.map((f) => {
-    const path = join24(o.destDir, f.dst);
-    try {
-      return { path, content: readFileSync15(path) };
-    } catch {
-      return { path, content: null };
-    }
-  });
-  const giveUp = async (reason, reinstall = false) => {
-    log(`Auto-sync: v${version} not installed: ${reason}`);
-    o.state.failedAt.set(version, o.now());
-    for (const { path, content } of previous) {
-      if (content)
-        writeFileSync5(path, content);
-      else
-        rmSync16(path, { force: true });
-    }
-    if (!resuming)
-      rmSync16(marker, { force: true });
-    if (reinstall) {
-      try {
-        await o.install(o.destDir);
-      } catch (err) {
-        log(`Auto-sync: reinstalling the previous dependencies failed: ${err.message}`);
-      }
-    }
-    await o.notify(renderMessage(failure, { version }));
-  };
-  writeFileSync5(marker, `${version}
-`, { mode: 384 });
-  try {
-    reconcileRuntimeFiles(source, o.destDir, deps);
-    await o.install(o.destDir);
-    return giveUp;
-  } catch (err) {
-    await giveUp(`installing dependencies failed: ${err.message}`);
-    return null;
-  }
-}
-async function restartWhenQuiet(o) {
-  if (o.state.restarted || o.holdRestart)
-    return;
-  const postpone = (bot) => {
-    if (!o.state.postponed)
-      log(`Auto-sync: restart waiting for ${bot} to finish waking`);
-    o.state.postponed = true;
-  };
-  const waking = o.wakingBot();
-  if (waking)
-    return postpone(waking);
-  o.state.restarted = true;
-  const { notice } = o.state;
-  if (notice) {
-    o.state.notice = undefined;
-    await o.notify(notice).catch((err) => log(`Auto-sync: notification failed: ${err.message}`));
-    const arrived = o.wakingBot();
-    if (arrived) {
-      o.state.restarted = false;
-      return postpone(arrived);
-    }
-  }
-  o.restart();
-}
-async function syncOnce(o, source, version) {
-  const marker = join24(o.destDir, ".update-pending");
-  let action = decideSync(version, readVersion(join24(o.destDir, "package.json")));
-  if (action === "reconcile" && existsSync10(marker))
-    action = "update";
-  const skip = (why) => {
-    if (!o.state.loggedSkips.has(version))
-      log(`Auto-sync skipped: ${why}`);
-    o.state.loggedSkips.add(version);
-  };
-  if (action === "skip")
-    return skip(`plugin v${version} is older than the deployed version`);
-  const files = runtimeFilesOf(source);
-  const packaged = files.find((f) => f.dst === "package.json");
-  if (packaged && readVersion(join24(source, packaged.src)) !== version) {
-    return skip(`plugin v${version} has a package.json with another version`);
-  }
-  const restart = async () => {
-    rmSync16(marker, { force: true });
-    o.state.restarting = true;
-    await restartWhenQuiet(o);
-  };
-  if (action === "reconcile") {
-    const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
-    if (copied.length)
-      log(`Auto-sync: restored ${copied.join(", ")} from plugin v${version}`);
-    const stale = files.some((f) => DEPENDENCY_FILES.includes(f.dst) && differs(join24(source, f.src), join24(o.destDir, f.dst)));
-    if (stale && await installSourceDependencies(o, source, files, version, "reconcile_failed")) {
-      log(`Auto-sync: dependencies updated for v${version}. Restart due`);
-      await restart();
-    }
-    return;
-  }
-  if (!packaged || !files.some((f) => f.dst === "sentinel.ts")) {
-    throw new Error("the source does not deploy sentinel.ts and package.json");
-  }
-  const missing = files.find((f) => !existsSync10(join24(source, f.src)));
-  if (missing)
-    throw new Error(`${missing.src} is missing from ${source}`);
-  log(`Plugin update detected: v${version}. Syncing from ${source}`);
-  const giveUp = await installSourceDependencies(o, source, files, version, "sync_failed");
-  if (!giveUp)
-    return;
-  const daemon = files.find((f) => f.dst === "sentinel.ts");
-  const staged = join24(o.destDir, STAGED_DAEMON);
-  try {
-    copyFileSync3(join24(source, daemon.src), staged);
-    chmodSync6(staged, daemon.mode);
-    await o.selfCheck(o.destDir, staged);
-  } catch (err) {
-    rmSync16(staged, { force: true });
-    return giveUp(`the new daemon failed its self-check: ${err.message}`, true);
-  }
-  reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
-  renameSync7(staged, join24(o.destDir, "sentinel.ts"));
-  writePrivateFile(join24(o.destDir, ".synced-version"), `${version}
-`);
-  log(`Auto-sync: v${version} deployed. Restart due`);
-  o.state.notice = renderMessage("sync_done", { version });
-  await restart();
-}
-async function runPluginSync(o) {
-  if (o.state.busy)
-    return;
-  if (o.state.restarting)
-    return restartWhenQuiet(o);
-  o.state.busy = true;
-  let version = null;
-  try {
-    const source = findSyncSource(o.pluginsDir);
-    version = source && readVersion(pluginManifest(source));
-    if (!source || !version)
-      return;
-    if (o.now() - (o.state.failedAt.get(version) ?? -Infinity) < SYNC_RETRY_AFTER_MS)
-      return;
-    await syncOnce(o, source, version);
-  } catch (err) {
-    if (version)
-      o.state.failedAt.set(version, o.now());
-    log(`Auto-sync failed: ${err.message}`);
-  } finally {
-    o.state.busy = false;
-  }
-}
-function installDependencies(cwd) {
-  return new Promise((resolve4, reject) => {
-    execFile(process.execPath, ["install", "--frozen-lockfile"], { cwd, timeout: INSTALL_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
-  });
-}
-function selfCheckDaemon(cwd, file) {
-  return new Promise((resolve4, reject) => {
-    execFile(process.execPath, [file, "--selfcheck"], { cwd, timeout: SELFCHECK_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
-  });
-}
-
 // src/sentinel.ts
+var UPDATE_FIRST_CHECK_MS = 5 * 60000;
 async function shutdown() {
   log("Shutting down...");
   setPublishStatus(() => {});
@@ -4431,7 +4604,7 @@ async function shutdown() {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 if (import.meta.main && process.argv.includes("--selfcheck")) {
-  console.log(readVersion(join25(import.meta.dir, "package.json")) ?? readVersion(join25(import.meta.dir, "..", "package.json")) ?? "unknown");
+  console.log(readVersion(join26(import.meta.dir, "package.json")) ?? readVersion(join26(import.meta.dir, "..", "package.json")) ?? "unknown");
   process.exit(0);
 }
 if (import.meta.main) {
@@ -4446,9 +4619,9 @@ if (import.meta.main) {
   if (process.env.CLAUDECODE) {
     log("Started from inside a Claude Code session; its session markers are removed from the sessions this daemon starts");
   }
-  const version = readVersion(join25(SENTINEL_DIR, "package.json")) ?? "unknown";
+  const version = readVersion(join26(SENTINEL_DIR, "package.json")) ?? "unknown";
   const startedAt = Date.now();
-  const statusFile = join25(SENTINEL_DIR, "status.json");
+  const statusFile = join26(SENTINEL_DIR, "status.json");
   setPublishStatus(createStatusPublisher(statusFile, (now) => buildStatus({
     version,
     pid: process.pid,
@@ -4461,7 +4634,7 @@ if (import.meta.main) {
   removeObsoleteFiles(SENTINEL_DIR);
   const autoSync = process.env.SENTINEL_DISABLE_AUTOSYNC !== "1";
   const syncState = createSyncState();
-  const sync = (notify, holdRestart = false) => runPluginSync({
+  const sync = (notify, holdRestart = false, force = false) => runPluginSync({
     destDir: SENTINEL_DIR,
     pluginsDir: PLUGINS_DIR,
     state: syncState,
@@ -4470,6 +4643,7 @@ if (import.meta.main) {
     selfCheck: selfCheckDaemon,
     notify,
     holdRestart,
+    force,
     wakingBot: () => wakingBot(bots),
     restart: () => process.exit(0)
   });
@@ -4489,6 +4663,17 @@ if (import.meta.main) {
   notifyOwner(`Sentinel started \u2014 managing ${bots.size} bot(s)`).catch(() => {});
   if (autoSync)
     setInterval(() => sync(notifyOwner), PLUGIN_SYNC_INTERVAL_MS);
+  setUpdateHooks(() => sync(notifyOwner, false, true), notifyOwner, version === "unknown" ? null : version);
+  if (autoSync) {
+    const lookForUpdate = () => {
+      if (!poolConfig.check_updates_off)
+        dailyUpdateCheck(realUpdateIO());
+    };
+    setTimeout(() => {
+      lookForUpdate();
+      setInterval(lookForUpdate, DAY_MS);
+    }, UPDATE_FIRST_CHECK_MS);
+  }
 }
 export {
   wakingBot,
@@ -4496,6 +4681,7 @@ export {
   validPlugins,
   usageAnswerFor,
   usableBots,
+  updateAnswer,
   updateAllowlist,
   typedRequest,
   typeLine,
@@ -4547,6 +4733,7 @@ export {
   normalizePermissionMode,
   nextRepeat,
   nextConversationText,
+  newUpdateState,
   newBotState,
   monitorTick,
   matchScreenSessions,
@@ -4568,6 +4755,7 @@ export {
   dialogOpen,
   decideTick,
   decideSync,
+  dailyUpdateCheck,
   createSyncState,
   createStatusPublisher,
   createSentinelDirs,

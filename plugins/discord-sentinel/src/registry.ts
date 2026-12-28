@@ -46,6 +46,7 @@ export function parseRegistry(text: string, defaults: PoolConfig): Registry | nu
     default_project: (typeof _config?.default_project === 'string' && _config.default_project) || defaults.default_project,
   }
   // Not the same as cleared, which is absent, null or "".
+  if (_config?.check_updates === false) config.check_updates_off = true
   if (owner !== undefined && owner !== null && typeof owner !== 'string') config.owner_id_malformed = true
   return { config, bots: botEntries }
 }

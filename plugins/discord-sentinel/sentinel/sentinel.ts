@@ -2499,7 +2499,8 @@ function isHelperTranscript(path) {
         lines.pop();
       for (const line of lines) {
         try {
-          if (typeof JSON.parse(line)?.agentName === "string")
+          const record = JSON.parse(line);
+          if (typeof record?.agentName === "string" && typeof record.teamName === "string")
             return true;
         } catch {}
       }

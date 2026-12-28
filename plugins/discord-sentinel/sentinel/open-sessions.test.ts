@@ -150,12 +150,15 @@ describe('listOpenSessions', () => {
     const helper = open(1, 5)
     const lead = open(2, 5)
     const late = open(3, 5)
-    transcript(1, helper.cwd, [JSON.stringify({ type: 'agent-name', agentName: 'helper-1' }), said(NOW, 'x')])
+    transcript(1, helper.cwd, [record('attachment', NOW, { agentName: 'helper-1', teamName: 'team' }), said(NOW, 'x')])
     // A session that leads helpers names them far into its file.
-    transcript(2, lead.cwd, [said(NOW - minutes(9), 'lead'), ...Array.from({ length: 3 }, () => record('attachment', NOW, { pad: 'x'.repeat(30_000) })), JSON.stringify({ type: 'agent-name', agentName: 'helper-2' })])
+    transcript(2, lead.cwd, [said(NOW - minutes(9), 'lead'), ...Array.from({ length: 3 }, () => record('attachment', NOW, { pad: 'x'.repeat(30_000) })), record('user', NOW, { agentName: 'helper-2', teamName: 'team' })])
     transcript(3, late.cwd, [said(NOW, 'plain')])
-    const result = await listOpenSessions(deps(run([helper, lead, late])))
-    expect(result.ok && result.sessions.map(s => s.sessionId).sort()).toEqual([ID(2), ID(3)])
+    // Claude Code writes this for any session its owner gave a name.
+    const named = open(4, 5)
+    transcript(4, named.cwd, [JSON.stringify({ type: 'agent-name', agentName: 'a name' }), said(NOW, 'named')])
+    const result = await listOpenSessions(deps(run([helper, lead, late, named])))
+    expect(result.ok && result.sessions.map(s => s.sessionId).sort()).toEqual([ID(2), ID(3), ID(4)])
   })
 
   test('a folder that is gone is left out', async () => {

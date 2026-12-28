@@ -159,7 +159,7 @@ export function readTranscriptTail(path: string): TranscriptTail {
 
 const HEAD_BYTES = 64 * 1024
 
-/** A helper of an agent team has its own terminal: its first records name it (`agentName`). A session that leads helpers names them further on. */
+/** A helper of an agent team has its own terminal: its first records name it and its team. `agentName` alone is the name of any session. One that leads helpers names them further on. */
 export function isHelperTranscript(path: string): boolean {
   try {
     const fd = openSync(path, 'r')
@@ -169,7 +169,10 @@ export function isHelperTranscript(path: string): boolean {
       const lines = buffer.toString('utf8', 0, read).split('\n')
       if (read === HEAD_BYTES) lines.pop()  // Cut inside it
       for (const line of lines) {
-        try { if (typeof JSON.parse(line)?.agentName === 'string') return true } catch {}
+        try {
+          const record = JSON.parse(line)
+          if (typeof record?.agentName === 'string' && typeof record.teamName === 'string') return true
+        } catch {}
       }
     } finally {
       closeSync(fd)

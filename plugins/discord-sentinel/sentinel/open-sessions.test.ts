@@ -146,6 +146,18 @@ describe('listOpenSessions', () => {
     expect(result.ok && result.sessions.map(s => s.sessionId)).toEqual([ID(1)])
   })
 
+  test('helpers of an agent team are left out, by the name in their first records only', async () => {
+    const helper = open(1, 5)
+    const lead = open(2, 5)
+    const late = open(3, 5)
+    transcript(1, helper.cwd, [JSON.stringify({ type: 'agent-name', agentName: 'helper-1' }), said(NOW, 'x')])
+    // A session that leads helpers names them far into its file.
+    transcript(2, lead.cwd, [said(NOW - minutes(9), 'lead'), ...Array.from({ length: 3 }, () => record('attachment', NOW, { pad: 'x'.repeat(30_000) })), JSON.stringify({ type: 'agent-name', agentName: 'helper-2' })])
+    transcript(3, late.cwd, [said(NOW, 'plain')])
+    const result = await listOpenSessions(deps(run([helper, lead, late])))
+    expect(result.ok && result.sessions.map(s => s.sessionId).sort()).toEqual([ID(2), ID(3)])
+  })
+
   test('a folder that is gone is left out', async () => {
     const e = entry(1, { cwd: join(root, 'gone') })
     transcript(1, e.cwd, [said(NOW, 'x')])
@@ -165,6 +177,15 @@ describe('sessionsAnswer', () => {
     expect(text).toContain('idle 12 minutes')
     expect(text).toContain('Line one line two')
     expect(text.split('\n').filter(l => l.startsWith('1.')).length).toBe(1)
+  })
+
+  test('a waiting session with a question shows the question, cut the same way', async () => {
+    const e = entry(1, { status: 'waiting', waitingFor: 'input needed' })
+    mkdirSync(e.cwd, { recursive: true })
+    transcript(1, e.cwd, [said(NOW - minutes(4), 'before'), asked(NOW - minutes(3), { questions: [{ question: 'Which one?', options: [{ label: 'A' }, { label: 'B' }] }] })])
+    const text = await sessionsAnswer('test-bot', deps(run([e])))
+    expect(text).toContain('"Which one? 1. A 2. B"')
+    expect(text).not.toContain('before')
   })
 
   test('a waiting session says what it waits for', async () => {

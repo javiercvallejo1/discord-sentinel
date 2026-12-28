@@ -602,7 +602,7 @@ function settleTake(botName, options = {}) {
   const taken = readTaken(botName, sentinelDir);
   const pin = readRawPin(runDir);
   if (!taken) {
-    if (pin && pin.source === "take" && existsSync(parkDir(runDir))) {
+    if (pin && (pin.source === "take" || pin.source === "fork") && existsSync(parkDir(runDir))) {
       for (const name of PARKED) {
         try {
           unpark(parkDir(runDir), runDir, name);
@@ -625,6 +625,13 @@ function settleTake(botName, options = {}) {
       rmSync2(takenPath(runDir), { force: true });
     return { taken: null, repaired, was: taken };
   };
+  const parked = readRawPin(parkDir(runDir));
+  if (parked && pin && pin.sessionId === parked.sessionId && pin.sessionId !== taken.sessionId) {
+    log(`[${botName}] A return was left half done \u2014 finishing it`);
+    if (!returnOnDisk(botName, options).ok)
+      rmSync2(takenPath(runDir), { force: true });
+    return { taken: null, repaired: "orphan" };
+  }
   if (!isDir(taken.cwd))
     return end("gone");
   const usable = (p) => !!p && sameDir(p.cwd, taken.cwd) && (p.sessionId === taken.sessionId ? existsSync(taken.transcriptPath) : existsSync(p.transcriptPath));
@@ -998,6 +1005,8 @@ function continueConversation(botName, config, sentinelDir = SENTINEL_DIR, claud
   return { ok: true, sessionId: found.sessionId, lastUsedAt: found.lastUsedAt, folder };
 }
 function chooseResume(i) {
+  if (i.pin?.source === "take" && !i.taken)
+    i = { ...i, pin: null };
   if (!i.pinFileExists)
     return { kind: i.projectHasSessions && !i.namedProject ? "continue" : "fresh" };
   if (i.reset)
@@ -2460,6 +2469,29 @@ function readTranscriptTail(path) {
   }
   return tail;
 }
+var HEAD_BYTES = 64 * 1024;
+function isHelperTranscript(path) {
+  try {
+    const fd = openSync3(path, "r");
+    try {
+      const buffer = Buffer.alloc(HEAD_BYTES);
+      const read = readSync2(fd, buffer, 0, HEAD_BYTES, 0);
+      const lines = buffer.toString("utf8", 0, read).split(`
+`);
+      if (read === HEAD_BYTES)
+        lines.pop();
+      for (const line of lines) {
+        try {
+          if (typeof JSON.parse(line)?.agentName === "string")
+            return true;
+        } catch {}
+      }
+    } finally {
+      closeSync3(fd);
+    }
+  } catch {}
+  return false;
+}
 var realPath3 = (path) => {
   try {
     return realpathSync4(path);
@@ -2515,6 +2547,8 @@ async function listOpenSessions(deps = defaultSessionsDeps(), limit = LIST_MAX) 
     } catch {
       continue;
     }
+    if (isHelperTranscript(transcriptPath))
+      continue;
     const tail = readTranscriptTail(transcriptPath);
     sessions.push({
       pid,
@@ -2525,7 +2559,8 @@ async function listOpenSessions(deps = defaultSessionsDeps(), limit = LIST_MAX) 
       transcriptPath,
       ...typeof e.waitingFor === "string" && e.waitingFor ? { waitingFor: e.waitingFor } : {},
       lastTurnAt: tail.lastTurnAt ?? mtime,
-      lastWords: tail.lastWords ?? ""
+      lastWords: tail.lastWords ?? "",
+      ...e.status === "waiting" && tail.question ? { question: tail.question } : {}
     });
   }
   const rank = (s) => s.state === "busy" ? 1 : 0;
@@ -2555,7 +2590,7 @@ var stateText = (s, now) => {
   return `${word} ${spanText(now - s.lastTurnAt)}`;
 };
 function sessionLine(number, s, now) {
-  const words = oneLine(s.lastWords);
+  const words = oneLine(s.question ?? s.lastWords);
   const parts = [`${number}. **${cut(oneLine(s.name) || "unnamed", 40)}**`, `\`${cut(oneLine(lastParts(s.cwd)), 40)}\``, stateText(s, now)];
   if (words)
     parts.push(`"${cut(words, LAST_WORDS_CHARS)}"`);
@@ -2589,9 +2624,10 @@ async function sessionsAnswer(botName, deps = defaultSessionsDeps(), seen) {
 }
 var NOTICE_WORDS = 600;
 function sessionNotice(number, s, now) {
-  const words = Array.from(s.lastWords.trim()).slice(-NOTICE_WORDS);
+  const text = (s.question ?? s.lastWords).trim();
+  const words = Array.from(text).slice(-NOTICE_WORDS);
   const said = words.length ? `
-${(s.lastWords.trim().length > NOTICE_WORDS ? `\u2026${words.join("")}` : words.join("")).split(`
+${(Array.from(text).length > NOTICE_WORDS ? `\u2026${words.join("")}` : words.join("")).split(`
 `).map((l) => `> ${l}`).join(`
 `)}` : "";
   const head = `\uD83D\uDD14 **${cut(oneLine(s.name) || "unnamed", 40)}** \xB7 \`${cut(oneLine(lastParts(s.cwd)), 40)}\` \xB7 ${stateText(s, now)}`;

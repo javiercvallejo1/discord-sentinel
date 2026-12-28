@@ -33,6 +33,7 @@ export interface OpenSession {
   transcriptPath: string
   lastTurnAt: number
   lastWords: string  // What it said last, whole
+  question?: string  // An open question dialog: the question and its options
 }
 
 /** What the tail of a transcript says. A field is absent when it was not found. */
@@ -156,6 +157,27 @@ export function readTranscriptTail(path: string): TranscriptTail {
   return tail
 }
 
+const HEAD_BYTES = 64 * 1024
+
+/** A helper of an agent team has its own terminal: its first records name it (`agentName`). A session that leads helpers names them further on. */
+export function isHelperTranscript(path: string): boolean {
+  try {
+    const fd = openSync(path, 'r')
+    try {
+      const buffer = Buffer.alloc(HEAD_BYTES)
+      const read = readSync(fd, buffer, 0, HEAD_BYTES, 0)
+      const lines = buffer.toString('utf8', 0, read).split('\n')
+      if (read === HEAD_BYTES) lines.pop()  // Cut inside it
+      for (const line of lines) {
+        try { if (typeof JSON.parse(line)?.agentName === 'string') return true } catch {}
+      }
+    } finally {
+      closeSync(fd)
+    }
+  } catch {}
+  return false
+}
+
 // ── Listing ────────────────────────────────────────────────────────────────────
 export type Listing = { ok: true; sessions: OpenSession[] } | { ok: false; reason: 'unusable' }
 
@@ -194,12 +216,14 @@ export async function listOpenSessions(deps: SessionsDeps = defaultSessionsDeps(
       if (!info.isFile()) continue
       mtime = info.mtimeMs
     } catch { continue }
+    if (isHelperTranscript(transcriptPath)) continue
     const tail = readTranscriptTail(transcriptPath)
     sessions.push({
       pid, name: label, cwd, sessionId, state: e.status, transcriptPath,
       ...(typeof e.waitingFor === 'string' && e.waitingFor ? { waitingFor: e.waitingFor } : {}),
       lastTurnAt: tail.lastTurnAt ?? mtime,
       lastWords: tail.lastWords ?? '',
+      ...(e.status === 'waiting' && tail.question ? { question: tail.question } : {}),
     })
   }
   const rank = (s: OpenSession) => s.state === 'busy' ? 1 : 0
@@ -241,7 +265,7 @@ const stateText = (s: OpenSession, now: number) => {
 
 /** One line of the list. */
 export function sessionLine(number: number, s: OpenSession, now: number): string {
-  const words = oneLine(s.lastWords)
+  const words = oneLine(s.question ?? s.lastWords)
   const parts = [`${number}. **${cut(oneLine(s.name) || 'unnamed', 40)}**`, `\`${cut(oneLine(lastParts(s.cwd)), 40)}\``, stateText(s, now)]
   if (words) parts.push(`"${cut(words, LAST_WORDS_CHARS)}"`)
   return parts.join(' · ')
@@ -275,8 +299,9 @@ const NOTICE_WORDS = 600
 
 /** What the owner is told when a session starts waiting: where it is, the end of what it said, and the /take for it. */
 export function sessionNotice(number: number, s: OpenSession, now: number): string {
-  const words = Array.from(s.lastWords.trim()).slice(-NOTICE_WORDS)
-  const said = words.length ? `\n${(s.lastWords.trim().length > NOTICE_WORDS ? `…${words.join('')}` : words.join('')).split('\n').map(l => `> ${l}`).join('\n')}` : ''
+  const text = (s.question ?? s.lastWords).trim()
+  const words = Array.from(text).slice(-NOTICE_WORDS)
+  const said = words.length ? `\n${(Array.from(text).length > NOTICE_WORDS ? `…${words.join('')}` : words.join('')).split('\n').map(l => `> ${l}`).join('\n')}` : ''
   const head = `🔔 **${cut(oneLine(s.name) || 'unnamed', 40)}** · \`${cut(oneLine(lastParts(s.cwd)), 40)}\` · ${stateText(s, now)}`
   return `${head}${said}\nSend **/take ${number}** to carry on with a copy of it here.`
 }

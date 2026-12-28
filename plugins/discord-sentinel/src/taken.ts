@@ -263,7 +263,7 @@ export function settleTake(botName: string, options: Pick<TakeOptions, 'sentinel
   const pin = readRawPin(runDir)
   if (!taken) {
     // A take whose last step never happened: the pin is the take's, and what was parked is the bot's.
-    if (pin && pin.source === 'take' && existsSync(parkDir(runDir))) {
+    if (pin && (pin.source === 'take' || pin.source === 'fork') && existsSync(parkDir(runDir))) {
       for (const name of PARKED) { try { unpark(parkDir(runDir), runDir, name) } catch {} }
       try { rmSync(parkDir(runDir), { recursive: true, force: true }) } catch {}
       log(`[${botName}] A take was left half done — the bot's own conversation is back`)
@@ -279,6 +279,13 @@ export function settleTake(botName: string, options: Pick<TakeOptions, 'sentinel
     const ended = returnOnDisk(botName, options)
     if (!ended.ok) rmSync(takenPath(runDir), { force: true })
     return { taken: null, repaired, was: taken }
+  }
+  // A return cut short: the bot's own pin is back, but taken.json is not yet gone. Finish it, whatever the folder.
+  const parked = readRawPin(parkDir(runDir))
+  if (parked && pin && pin.sessionId === parked.sessionId && pin.sessionId !== taken.sessionId) {
+    log(`[${botName}] A return was left half done — finishing it`)
+    if (!returnOnDisk(botName, options).ok) rmSync(takenPath(runDir), { force: true })
+    return { taken: null, repaired: 'orphan' }
   }
   if (!isDir(taken.cwd)) return end('gone')
   const usable = (p: RawPin | null) => !!p && sameDir(p.cwd, taken.cwd) && (p.sessionId === taken.sessionId ? existsSync(taken.transcriptPath) : existsSync(p.transcriptPath))

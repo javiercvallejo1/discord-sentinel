@@ -274,6 +274,8 @@ export function chooseResume(i: {
   namedProject?: boolean  // A project other than the default: its folder holds conversations of the owner's own, so never --continue
   taken?: boolean  // The bot is on a take: never fresh when its copy cannot be opened, and a fresh pin is forked from the original
 }): ResumeMode {
+  // A pin that says `take` is the owner's own session id: only a fork of it may be opened, and only for a bot on a take.
+  if (i.pin?.source === 'take' && !i.taken) i = { ...i, pin: null }
   if (!i.pinFileExists) return { kind: i.projectHasSessions && !i.namedProject ? 'continue' : 'fresh' }
   if (i.reset) return { kind: 'fresh', why: 'reset' }
   if (!i.pin || !i.transcriptExists) return { kind: 'fresh' }

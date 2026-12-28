@@ -189,6 +189,46 @@ describe('taking and returning, on disk', () => {
     })
   }
 
+  test('a crash in a take of /take last leaves a fork pin: the bot\'s own files come back', () => {
+    const copyPath = transcript(COPY, desk, [said(NOW, 'copy')])
+    const step = (name: string) => { if (name === 'mark') throw new Error('crash') }
+    takeOnDisk(bot, target, { copyId: COPY, copyTranscriptPath: copyPath }, { sentinelDir: root, step, undo: false })
+    expect(readSessionPin(run())?.source).toBe('fork')
+    expect(settleTake(bot, { sentinelDir: root }).taken).toBeNull()
+    expect(own3()).toEqual(before())
+  })
+
+  describe('when the bot\'s own folder is the taken folder', () => {
+    const SAME = JSON.stringify({ session_id: OWN, transcript_path: '/own/t.jsonl', cwd: '', source: 'resume', at: 'x' }) + '\n'
+    const samePin = () => SAME.replace('"cwd":""', `"cwd":${JSON.stringify(desk)}`)
+    beforeEach(() => {
+      writeFileSync(file('session.json'), samePin())
+      utimesSync(file('session.json'), OWN_AT, OWN_AT)
+    })
+    const same = () => [[samePin(), OWN_AT.getTime()], ...before().slice(1)]
+
+    for (const failAt of ['park', 'pin', 'clear', 'mark']) {
+      test(`a crash at ${failAt} of a take is settled`, () => {
+        const step = (name: string) => { if (name === failAt) throw new Error('crash') }
+        takeOnDisk(bot, target, undefined, { sentinelDir: root, step, undo: false })
+        expect(settleTake(bot, { sentinelDir: root }).taken).toBeNull()
+        expect(own3()).toEqual(same())
+      })
+    }
+
+    for (const failAt of ['last', 'unmark']) {
+      test(`a crash at ${failAt} of a return is finished, not taken for a take in the bot's own conversation`, () => {
+        takeOnDisk(bot, target, undefined, { sentinelDir: root, now: NOW })
+        const step = (name: string) => { if (name === failAt) throw new Error('crash') }
+        returnOnDisk(bot, { sentinelDir: root, step, undo: false })
+        expect(settleTake(bot, { sentinelDir: root }).taken).toBeNull()
+        expect(readTaken(bot, root)).toBeNull()
+        expect(own3()).toEqual(same())
+        expect(readLastCopy(bot, root)).toBeNull()
+      })
+    }
+  })
+
   test('a copy that never wrote a turn is forked again from the original, not started fresh', () => {
     takeOnDisk(bot, target, undefined, { sentinelDir: root, now: NOW })
     // The hook wrote the copy's id; the session died before its first turn.
@@ -287,8 +327,8 @@ describe('the launch of a take', () => {
     expect(line(choose('fork', true))).not.toContain('--fork-session')
   })
 
-  test('a pin that says take is never forked for a bot that is not on a take', () => {
-    expect(choose('take', false)).toEqual({ kind: 'pinned', sessionId: ORIGINAL })
+  test('a pin that says take is no pin for a bot that is not on a take: the owner\'s session is never opened a second time', () => {
+    expect(choose('take', false)).toEqual({ kind: 'fresh' })
   })
 })
 

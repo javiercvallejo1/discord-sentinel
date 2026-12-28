@@ -45,7 +45,9 @@ import {
   isDirectory,
 } from './projects.ts'
 import { continueNotice } from './requests.ts'
-import { type BotState, markLaunched, resetSessionState } from './state.ts'
+import { type BotState, bots, markLaunched, resetSessionState } from './state.ts'
+import { type TakeDeps, type TakeRequest, backAsleep, defaultTakeDeps, leaveTake, parseTake, takeAsleep } from './take.ts'
+import { consumeTakeLost, settleTake, takenDisplayName } from './taken.ts'
 import { publishStatus } from './status-file.ts'
 import { WAKE_PENDING_MS } from './tick.ts'
 import { type TypedRequest, asleepAnswer, requestTyped } from './typed-command.ts'
@@ -83,6 +85,7 @@ export interface WakeIO extends Pick<MonitorIO, 'notify' | 'connect' | 'isRegist
   disconnect: (botName: string, state: BotState) => Promise<void>
   spawn: typeof spawnSession
   claudeDir?: string  // Where the saved conversations are (tests)
+  take?: TakeDeps  // What /take looks at (tests)
 }
 
 /** A bot a restart would cost a DM: its session is starting, or has not answered, or an answer to a command is owed. */
@@ -115,7 +118,26 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // These start no session, so they neither start the wake cooldown nor wait for it.
   const command = parseIdleCommand(data.content ?? '')
   let goal: TypedRequest | undefined  // "/goal <text>": a wake with the text, then the goal is set
-  if (command && isOwnerCommand(command.name)) {
+  if (command?.name === 'back') {
+    const back = backAsleep(botName, state)
+    publishStatus()
+    refreshIdlePresence(botName, state)
+    return say(back.text)
+  }
+  // "/take <n>" answers at once; "/take <n> text" is a wake with the text, once the bot is on the copy.
+  let takeRequest: Exclude<TakeRequest, { kind: 'usage' }> | undefined
+  const takeDeps = io.take ?? defaultTakeDeps(() => bots)
+  if (command?.name === 'take') {
+    const asked = parseTake(command.rest)
+    if (asked.kind === 'usage' || !asked.text) {
+      const took = await takeAsleep(botName, state, asked, takeDeps)
+      publishStatus()
+      refreshIdlePresence(botName, state)
+      return say(took.text)
+    }
+    takeRequest = asked
+  }
+  if (command && isOwnerCommand(command.name) && command.name !== 'take') {
     const result = runOwnerCommand(botName, state, command.name, command.rest)
     if ('answer' in result) return say(result.answer)
     if ('later' in result) {
@@ -131,21 +153,28 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   }
   if (command?.name === 'sleep') return answer('already_idle')
   if (command?.name === 'notes') return answerNotes(botName, state, data, command.rest, io)
+  // These are about the bot's own conversation: on a take, the take is left first.
+  const sayAfterLeaving = async (left: { note: string }, key: string, vars: Record<string, string> = {}) =>
+    say([left.note, renderMessage(key, { label: state.config.label, ...vars })].filter(Boolean).join('\n'))
   if (command?.name === 'new' && !command.rest) {
+    const left = leaveTake(botName, state)
+    if (!left.ok) return say(left.note)
     const reset = startNewConversation(botName)
     publishStatus()
-    return answer(reset ? 'new_done' : 'new_failed')
+    return sayAfterLeaving(left, reset ? 'new_done' : 'new_failed')
   }
   const carryOnElsewhere = () => continueConversation(botName, state.config, SENTINEL_DIR, io.claudeDir)
   if (command?.name === 'continue' && !command.rest) {
+    const left = leaveTake(botName, state)
+    if (!left.ok) return say(left.note)
     const continued = carryOnElsewhere()
     publishStatus()
-    return answer(...continueNotice(continued))
+    return sayAfterLeaving(left, ...continueNotice(continued))
   }
 
   // "/project": a list, a refusal or a switch answer at once; "/project <name> text" is a wake in that project.
   let switchTo: string | null = null
-  let wakeText = command?.rest ?? ''
+  let wakeText = takeRequest ? takeRequest.text : command?.rest ?? ''
   if (command?.name === 'project') {
     const where = settleProject(botName, state.config)
     const names = projectNames(where.projects).join(', ')
@@ -159,17 +188,25 @@ export async function handleWake(botName: string, state: BotState, data: any, io
       switchTo = target
       wakeText = after
     } else {
+      const left = leaveTake(botName, state)
+      if (!left.ok) return say(left.note)
       const moved = switchProject(botName, target, state.config)
       publishStatus()
       refreshIdlePresence(botName, state)
-      if (!moved.ok) return answer('project_failed', { project: target, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
+      if (!moved.ok) return sayAfterLeaving(left, 'project_failed', { project: target, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
       const here = resolveProject(botName, state.config)
-      return answer('project_switched', { project: here.name, path: here.folder, conversation: nextConversationText(botName, state.config) })
+      return sayAfterLeaving(left, 'project_switched', { project: here.name, path: here.folder, conversation: nextConversationText(botName, state.config) })
     }
   }
 
+  // A take that cannot go on is ended before anything launches: the message is not passed to another conversation.
+  const settled = settleTake(botName)
+  if (settled.repaired && 'was' in settled) {
+    publishStatus()
+    return answer('take_lost', { name: takenDisplayName(settled.was.name) })
+  }
   // A named project whose folder is gone is never launched, and that starts no cooldown.
-  if (!switchTo) {
+  if (!switchTo && !settled.taken) {
     const here = resolveProject(botName, state.config)
     if (here.named && !isDirectory(here.folder)) return answer('project_missing', { project: here.name, path: here.folder })
   }
@@ -181,6 +218,14 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     return
   }
 
+  // The commands below are about the bot's own conversation: on a take, it is left first.
+  // What is said once the bot is marked as starting: nothing may wait between the checks above and that mark.
+  const afterwards: string[] = []
+  if (command?.name === 'new' || command?.name === 'continue' || switchTo) {
+    const left = leaveTake(botName, state)
+    if (!left.ok) return say(left.note)
+    if (left.note) afterwards.push(left.note)
+  }
   // "/new text" is a wake with `text` on a new conversation. If the conversation
   // cannot be replaced the owner is told, and nothing else happens: no wake, no cooldown.
   if (command?.name === 'new' && !startNewConversation(botName)) return answer('new_failed')
@@ -194,6 +239,14 @@ export async function handleWake(botName: string, state: BotState, data: any, io
     publishStatus()
     if (!moved.ok) return answer('project_failed', { project: switchTo, reason: SWITCH_FAILED_REASONS[moved.reason], current: moved.current })
   }
+  // "/take <n> text": the bot goes onto the copy, and the text wakes it there.
+  if (takeRequest) {
+    const took = await takeAsleep(botName, state, takeRequest, takeDeps)
+    publishStatus()
+    refreshIdlePresence(botName, state)
+    if (!took.ok) return say(took.text)
+    afterwards.push(took.text)
+  }
   state.lastWakeAt = now
   state.cooldownAnswered = false
 
@@ -204,6 +257,7 @@ export async function handleWake(botName: string, state: BotState, data: any, io
 
   try {
     const wake = wakeFromPayload(command ? { ...data, content: wakeText } : data)
+    for (const text of afterwards) await say(text)
     await answer('wake_ack')
     log(`[${botName}] DM from ${wake.author} — spawning session`)
 
@@ -241,7 +295,9 @@ export async function handleWake(botName: string, state: BotState, data: any, io
   // The bot may have been removed from bots.json during the spawn: a client for
   // it would belong to nobody.
   if (!io.isRegistered(botName, state)) return
-  notifyBot(botName, state, 'wake_lost', io)
+  const lostTake = consumeTakeLost(botName)
+  if (lostTake) notifyBot(botName, state, 'take_lost', io, { urgent: true, vars: { name: takenDisplayName(lostTake.name) } })
+  else notifyBot(botName, state, 'wake_lost', io)
   if (goal) answerCommand(botName, state, io, { chatId: data.channel_id, messageId: data.id }, renderMessage('command_lost', { label: state.config.label, command: '/goal' }))
   if (!state.client) {
     log(`[${botName}] Spawn failed — reclaiming gateway`)

@@ -163,8 +163,8 @@ const realPath = (path: string) => { try { return realpathSync(path) } catch { r
 const isDir = (path: string) => { try { return statSync(path).isDirectory() } catch { return false } }
 const under = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`)
 
-/** The owner's open sessions that someone can take over: idle or waiting first, newest first, then the busy ones. */
-export async function listOpenSessions(deps: SessionsDeps = defaultSessionsDeps()): Promise<Listing> {
+/** The owner's open sessions that someone can take over: idle or waiting first, newest first, then the busy ones. `limit` cuts the list; a take looks at all of it. */
+export async function listOpenSessions(deps: SessionsDeps = defaultSessionsDeps(), limit = LIST_MAX): Promise<Listing> {
   let entries: unknown
   try {
     entries = JSON.parse(await deps.runAgents())
@@ -204,7 +204,7 @@ export async function listOpenSessions(deps: SessionsDeps = defaultSessionsDeps(
   }
   const rank = (s: OpenSession) => s.state === 'busy' ? 1 : 0
   sessions.sort((a, b) => rank(a) - rank(b) || b.lastTurnAt - a.lastTurnAt)
-  return { ok: true, sessions: sessions.slice(0, LIST_MAX) }
+  return { ok: true, sessions: sessions.slice(0, limit) }
 }
 
 // ── The answer ────────────────────────────────────────────────────────────────
@@ -215,6 +215,11 @@ const lists = new Map<string, { at: number; ids: string[] }>()
 export function sessionNumbers(botName: string, now = Date.now()): string[] | undefined {
   const list = lists.get(botName)
   return list && now - list.at <= LIST_KEPT_MS ? list.ids : undefined
+}
+
+/** Forget this bot's list: its numbers mean nothing any more. */
+export function forgetSessionList(botName: string) {
+  lists.delete(botName)
 }
 
 /** Keep `ids` as this bot's list. */

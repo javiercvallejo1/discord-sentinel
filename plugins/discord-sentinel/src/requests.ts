@@ -23,9 +23,11 @@ import {
   projectNames,
   cleanProjectText,
   resolveProject,
+  readCurrentProject,
   SWITCH_FAILED_REASONS,
 } from './projects.ts'
 import type { BotConfig, BotState } from './state.ts'
+import { readTaken, returnOnDisk } from './taken.ts'
 
 /**
  * Carry out a `new` request: reset the conversation and remove the request,
@@ -144,6 +146,18 @@ export function honourRequests(
   const out: Honoured = {}
   const { name: asked, unknown } = pendingSwitch(botName, config)
   if (unknown.length) out.unknown = unknown
+  // On a take, what these ask for is about the bot's own conversation: it comes back first.
+  const wantsNew = !!ended.forNew || newRequestExists(botName)
+  const asking = !!asked || wantsNew || !!ended.forContinue || continueRequestExists(botName)
+  if (asking && readTaken(botName) && !returnOnDisk(botName).ok) {
+    // The take stays: nothing below may touch the pin of a taken conversation.
+    clearSwitchRequests(botName)
+    rmSync(join(runDirFor(botName), 'new'), { force: true })
+    removeContinueRequest(botName)
+    if (asked) { out.target = asked; out.switched = { ok: false, reason: 'files', current: readCurrentProject(botName) } }
+    if (wantsNew) out.reset = false
+    return out
+  }
   try {
     if (asked) { out.target = asked; out.switched = switchProject(botName, asked, config) }
   } finally {

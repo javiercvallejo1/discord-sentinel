@@ -195,7 +195,8 @@ function statusText(botName: string, state: BotState, now = Date.now()): string 
     lines.push(`Awake${since}${state.activity ? ` · ${state.activity}` : ''}`)
   }
   const where = resolveProject(botName, config)
-  if (Object.keys(where.projects).length) lines.push(`Project: ${where.name}`)
+  if (where.taken) lines.push(`Session: a copy of "${where.taken.name}"`)
+  else if (Object.keys(where.projects).length) lines.push(`Project: ${where.name}`)
   lines.push(`Model: ${config.model || "Claude Code's default"} · effort: ${config.effort || "Claude Code's default"}`)
   const pin = readSessionPin(runDirFor(botName))
   const { context, compaction } = pin ? transcriptFacts(pin.transcriptPath) : {} as TranscriptFacts

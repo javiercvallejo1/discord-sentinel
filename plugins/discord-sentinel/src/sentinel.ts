@@ -118,11 +118,26 @@ export {
   type AgentsRun,
   type OpenSession,
   type TranscriptTail,
+  type SessionsDeps,
   listOpenSessions,
   readTranscriptTail,
   sessionsAnswer,
   sessionNumbers,
+  forgetSessionList,
 } from './claude/open-sessions.ts'
+export { type TakeRequest, parseTake, takeAsleep, backAsleep, leaveTake } from './take.ts'
+export {
+  type Taken,
+  readTaken,
+  readLastCopy,
+  takeOnDisk,
+  returnOnDisk,
+  settleTake,
+  currentCopy,
+  takenDisplayName,
+  consumeTakeLost,
+} from './taken.ts'
+export { permissionFromTranscript, stricterMode } from './claude/settings.ts'
 export { type Note, nextRepeat, readNotes, noteWhat, notesList } from './notes.ts'
 export { forgetDmChannels } from './dm-channel.ts'
 export {
@@ -178,6 +193,7 @@ export {
   type GoalFacts,
   goalFacts,
 } from './claude/transcript.ts'
+export { respawnFresh, reclaimBot } from './reclaim.ts'
 export { wakeFromPayload, type WakeIO, wakingBot, handleWake, adoptSession } from './wake.ts'
 export { type MonitorIO, monitorTick, startLockMonitor } from './monitor.ts'
 export { gatherTick } from './monitor-inputs.ts'

@@ -18,6 +18,23 @@ export function normalizePermissionMode(mode: string | null | undefined): 'bypas
   return PERMISSION_MODES.find(m => m === mode) ?? 'manual'
 }
 
+export type PermissionToken = ReturnType<typeof normalizePermissionMode>
+/** From the strictest to the loosest; `manual` and `dontAsk` are as strict as each other. */
+const STRICTNESS: Record<PermissionToken, number> = { plan: 0, manual: 1, dontAsk: 1, acceptEdits: 2, auto: 3, bypass: 4 }
+export const PERMISSION_TOKENS = Object.keys(STRICTNESS) as PermissionToken[]
+
+/** The mode a transcript's `permissionMode` names, as this daemon writes it. Anything unknown is `default`, which is `manual`. */
+export function permissionFromTranscript(mode: string | undefined): PermissionToken {
+  if (mode === 'bypassPermissions') return 'bypass'
+  if (mode === 'auto' || mode === 'acceptEdits' || mode === 'dontAsk' || mode === 'plan') return mode
+  return 'manual'
+}
+
+/** The stricter of two modes; when they are as strict as each other, `own`. */
+export function stricterMode(own: PermissionToken, other: PermissionToken): PermissionToken {
+  return STRICTNESS[other] < STRICTNESS[own] ? other : own
+}
+
 /** The turn failures a session reports through its StopFailure hook. */
 export const FAILURE_TYPES = [
   'rate_limit', 'authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error',

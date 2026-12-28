@@ -3111,6 +3111,7 @@ function parseTake(rest) {
   const text = (match[3] ?? "").trim();
   return match[1] ? { kind: "number", n: Number(match[1]), text } : { kind: "last", text };
 }
+var TAKE_OWNER_ACTIVE_MS = 30 * 60000;
 var TAKE_WAIT_MS = 10 * 60000;
 function refuseTakeNow(botName, state, request, now) {
   const { label } = state.config;
@@ -3783,10 +3784,22 @@ function noteWakeNow(botName, state, io) {
 }
 async function wakeForNotes(botName, state, io, wake) {
   const now = Date.now();
+  const left = leaveTake(botName, state);
+  if (!left.ok) {
+    state.noteRetryAt = now + NOTE_RETRY_AFTER_MS;
+    return;
+  }
   state.status = "spawning";
   state.noteWakes = [...(state.noteWakes ?? []).filter((at) => now - at < DAY_MS), now];
   publishStatus();
   try {
+    if (left.note) {
+      try {
+        await io.notify(left.note, state.config);
+      } catch (err) {
+        log(`[${botName}] Notification failed: ${err.message}`);
+      }
+    }
     try {
       await io.notify(renderMessage("note_wake", { label: state.config.label, what: noteWhat(wake.notes) }), state.config);
     } catch (err) {
@@ -4229,6 +4242,16 @@ async function monitorTick(botName, state, io = monitorIO) {
       const again = !lost || input.now - lostAt >= NOTE_TYPE_BLOCKED_MS && activityOf(input) !== "idle";
       input.typeNote = typable && again && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0);
     }
+    const onTake = state.status === "active" && input.sessionActive && !!readTaken(botName);
+    if (onTake && input.noteDue) {
+      const ownerThere = input.promptedAt !== undefined && input.now - input.promptedAt < TAKE_OWNER_ACTIVE_MS || activityOf(input) !== "idle";
+      if (ownerThere)
+        input.noteDue = false;
+      else {
+        input.noteByTyping = false;
+        input.typeNote = false;
+      }
+    }
     const awake = state.status === "active" && input.sessionActive;
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined;
     if (request)
@@ -4335,7 +4358,7 @@ async function monitorTick(botName, state, io = monitorIO) {
       const typed = awake && !kill && await typeDue(botName, state, io, input);
       if (type === "note" && !typed && !compacting(state))
         await deliverByTyping(botName, state, io, noteWake);
-      if (awake && !kill)
+      if (awake && !kill && !onTake)
         reportWaitingNotes(botName, state, io, input.now);
     }
   } finally {

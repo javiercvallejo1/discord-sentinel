@@ -7,6 +7,7 @@ import {
   type Taken,
   forgetSessionList,
   monitorTick,
+  readSessionPin,
   newBotState,
   projectSessionsDir,
   readTaken,
@@ -15,7 +16,7 @@ import {
   sessionsAnswer,
   takeOnDisk,
 } from './sentinel.ts'
-import { pinConversation } from './test-helpers.ts'
+import { noteOf, putNote, pinConversation } from './test-helpers.ts'
 
 const OWNER = '100000000000000001'
 const CHAT = '200000000000000002'
@@ -202,5 +203,122 @@ describe.skipIf(!process.env.SENTINEL_DIR)('/take and /back to an awake bot', ()
     expect(state.status).toBe('idle')
     expect(sent[0]).toBe(msg('take_left', { name: 'architecture', last: '' }))
     expect(sent).toContain(msg('new_done'))
+  })
+})
+
+// A due note is never delivered into a copy of the owner's session.
+describe.skipIf(!process.env.SENTINEL_DIR)('notes for a bot on a take', () => {
+  const name = `test-take-notes-${process.pid}`
+  const OWNER = '100000000000000001'
+  const CHANNEL = '200000000000000002'
+  const run = () => runDirFor(name)
+  const lock = () => join(process.env.SENTINEL_DIR!, 'locks', `${name}.lock`)
+  const OWN = JSON.stringify({ session_id: '00000000-0000-4000-8000-0000000000aa', transcript_path: '/own/t.jsonl', cwd: '/own', source: 'resume' }) + '\n'
+  let root: string
+  let desk: string
+  let sent: string[]
+  let spawned: any[]
+  let typed: string[]
+  let pid = 0
+  let state: ReturnType<typeof newBotState>
+  const io = () => ({
+    listScreenIds: () => [`1.claude-${name}`],
+    captureScreen: () => '',
+    notify: async (message: string) => { sent.push(message) },
+    connect: async (_: string, s: any) => { s.status = 'idle' },
+    isRegistered: () => true,
+    ownerId: () => OWNER,
+    openDm: async () => CHANNEL,
+    disconnect: async () => {},
+    spawn: async (_: string, __: unknown, wake: unknown) => { spawned.push(wake); return { pid: 999_999, resume: 'pinned' as const } },
+    typeLine: async (_: string, line: string) => { typed.push(line); return 'typed' as any },
+  })
+  const target = (): Taken => {
+    const dir = projectSessionsDir(desk, join(root, 'claude'))
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, `${ORIGINAL}.jsonl`)
+    writeFileSync(path, '{}\n')
+    return { sessionId: ORIGINAL, name: 'architecture', cwd: desk, transcriptPath: path, permissionMode: 'manual', at: NOW }
+  }
+  const ago = (seconds: number) => new Date(Date.now() - seconds * 1000)
+  const signal = (file: string, seconds: number) => { writeFileSync(join(run(), file), ''); utimesSync(join(run(), file), ago(seconds), ago(seconds)) }
+  const due = () => putNote(run(), noteOf(1, { due: 1000 }))
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'test-take-notes-'))
+    desk = join(root, 'desk'); mkdirSync(desk)
+    rmSync(run(), { recursive: true, force: true })
+    mkdirSync(run(), { recursive: true })
+    mkdirSync(dirname(lock()), { recursive: true })
+    writeFileSync(join(run(), 'dm-channel'), `${CHANNEL}\n`)
+    writeFileSync(join(run(), 'session.json'), OWN)
+    sent = []; spawned = []; typed = []
+    state = newBotState({ token: 't', label: 'W' })
+  })
+  afterEach(() => {
+    if (pid) { try { process.kill(pid, 'SIGKILL') } catch {} }
+    rmSync(lock(), { force: true })
+    rmSync(run(), { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  test('asleep on a take: the bot returns first, delivers the note in its own conversation, and says so in one line', async () => {
+    takeOnDisk(name, target(), undefined, { sentinelDir: process.env.SENTINEL_DIR })
+    due()
+    await monitorTick(name, state, io())
+    expect(readTaken(name)).toBeNull()
+    expect(readSessionPin(run())?.sessionId).toBe('00000000-0000-4000-8000-0000000000aa')
+    expect(spawned).toHaveLength(1)
+    expect(spawned[0]).toMatchObject({ kind: 'notes' })
+    expect(sent[0]).toBe(renderMessage('take_left', { name: 'architecture', last: '' }))
+  })
+
+  test('asleep, a return that fails delivers nothing into the copy', async () => {
+    takeOnDisk(name, target(), undefined, { sentinelDir: process.env.SENTINEL_DIR })
+    due()
+    mkdirSync(join(run(), 'session.json.previous', 'keep'), { recursive: true })  // the parked file cannot be put back over a folder
+    await monitorTick(name, state, io())
+    expect(spawned).toHaveLength(0)
+    expect(readTaken(name)).not.toBeNull()
+  })
+
+  const awake = () => {
+    takeOnDisk(name, target(), undefined, { sentinelDir: process.env.SENTINEL_DIR })
+    const child = Bun.spawn(['sleep', '30'])
+    pid = child.pid
+    writeFileSync(lock(), `${pid}\n`)
+    state.status = 'active'
+    state.sessionStartedAt = Date.now() - 3 * 3_600_000
+    state.readyAt = state.sessionStartedAt + 1000
+    const transcript = readSessionPin(run())!.transcriptPath
+    for (const f of ['turn-ended', 'stopped-at', 'ready']) signal(f, 3 * 3_600_000 - 5)
+    utimesSync(transcript, ago(300), ago(300))
+    signal('turn-ended', 300); signal('stopped-at', 300)
+  }
+
+  test('awake on a take, with the owner there: the note waits, is not typed, and no one is told it is overdue', async () => {
+    awake()
+    signal('prompted', 600)
+    due()
+    for (let i = 0; i < 4; i++) await monitorTick(name, state, io())
+    expect(existsSync(lock())).toBe(true)
+    expect(typed).toEqual([])
+    expect(sent).toEqual([])
+    state.noteWakes = []
+    // Even long past the overdue time of a note, while the owner is there.
+    state.sessionStartedAt = Date.now() - 5 * 3_600_000
+    await monitorTick(name, state, io())
+    expect(sent).toEqual([])
+  })
+
+  test('awake on a take, with the owner away: the session ends, the bot returns, and delivers the note in its own conversation', async () => {
+    awake()
+    signal('prompted', 2 * 3_600)
+    due()
+    for (let i = 0; i < 6; i++) await monitorTick(name, state, io())
+    expect(typed).toEqual([])
+    expect(readTaken(name)).toBeNull()
+    expect(spawned[0]).toMatchObject({ kind: 'notes' })  // The stand-in launch has no process, so a later wake may follow
+    expect(sent).toContain(renderMessage('take_left', { name: 'architecture', last: '' }))
   })
 })

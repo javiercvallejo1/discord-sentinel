@@ -376,11 +376,20 @@ export function noteWakeNow(botName: string, state: BotState, io: MonitorIO): No
  */
 export async function wakeForNotes(botName: string, state: BotState, io: MonitorIO, wake: NotesWake) {
   const now = Date.now()
+  // A note never lands in a taken conversation: the bot returns first, and delivers it in its own.
+  const left = leaveTake(botName, state)
+  if (!left.ok) {
+    state.noteRetryAt = now + NOTE_RETRY_AFTER_MS
+    return
+  }
   state.status = 'spawning'
   state.noteWakes = [...(state.noteWakes ?? []).filter(at => now - at < DAY_MS), now]
   publishStatus()
 
   try {
+    if (left.note) {
+      try { await io.notify(left.note, state.config) } catch (err: any) { log(`[${botName}] Notification failed: ${err.message}`) }
+    }
     try {
       await io.notify(renderMessage('note_wake', { label: state.config.label, what: noteWhat(wake.notes) }), state.config)
     } catch (err: any) {

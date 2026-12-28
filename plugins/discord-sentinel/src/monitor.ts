@@ -37,7 +37,8 @@ import { type BotConfig, type BotState, bots, poolConfig, resetSessionState } fr
 import { publishStatus } from './status-file.ts'
 import { NOTE_TYPE_BLOCKED_MS, decideTick } from './tick.ts'
 import { noteWakeNow, wakeForNotes } from './wake.ts'
-import { type TakeDeps, TAKE_WAIT_MS } from './take.ts'
+import { type TakeDeps, TAKE_WAIT_MS, TAKE_OWNER_ACTIVE_MS } from './take.ts'
+import { readTaken } from './taken.ts'
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
 const MONITOR_INTERVAL_MS = 3000
@@ -115,6 +116,14 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       const again = !lost || (input.now - lostAt >= NOTE_TYPE_BLOCKED_MS && activityOf(input) !== 'idle')
       // One delivery at a time: noteLaunch holds the notes of one.
       input.typeNote = typable && again && !state.noteLaunch && input.now >= (state.noteTypeRetryAt ?? 0)
+    }
+    // A note is never typed into a copy of the owner's session. It waits while the owner is there,
+    // then the session ends, and the bot delivers it in its own conversation.
+    const onTake = state.status === 'active' && input.sessionActive && !!readTaken(botName)
+    if (onTake && input.noteDue) {
+      const ownerThere = (input.promptedAt !== undefined && input.now - input.promptedAt < TAKE_OWNER_ACTIVE_MS) || activityOf(input) !== 'idle'
+      if (ownerThere) input.noteDue = false
+      else { input.noteByTyping = false; input.typeNote = false }
     }
     const awake = state.status === 'active' && input.sessionActive
     const request = awake ? takeCommandRequest(botName, io.ownerId?.()) : undefined
@@ -222,7 +231,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
       }
       const typed = awake && !kill && await typeDue(botName, state, io, input)
       if (type === 'note' && !typed && !compacting(state)) await deliverByTyping(botName, state, io, noteWake!)
-      if (awake && !kill) reportWaitingNotes(botName, state, io, input.now)
+      if (awake && !kill && !onTake) reportWaitingNotes(botName, state, io, input.now)
     }
   } finally {
     state.tickRunning = false

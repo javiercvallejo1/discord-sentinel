@@ -30,6 +30,7 @@ export function parseTake(rest: string): TakeRequest {
   return match[1] ? { kind: 'number', n: Number(match[1]), text } : { kind: 'last', text }
 }
 
+export const TAKE_OWNER_ACTIVE_MS = 30 * 60_000  // A due note waits this long after the owner's last message to a bot on a copy
 export const TAKE_WAIT_MS = 10 * 60_000  // An awake bot gets this long to finish its work before a /take or /back is dropped
 
 /** A /take or /back that waits for an awake bot's work to end. */

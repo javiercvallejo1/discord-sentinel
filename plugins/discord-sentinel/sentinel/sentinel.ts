@@ -4,7 +4,7 @@
 
 // src/sentinel.ts
 import { chmodSync as chmodSync7, rmSync as rmSync17 } from "fs";
-import { join as join24 } from "path";
+import { join as join25 } from "path";
 
 // src/log.ts
 import { writeFileSync as writeFileSync2, mkdirSync as mkdirSync2, unlinkSync, readdirSync, chmodSync as chmodSync2 } from "fs";
@@ -951,6 +951,13 @@ It is due again {when}.`,
   notes_list: "**{label}** has {n} pending:",
   notes_none: "**{label}** has no notes pending.",
   notes_cleared: "Cancelled {n} pending notes of **{label}**.",
+  usage_header: "**Tokens used** (counted since {since})",
+  usage_none: "Nothing counted yet. A bot is counted from its first session on this version.",
+  usage_line: "**{label}** \xB7 today: {today} \xB7 7 days: {week}",
+  usage_line_short: "**{label}** \xB7 today {today} \xB7 7 days {week}",
+  usage_more: "\u2026 and {count} more bots.",
+  usage_legend: "Written = output. New = input read for the first time. Re-read = the conversation, read again from the cache. These are tokens, not a share of your plan's limit.",
+  usage_legend_short: "Written / new / re-read. Written = output. New = input read for the first time. Re-read = the conversation, read again from the cache. Tokens, not a share of your plan's limit.",
   model_usage: "**{label}** uses {current}. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-\u2026 id, or default.",
   model_invalid: "**{label}** knows no model **{value}**. Send **/model <name>**: fable, opus, sonnet or haiku (each also with [1m]), opusplan, a full claude-\u2026 id, or default.",
   effort_usage: "**{label}** uses {current}. Send **/effort <level>**: low, medium, high, xhigh, max or default.",
@@ -1381,7 +1388,7 @@ async function spawnSession(botName, config, wake, options = {}) {
 
 // src/monitor.ts
 import { rmSync as rmSync14 } from "fs";
-import { join as join21 } from "path";
+import { join as join22 } from "path";
 
 // src/claude/prompts.ts
 import { readFileSync as readFileSync5, unlinkSync as unlinkSync4 } from "fs";
@@ -1619,8 +1626,8 @@ async function typeCommand(screenId, line, io = screenTypeIO) {
 }
 
 // src/commands.ts
-import { readFileSync as readFileSync11, statSync as statSync3, rmSync as rmSync10 } from "fs";
-import { join as join16 } from "path";
+import { readFileSync as readFileSync12, statSync as statSync4, rmSync as rmSync10 } from "fs";
+import { join as join17 } from "path";
 
 // src/bot-settings.ts
 import { readFileSync as readFileSync7, realpathSync as realpathSync2 } from "fs";
@@ -2466,8 +2473,266 @@ async function updateAnswer() {
 }
 
 // src/usage.ts
+import { closeSync as closeSync3, fstatSync as fstatSync3, openSync as openSync3, readFileSync as readFileSync11, readdirSync as readdirSync5, readSync as readSync2 } from "fs";
+import { join as join16 } from "path";
+var EVERY_MS = 30000;
+var KEEP_DAYS = 35;
+var START_SLACK_MS = 5000;
+var KEEP_IDS = 500;
+var MAX_HELPER_DEPTH = 4;
+var MAX_HELPER_FILES = 500;
+var READ_SLICE = 8 * 1024 * 1024;
+var ANSWER_LIMIT = 1900;
+var lastRun = new Map;
+var failed = new Set;
+var pad = (value) => String(value).padStart(2, "0");
+var dayKey = (at) => {
+  const d = new Date(at);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+var ledgerPath = (botName, sentinelDir) => join16(runDirFor(botName, sentinelDir), "usage.json");
+var freshLedger = (now) => ({ version: 1, since: now, ids: [], days: {}, files: {} });
+function readUsageLedger(botName, sentinelDir = SENTINEL_DIR, now = Date.now()) {
+  try {
+    const raw = JSON.parse(readFileSync11(ledgerPath(botName, sentinelDir), "utf8"));
+    const ok = raw?.version === 1 && Number.isFinite(raw.since) && Array.isArray(raw.ids) && raw.days && typeof raw.days === "object" && raw.files && typeof raw.files === "object";
+    return ok ? raw : freshLedger(now);
+  } catch {
+    return freshLedger(now);
+  }
+}
+function trackUsage(botName, state, opts = {}) {
+  const now = opts.now ?? Date.now();
+  if (!opts.force && now - (lastRun.get(botName) ?? -Infinity) < EVERY_MS)
+    return;
+  lastRun.set(botName, now);
+  try {
+    countUsage(botName, state.sessionStartedAt, now, opts.sentinelDir ?? SENTINEL_DIR);
+  } catch (err) {
+    if (!failed.has(botName)) {
+      failed.add(botName);
+      log(`[${botName}] Counting tokens failed (not logged again): ${err.message}`);
+    }
+  }
+}
+function countUsage(botName, startedAt, now, sentinelDir) {
+  const ledger = readUsageLedger(botName, sentinelDir, now);
+  const cutoff = (startedAt ?? now) - START_SLACK_MS;
+  const followed = new Set;
+  const pinned = readSessionPin(runDirFor(botName, sentinelDir))?.transcriptPath;
+  if (pinned)
+    followed.add(pinned);
+  const since = startedAt ?? now - 6 * 3600000;
+  for (const [path, mark] of Object.entries(ledger.files))
+    if (mark.main && mark.seen >= since - START_SLACK_MS)
+      followed.add(path);
+  let dirty = false;
+  const seenIds = new Set(ledger.ids);
+  for (const main of followed) {
+    for (const [path, isMain] of [[main, true], ...helperFiles(main).map((p) => [p, false])]) {
+      dirty = readFile(ledger, seenIds, path, isMain, cutoff, now) || dirty;
+    }
+  }
+  const oldest = dayKey(now - KEEP_DAYS * 86400000);
+  for (const key of Object.keys(ledger.days))
+    if (key < oldest) {
+      delete ledger.days[key];
+      dirty = true;
+    }
+  for (const [path, mark] of Object.entries(ledger.files)) {
+    if (mark.seen < now - KEEP_DAYS * 86400000) {
+      delete ledger.files[path];
+      dirty = true;
+    }
+  }
+  if (!dirty)
+    return;
+  ledger.ids = ledger.ids.slice(-KEEP_IDS);
+  ensurePrivateDir(join16(sentinelDir, "run"));
+  ensurePrivateDir(runDirFor(botName, sentinelDir));
+  writePrivateFile(ledgerPath(botName, sentinelDir), JSON.stringify(ledger));
+}
+function helperFiles(transcriptPath) {
+  const found = [];
+  const walk = (dir, depth) => {
+    let entries;
+    try {
+      entries = readdirSync5(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (found.length >= MAX_HELPER_FILES)
+        return;
+      const path = join16(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < MAX_HELPER_DEPTH)
+          walk(path, depth + 1);
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl"))
+        found.push(path);
+    }
+  };
+  if (transcriptPath.endsWith(".jsonl"))
+    walk(join16(transcriptPath.slice(0, -".jsonl".length), "subagents"), 1);
+  return found;
+}
+function readFile(ledger, seenIds, path, main, cutoff, now) {
+  let fd;
+  try {
+    fd = openSync3(path, "r");
+  } catch {
+    return false;
+  }
+  try {
+    const info = fstatSync3(fd);
+    if (!info.isFile())
+      return false;
+    const mark = ledger.files[path];
+    const known = mark && mark.ino === info.ino && info.size >= mark.offset;
+    if (!known && info.mtimeMs < cutoff)
+      return false;
+    if (known && info.size === mark.offset)
+      return false;
+    let offset;
+    if (known)
+      offset = readForward(fd, info.size, mark.offset, (line) => take(ledger, seenIds, line, cutoff));
+    else
+      offset = readBack(fd, info.size, cutoff, (line) => take(ledger, seenIds, line, cutoff));
+    ledger.files[path] = { offset, size: info.size, ino: info.ino, seen: now, ...main || mark?.main ? { main: true } : {} };
+    return true;
+  } finally {
+    closeSync3(fd);
+  }
+}
+function readForward(fd, size, from, each) {
+  let offset = from;
+  let length = READ_SLICE;
+  while (offset < size) {
+    const buffer = Buffer.alloc(Math.min(length, size - offset));
+    const read = readSync2(fd, buffer, 0, buffer.length, offset);
+    const end = buffer.subarray(0, read).lastIndexOf(10);
+    if (end < 0) {
+      if (offset + read >= size)
+        break;
+      length *= 2;
+      continue;
+    }
+    for (const line of buffer.toString("utf8", 0, end).split(`
+`))
+      each(line);
+    offset += end + 1;
+  }
+  return offset;
+}
+function readBack(fd, size, cutoff, each) {
+  const windows = [...TRANSCRIPT_TAIL_WINDOWS];
+  while (windows[windows.length - 1] < size)
+    windows.push(windows[windows.length - 1] * 2);
+  for (const window of windows) {
+    const start = Math.max(0, size - window);
+    const buffer = Buffer.alloc(size - start);
+    const read = readSync2(fd, buffer, 0, buffer.length, start);
+    const end = buffer.subarray(0, read).lastIndexOf(10);
+    const lines = buffer.toString("utf8", 0, Math.max(end, 0)).split(`
+`);
+    if (start > 0)
+      lines.shift();
+    const reachedBefore = start === 0 || lines.some((line) => {
+      const at = timestampOf(line);
+      return at !== undefined && at < cutoff;
+    });
+    if (!reachedBefore)
+      continue;
+    if (end >= 0)
+      for (const line of lines)
+        each(line);
+    return end >= 0 ? start + end + 1 : start;
+  }
+  return 0;
+}
+function timestampOf(line) {
+  const match = /"timestamp":"([^"]+)"/.exec(line);
+  const at = match ? Date.parse(match[1]) : NaN;
+  return Number.isNaN(at) ? undefined : at;
+}
+function take(ledger, seenIds, line, cutoff) {
+  if (!line.includes('"usage"'))
+    return;
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const id = record?.message?.id;
+  const usage = record?.message?.usage;
+  const at = typeof record?.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
+  if (typeof id !== "string" || !usage || typeof usage !== "object" || Number.isNaN(at) || at < cutoff || seenIds.has(id))
+    return;
+  seenIds.add(id);
+  ledger.ids.push(id);
+  const count = (name) => typeof usage[name] === "number" && usage[name] > 0 ? usage[name] : 0;
+  const day = ledger.days[dayKey(at)] ??= { o: 0, n: 0, r: 0 };
+  day.o += count("output_tokens");
+  day.n += count("input_tokens") + count("cache_creation_input_tokens");
+  day.r += count("cache_read_input_tokens");
+}
+function formatTokens(value) {
+  const short = (divisor, unit) => {
+    const scaled = value / divisor;
+    return `${scaled < 10 ? String(Math.round(scaled * 10) / 10) : Math.round(scaled)}${unit}`;
+  };
+  if (value >= 1e9)
+    return short(1e9, "B");
+  if (value >= 1e6)
+    return short(1e6, "M");
+  if (value >= 1000)
+    return short(1000, "k");
+  return String(value);
+}
+var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function usageAnswerFor(pool, opts = {}) {
+  const now = opts.now ?? Date.now();
+  const dir = opts.sentinelDir ?? SENTINEL_DIR;
+  const week = Array.from({ length: 7 }, (_, i) => dayKey(new Date(new Date(now).getFullYear(), new Date(now).getMonth(), new Date(now).getDate() - i).getTime()));
+  const rows = [];
+  let since;
+  for (const [name, { config }] of pool) {
+    const ledger = readUsageLedger(name, dir, now);
+    if (ledger.since < (since ?? Infinity) && Object.keys(ledger.files).length + Object.keys(ledger.days).length > 0)
+      since = ledger.since;
+    const sum = (keys) => keys.reduce((total, key) => {
+      const day = ledger.days[key];
+      return day ? { o: total.o + day.o, n: total.n + day.n, r: total.r + day.r } : total;
+    }, { o: 0, n: 0, r: 0 });
+    rows.push({ label: config.label.length > 40 ? `${config.label.slice(0, 39)}\u2026` : config.label, today: sum(week.slice(0, 1)), week: sum(week) });
+  }
+  if (since === undefined)
+    return renderMessage("usage_none", {});
+  const date = new Date(since);
+  const header = renderMessage("usage_header", { since: `${date.getDate()} ${MONTHS[date.getMonth()]}` });
+  const used = (day) => day.o + day.n + day.r > 0;
+  const long = (day) => used(day) ? `${formatTokens(day.o)} written, ${formatTokens(day.n)} new, ${formatTokens(day.r)} re-read` : "none";
+  const short = (day) => used(day) ? `${formatTokens(day.o)}/${formatTokens(day.n)}/${formatTokens(day.r)}` : "none";
+  const build = (kind, figures, legend, count) => {
+    const lines = rows.slice(0, count).map((row) => renderMessage(kind, { label: row.label, today: figures(row.today), week: figures(row.week) }));
+    if (count < rows.length)
+      lines.push(renderMessage("usage_more", { count: String(rows.length - count) }));
+    return [header, ...lines, renderMessage(legend, {})].join(`
+`);
+  };
+  const full = build("usage_line", long, "usage_legend", rows.length);
+  if (full.length <= ANSWER_LIMIT)
+    return full;
+  for (let count = rows.length;count > 0; count--) {
+    const text = build("usage_line_short", short, "usage_legend_short", count);
+    if (text.length <= ANSWER_LIMIT)
+      return text;
+  }
+  return build("usage_line_short", short, "usage_legend_short", 0);
+}
 async function usageAnswer() {
-  return "Not available yet.";
+  return usageAnswerFor(bots);
 }
 
 // src/commands.ts
@@ -2505,10 +2770,10 @@ var SETTINGS_WAIT_MS = 10 * 60000;
 var settingText = (key, value) => `${key} ${value ? `\`${value}\`` : "Claude Code's default"}`;
 var changesText = (saved) => Object.entries(saved).map(([key, value]) => settingText(key, value)).join(", ");
 function takeCommandRequest(botName, ownerId) {
-  const path = join16(runDirFor(botName), "command.json");
+  const path = join17(runDirFor(botName), "command.json");
   let stat;
   try {
-    stat = statSync3(path);
+    stat = statSync4(path);
   } catch {
     return;
   }
@@ -2517,7 +2782,7 @@ function takeCommandRequest(botName, ownerId) {
     if (!stat.isFile() || stat.size > COMMAND_FILE_MAX)
       why = "it is not a file of a command's size";
     else {
-      const raw = JSON.parse(readFileSync11(path, "utf8"));
+      const raw = JSON.parse(readFileSync12(path, "utf8"));
       const id = (v) => typeof v === "string" && DM_CHANNEL_RE.test(v);
       if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof raw.text !== "string")
         why = "it is not a command";
@@ -2685,15 +2950,15 @@ async function answerNotes(botName, state, data, rest, io) {
 
 // src/monitor-inputs.ts
 import { rmSync as rmSync12 } from "fs";
-import { join as join19 } from "path";
+import { join as join20 } from "path";
 
 // src/note-delivery.ts
 import { rmSync as rmSync11 } from "fs";
-import { join as join18 } from "path";
+import { join as join19 } from "path";
 
 // src/wake.ts
 import { existsSync as existsSync7, renameSync as renameSync5 } from "fs";
-import { join as join17 } from "path";
+import { join as join18 } from "path";
 var SPAWN_COOLDOWN_MS = 15000;
 function wakeFromPayload(data) {
   const earlier = data.referenced_message;
@@ -2863,7 +3128,7 @@ function lostNoteWake(botName, state, io, wake, report = true) {
   let kept = 0;
   const setAside = [];
   for (const { id } of wake.notes) {
-    const path = join17(notesDirFor(botName), `${id}.json`);
+    const path = join18(notesDirFor(botName), `${id}.json`);
     if (!existsSync7(path)) {
       state.noteAttempts.delete(id);
       continue;
@@ -2978,7 +3243,7 @@ function deleteDeliveredNotes(botName, state) {
     if (rearmNote(botName, state, id))
       continue;
     try {
-      rmSync11(join18(notesDirFor(botName), `${id}.json`), { force: true });
+      rmSync11(join19(notesDirFor(botName), `${id}.json`), { force: true });
     } catch (err) {
       log(`[${botName}] Could not delete note ${id}: ${err.message}`);
     }
@@ -2991,10 +3256,10 @@ function deleteDeliveredNotes(botName, state) {
 }
 async function deliverByTyping(botName, state, io, wake) {
   const runDir = runDirFor(botName);
-  const file = join18(runDir, "note.txt");
+  const file = join19(runDir, "note.txt");
   let result = "not-now";
   try {
-    rmSync11(join18(runDir, "note.taken"), { force: true });
+    rmSync11(join19(runDir, "note.taken"), { force: true });
     writePrivateFile(file, buildNotesWakeFile(wake));
     const id = io.listScreenIds()?.find((id2) => listsScreen([id2], botName));
     if (id)
@@ -3018,14 +3283,14 @@ async function deliverByTyping(botName, state, io, wake) {
 function settleTypedNote(botName, state, io, i) {
   const typed = state.typedNote;
   if (typed) {
-    const receipt = mtimeOf(join18(runDirFor(botName), "note.taken"));
+    const receipt = mtimeOf(join19(runDirFor(botName), "note.taken"));
     if (receipt !== undefined) {
       state.noteLaunch = typed.wake;
       state.noteReceiptAt = receipt;
       state.typedNote = undefined;
     } else if (i.sessionActive && i.now - typed.at >= NOTE_RECEIPT_MS) {
       state.typedNote = undefined;
-      rmSync11(join18(runDirFor(botName), "note.txt"), { force: true });
+      rmSync11(join19(runDirFor(botName), "note.txt"), { force: true });
       state.noteByKill ??= new Map;
       for (const { id } of typed.wake.notes)
         state.noteByKill.set(id, i.now);
@@ -3082,7 +3347,7 @@ function gatherTick(botName, state, sighting, claudeDir) {
       state.sessionId = pin.sessionId;
   }
   const during = (name) => {
-    const at = mtimeOf(join19(runDir, name));
+    const at = mtimeOf(join20(runDir, name));
     return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined;
   };
   let switchRequested = false;
@@ -3117,12 +3382,12 @@ function gatherTick(botName, state, sighting, claudeDir) {
   const readyAt = during("ready");
   if (state.status === "active" && state.readyAt === undefined && state.sessionStartedAt !== undefined && readyAt !== undefined) {
     state.readyAt = readyAt;
-    rmSync12(join19(runDir, REJECTED_PIN), { force: true });
+    rmSync12(join20(runDir, REJECTED_PIN), { force: true });
     log(`[${botName}] Session ready`);
   }
   const stoppedAt = during("stopped-at");
   const failedAt = during("failure.json");
-  const failure = failedAt === undefined ? undefined : readFailure(join19(runDir, "failure.json"), failedAt);
+  const failure = failedAt === undefined ? undefined : readFailure(join20(runDir, "failure.json"), failedAt);
   const turnEndedAt = during("turn-ended");
   const promptedAt = during("prompted");
   if (state.status === "active" && state.noteLaunch && state.noteReceiptAt === undefined && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
@@ -3193,13 +3458,13 @@ function gatherTick(botName, state, sighting, claudeDir) {
 
 // src/reclaim.ts
 import { existsSync as existsSync8, rmSync as rmSync13, renameSync as renameSync6 } from "fs";
-import { join as join20 } from "path";
+import { join as join21 } from "path";
 function restorePin(botName) {
   const runDir = runDirFor(botName);
-  if (!existsSync8(join20(runDir, REJECTED_PIN)))
+  if (!existsSync8(join21(runDir, REJECTED_PIN)))
     return;
   try {
-    renameSync6(join20(runDir, REJECTED_PIN), join20(runDir, "session.json"));
+    renameSync6(join21(runDir, REJECTED_PIN), join21(runDir, "session.json"));
     log(`[${botName}] The fresh session never became ready \u2014 keeping the earlier conversation pinned`);
   } catch (err) {
     log(`[${botName}] Could not restore the pin: ${err.message}`);
@@ -3207,10 +3472,11 @@ function restorePin(botName) {
 }
 async function reclaimBot(botName, state, io, notify, failure, ended = {}) {
   log(`[${botName}] Session ended \u2014 reclaiming gateway (idle mode)`);
+  trackUsage(botName, state, { force: true });
   discardWakeFile(botName);
   const lostNotes = state.noteLaunch ?? state.typedNote?.wake;
   const launchNotes = state.noteReceiptAt === undefined ? state.noteLaunch : undefined;
-  rmSync13(join20(runDirFor(botName), "note.txt"), { force: true });
+  rmSync13(join21(runDirFor(botName), "note.txt"), { force: true });
   const reportNotes = !state.endReported && !failure;
   if (notify === "wake_lost" && (launchNotes || state.pendingWake && isNotesWake(state.pendingWake)))
     notify = undefined;
@@ -3266,9 +3532,9 @@ async function respawnFresh(botName, state, io) {
     const runDir = runDirFor(botName);
     ensurePrivateDir(RUN_DIR);
     ensurePrivateDir(runDir);
-    const pinPath = join20(runDir, "session.json");
+    const pinPath = join21(runDir, "session.json");
     if (existsSync8(pinPath))
-      renameSync6(pinPath, join20(runDir, REJECTED_PIN));
+      renameSync6(pinPath, join21(runDir, REJECTED_PIN));
     writePrivateFile(pinPath, `{}
 `);
     startedAt = Date.now();
@@ -3313,6 +3579,8 @@ async function monitorTick(botName, state, io = monitorIO) {
     const hadWake = !!state.pendingWake;
     const sighting = await checkScreen(botName, state, io);
     const input = gatherTick(botName, state, sighting, io.claudeDir);
+    if (state.status === "active" && input.sessionActive)
+      trackUsage(botName, state);
     for (const drop of input.dropped ?? []) {
       const names = projectNames(parseProjects(state.config.projects).projects).join(", ");
       if (drop.why === "conversation") {
@@ -3380,8 +3648,8 @@ async function monitorTick(botName, state, io = monitorIO) {
         state.pendingCommand = undefined;
         answerCommand(botName, state, io, owed, renderMessage("setting_later", { label: state.config.label, changes: changesText(owed.saved) }));
       }
-      const failed = notify?.startsWith("failure_") ? input.failure : undefined;
-      const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed?.at;
+      const failed2 = notify?.startsWith("failure_") ? input.failure : undefined;
+      const alreadySent = !!notify && state.noticeSent?.key === notify && state.noticeSent.failureAt === failed2?.at;
       let screenIsGone = false;
       if (kill) {
         const ids = io.listScreenIds();
@@ -3391,11 +3659,11 @@ async function monitorTick(botName, state, io = monitorIO) {
             log(`[${botName}] Cannot list screen sessions \u2014 not ending ${botName} (${kill}) yet`);
           }
           if (notify && !alreadySent) {
-            state.noticeSent = { key: notify, failureAt: failed?.at };
+            state.noticeSent = { key: notify, failureAt: failed2?.at };
             state.endReported = true;
             state.expectReady = false;
             state.pendingWake = undefined;
-            notifyBot(botName, state, notify, io, { urgent: true, type: failed?.type });
+            notifyBot(botName, state, notify, io, { urgent: true, type: failed2?.type });
           }
           if (input.screen)
             state.tickCount = (state.tickCount ?? 1) - 1;
@@ -3410,8 +3678,8 @@ async function monitorTick(botName, state, io = monitorIO) {
       }
       if (notify && notify !== "not_ready")
         state.endReported = true;
-      if (failed)
-        state.failureHandledAt = failed.at;
+      if (failed2)
+        state.failureHandledAt = failed2.at;
       if (notify === "not_ready")
         state.notReadyNotified = true;
       if (kill) {
@@ -3430,11 +3698,11 @@ async function monitorTick(botName, state, io = monitorIO) {
         else
           killSession(botName);
         if (kill === "sleep")
-          rmSync14(join21(runDirFor(botName), "sleep"), { recursive: true, force: true });
+          rmSync14(join22(runDirFor(botName), "sleep"), { recursive: true, force: true });
       }
       if (notify && !alreadySent) {
-        const answersWake = !!failed && hadWake;
-        notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed?.type });
+        const answersWake = !!failed2 && hadWake;
+        notifyBot(botName, state, notify, io, { urgent: !!kill || answersWake, type: failed2?.type });
         if (answersWake)
           state.pendingWake = undefined;
       }
@@ -3603,11 +3871,11 @@ async function disconnectBot(botName, state) {
 }
 
 // src/registry.ts
-import { readFileSync as readFileSync13, watch, statSync as statSync4, chmodSync as chmodSync5, rmSync as rmSync15 } from "fs";
+import { readFileSync as readFileSync14, watch, statSync as statSync5, chmodSync as chmodSync5, rmSync as rmSync15 } from "fs";
 
 // src/channels.ts
-import { readFileSync as readFileSync12, mkdirSync as mkdirSync3, existsSync as existsSync9 } from "fs";
-import { join as join22 } from "path";
+import { readFileSync as readFileSync13, mkdirSync as mkdirSync3, existsSync as existsSync9 } from "fs";
+import { join as join23 } from "path";
 function updateAllowlist(allowFrom, owner, previousOwner) {
   if (!owner && !previousOwner)
     return null;
@@ -3619,7 +3887,7 @@ function updateAllowlist(allowFrom, owner, previousOwner) {
 }
 function allowOwner(botName, accessFile, owner, previousOwner) {
   try {
-    const access = JSON.parse(readFileSync12(accessFile, "utf8"));
+    const access = JSON.parse(readFileSync13(accessFile, "utf8"));
     const allowFrom = updateAllowlist(access.allowFrom, owner, previousOwner);
     if (!allowFrom)
       return;
@@ -3633,10 +3901,10 @@ function provisionChannels(registry, owner) {
   const entries = Object.entries(registry);
   if (!entries.length)
     return;
-  const record = join22(SENTINEL_DIR, ".owner");
+  const record = join23(SENTINEL_DIR, ".owner");
   let previousOwner = "";
   try {
-    previousOwner = readFileSync12(record, "utf8").trim();
+    previousOwner = readFileSync13(record, "utf8").trim();
   } catch {}
   for (const [name, config] of entries)
     provisionChannel(name, config, owner, previousOwner);
@@ -3646,12 +3914,12 @@ function provisionChannels(registry, owner) {
 `);
 }
 function provisionChannel(botName, config, owner, previousOwner) {
-  const channelDir = join22(CHANNELS_DIR, `discord-${botName}`);
+  const channelDir = join23(CHANNELS_DIR, `discord-${botName}`);
   mkdirSync3(channelDir, { recursive: true, mode: 448 });
-  const envFile = join22(channelDir, ".env");
+  const envFile = join23(channelDir, ".env");
   writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}
 `);
-  const accessFile = join22(channelDir, "access.json");
+  const accessFile = join23(channelDir, "access.json");
   if (existsSync9(accessFile)) {
     if (owner !== null)
       allowOwner(botName, accessFile, owner, previousOwner);
@@ -3663,8 +3931,8 @@ function provisionChannel(botName, config, owner, previousOwner) {
       pending: {}
     }, null, 2));
   }
-  mkdirSync3(join22(channelDir, "approved"), { recursive: true });
-  mkdirSync3(join22(channelDir, "inbox"), { recursive: true });
+  mkdirSync3(join23(channelDir, "approved"), { recursive: true });
+  mkdirSync3(join23(channelDir, "inbox"), { recursive: true });
   log(`[${botName}] Channel config provisioned at ${channelDir}`);
 }
 
@@ -3691,7 +3959,7 @@ function parseRegistry(text, defaults) {
 function loadBots() {
   let text;
   try {
-    text = readFileSync13(BOTS_FILE, "utf8");
+    text = readFileSync14(BOTS_FILE, "utf8");
   } catch {
     log("No bots.json found \u2014 empty registry");
     return { config: DEFAULT_POOL, bots: {} };
@@ -3778,7 +4046,7 @@ async function syncBots() {
   else if (!poolConfig.owner_id)
     log("owner_id is not set in bots.json \u2014 DMs are ignored until it is");
   try {
-    if (statSync4(BOTS_FILE).mode & 63)
+    if (statSync5(BOTS_FILE).mode & 63)
       chmodSync5(BOTS_FILE, 384);
   } catch {}
   provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id);
@@ -3801,18 +4069,18 @@ function watchRegistry() {
 
 // src/sync.ts
 import {
-  readFileSync as readFileSync14,
+  readFileSync as readFileSync15,
   writeFileSync as writeFileSync5,
   existsSync as existsSync10,
-  readdirSync as readdirSync5,
-  statSync as statSync5,
+  readdirSync as readdirSync6,
+  statSync as statSync6,
   copyFileSync as copyFileSync3,
   chmodSync as chmodSync6,
   rmSync as rmSync16,
   renameSync as renameSync7
 } from "fs";
 import { execFile } from "child_process";
-import { join as join23 } from "path";
+import { join as join24 } from "path";
 var PLUGIN_SYNC_INTERVAL_MS = 60000;
 var SYNC_RETRY_AFTER_MS = 60 * 60000;
 var INSTALL_TIMEOUT_MS = 120000;
@@ -3900,23 +4168,23 @@ function decideSync(sourceVersion, deployedVersion) {
 }
 function readVersion(path) {
   try {
-    const version = JSON.parse(readFileSync14(path, "utf8")).version;
+    const version = JSON.parse(readFileSync15(path, "utf8")).version;
     return typeof version === "string" ? version : null;
   } catch {
     return null;
   }
 }
-var pluginManifest = (root) => join23(root, ".claude-plugin", "plugin.json");
+var pluginManifest = (root) => join24(root, ".claude-plugin", "plugin.json");
 function findCachedPlugin(cacheDir) {
   let best = null;
   let names;
   try {
-    names = readdirSync5(cacheDir);
+    names = readdirSync6(cacheDir);
   } catch {
     return null;
   }
   for (const name of names) {
-    const path = join23(cacheDir, name);
+    const path = join24(cacheDir, name);
     const semver = parseSemver(readVersion(pluginManifest(path)));
     const mtimeMs = mtimeOf(path);
     if (!semver || mtimeMs === undefined)
@@ -3930,44 +4198,44 @@ function findCachedPlugin(cacheDir) {
 function findSyncSource(pluginsDir) {
   let installed = null;
   try {
-    installed = pickInstallPath(readFileSync14(join23(pluginsDir, "installed_plugins.json"), "utf8"));
+    installed = pickInstallPath(readFileSync15(join24(pluginsDir, "installed_plugins.json"), "utf8"));
   } catch {}
   if (installed && existsSync10(pluginManifest(installed)))
     return installed;
-  return findCachedPlugin(join23(pluginsDir, "cache", "discord-sentinel", "discord-sentinel"));
+  return findCachedPlugin(join24(pluginsDir, "cache", "discord-sentinel", "discord-sentinel"));
 }
 function runtimeFilesOf(sourceRoot) {
-  const manifest = join23(sourceRoot, "sentinel", "runtime-files.txt");
+  const manifest = join24(sourceRoot, "sentinel", "runtime-files.txt");
   if (existsSync10(manifest))
-    return parseRuntimeManifest(readFileSync14(manifest, "utf8"));
-  return DEFAULT_RUNTIME_FILES.filter((f) => existsSync10(join23(sourceRoot, f.src)));
+    return parseRuntimeManifest(readFileSync15(manifest, "utf8"));
+  return DEFAULT_RUNTIME_FILES.filter((f) => existsSync10(join24(sourceRoot, f.src)));
 }
 function differs(from, to) {
-  const wanted = readFileSync14(from);
+  const wanted = readFileSync15(from);
   try {
-    return !wanted.equals(readFileSync14(to));
+    return !wanted.equals(readFileSync15(to));
   } catch {
     return true;
   }
 }
 function reconcileRuntimeFiles(sourceRoot, destDir, files, opts = {}) {
   for (const f of files) {
-    if (!existsSync10(join23(sourceRoot, f.src)))
+    if (!existsSync10(join24(sourceRoot, f.src)))
       throw new Error(`${f.src} is missing from ${sourceRoot}`);
   }
   const copied = [];
   for (const f of files) {
     if (opts.skip?.includes(f.dst))
       continue;
-    const from = join23(sourceRoot, f.src);
-    const to = join23(destDir, f.dst);
+    const from = join24(sourceRoot, f.src);
+    const to = join24(destDir, f.dst);
     if (differs(from, to)) {
       const temp = `${to}.tmp-${process.pid}`;
       copyFileSync3(from, temp);
       chmodSync6(temp, f.mode);
       renameSync7(temp, to);
       copied.push(f.dst);
-    } else if ((statSync5(to).mode & 511) !== f.mode) {
+    } else if ((statSync6(to).mode & 511) !== f.mode) {
       chmodSync6(to, f.mode);
     }
   }
@@ -3976,7 +4244,7 @@ function reconcileRuntimeFiles(sourceRoot, destDir, files, opts = {}) {
 function removeObsoleteFiles(destDir) {
   for (const name of OBSOLETE_FILES) {
     try {
-      rmSync16(join23(destDir, name), { force: true });
+      rmSync16(join24(destDir, name), { force: true });
     } catch {}
   }
 }
@@ -3984,13 +4252,13 @@ function createSyncState() {
   return { busy: false, restarting: false, restarted: false, postponed: false, failedAt: new Map, loggedSkips: new Set };
 }
 async function installSourceDependencies(o, source, files, version, failure) {
-  const marker = join23(o.destDir, ".update-pending");
+  const marker = join24(o.destDir, ".update-pending");
   const resuming = existsSync10(marker);
   const deps = files.filter((f) => DEPENDENCY_FILES.includes(f.dst));
   const previous = deps.map((f) => {
-    const path = join23(o.destDir, f.dst);
+    const path = join24(o.destDir, f.dst);
     try {
-      return { path, content: readFileSync14(path) };
+      return { path, content: readFileSync15(path) };
     } catch {
       return { path, content: null };
     }
@@ -4051,8 +4319,8 @@ async function restartWhenQuiet(o) {
   o.restart();
 }
 async function syncOnce(o, source, version) {
-  const marker = join23(o.destDir, ".update-pending");
-  let action = decideSync(version, readVersion(join23(o.destDir, "package.json")));
+  const marker = join24(o.destDir, ".update-pending");
+  let action = decideSync(version, readVersion(join24(o.destDir, "package.json")));
   if (action === "reconcile" && existsSync10(marker))
     action = "update";
   const skip = (why) => {
@@ -4064,7 +4332,7 @@ async function syncOnce(o, source, version) {
     return skip(`plugin v${version} is older than the deployed version`);
   const files = runtimeFilesOf(source);
   const packaged = files.find((f) => f.dst === "package.json");
-  if (packaged && readVersion(join23(source, packaged.src)) !== version) {
+  if (packaged && readVersion(join24(source, packaged.src)) !== version) {
     return skip(`plugin v${version} has a package.json with another version`);
   }
   const restart = async () => {
@@ -4076,7 +4344,7 @@ async function syncOnce(o, source, version) {
     const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
     if (copied.length)
       log(`Auto-sync: restored ${copied.join(", ")} from plugin v${version}`);
-    const stale = files.some((f) => DEPENDENCY_FILES.includes(f.dst) && differs(join23(source, f.src), join23(o.destDir, f.dst)));
+    const stale = files.some((f) => DEPENDENCY_FILES.includes(f.dst) && differs(join24(source, f.src), join24(o.destDir, f.dst)));
     if (stale && await installSourceDependencies(o, source, files, version, "reconcile_failed")) {
       log(`Auto-sync: dependencies updated for v${version}. Restart due`);
       await restart();
@@ -4086,7 +4354,7 @@ async function syncOnce(o, source, version) {
   if (!packaged || !files.some((f) => f.dst === "sentinel.ts")) {
     throw new Error("the source does not deploy sentinel.ts and package.json");
   }
-  const missing = files.find((f) => !existsSync10(join23(source, f.src)));
+  const missing = files.find((f) => !existsSync10(join24(source, f.src)));
   if (missing)
     throw new Error(`${missing.src} is missing from ${source}`);
   log(`Plugin update detected: v${version}. Syncing from ${source}`);
@@ -4094,9 +4362,9 @@ async function syncOnce(o, source, version) {
   if (!giveUp)
     return;
   const daemon = files.find((f) => f.dst === "sentinel.ts");
-  const staged = join23(o.destDir, STAGED_DAEMON);
+  const staged = join24(o.destDir, STAGED_DAEMON);
   try {
-    copyFileSync3(join23(source, daemon.src), staged);
+    copyFileSync3(join24(source, daemon.src), staged);
     chmodSync6(staged, daemon.mode);
     await o.selfCheck(o.destDir, staged);
   } catch (err) {
@@ -4104,8 +4372,8 @@ async function syncOnce(o, source, version) {
     return giveUp(`the new daemon failed its self-check: ${err.message}`, true);
   }
   reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
-  renameSync7(staged, join23(o.destDir, "sentinel.ts"));
-  writePrivateFile(join23(o.destDir, ".synced-version"), `${version}
+  renameSync7(staged, join24(o.destDir, "sentinel.ts"));
+  writePrivateFile(join24(o.destDir, ".synced-version"), `${version}
 `);
   log(`Auto-sync: v${version} deployed. Restart due`);
   o.state.notice = renderMessage("sync_done", { version });
@@ -4159,7 +4427,7 @@ async function shutdown() {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 if (import.meta.main && process.argv.includes("--selfcheck")) {
-  console.log(readVersion(join24(import.meta.dir, "package.json")) ?? readVersion(join24(import.meta.dir, "..", "package.json")) ?? "unknown");
+  console.log(readVersion(join25(import.meta.dir, "package.json")) ?? readVersion(join25(import.meta.dir, "..", "package.json")) ?? "unknown");
   process.exit(0);
 }
 if (import.meta.main) {
@@ -4174,9 +4442,9 @@ if (import.meta.main) {
   if (process.env.CLAUDECODE) {
     log("Started from inside a Claude Code session; its session markers are removed from the sessions this daemon starts");
   }
-  const version = readVersion(join24(SENTINEL_DIR, "package.json")) ?? "unknown";
+  const version = readVersion(join25(SENTINEL_DIR, "package.json")) ?? "unknown";
   const startedAt = Date.now();
-  const statusFile = join24(SENTINEL_DIR, "status.json");
+  const statusFile = join25(SENTINEL_DIR, "status.json");
   setPublishStatus(createStatusPublisher(statusFile, (now) => buildStatus({
     version,
     pid: process.pid,
@@ -4222,6 +4490,7 @@ export {
   wakingBot,
   wakeFromPayload,
   validPlugins,
+  usageAnswerFor,
   usableBots,
   updateAllowlist,
   typedRequest,
@@ -4229,6 +4498,7 @@ export {
   typeCommand,
   transcriptFacts,
   transcriptActivityAt,
+  trackUsage,
   switchProject,
   stuffChunks,
   startLockMonitor,
@@ -4252,6 +4522,7 @@ export {
   redactSecrets,
   reconcileRuntimeFiles,
   readWhenComplete,
+  readUsageLedger,
   readSessionPin,
   readNotes,
   readInstalledPluginIds,
@@ -4288,6 +4559,7 @@ export {
   goalReport,
   goalFacts,
   gatherTick,
+  formatTokens,
   forgetDmChannels,
   dialogOpen,
   decideTick,

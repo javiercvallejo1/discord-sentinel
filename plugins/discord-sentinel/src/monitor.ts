@@ -36,6 +36,7 @@ import { settleTyped, typeDue, compacting } from './typed-command.ts'
 import { type BotConfig, type BotState, bots, poolConfig, resetSessionState } from './state.ts'
 import { publishStatus } from './status-file.ts'
 import { NOTE_TYPE_BLOCKED_MS, decideTick } from './tick.ts'
+import { trackUsage } from './usage.ts'
 import { noteWakeNow, wakeForNotes } from './wake.ts'
 
 // ── Lock monitoring ────────────────────────────────────────────────────────────
@@ -82,6 +83,7 @@ export async function monitorTick(botName: string, state: BotState, io: MonitorI
     // The one step that waits comes first, so that what follows is read after it.
     const sighting = await checkScreen(botName, state, io)
     const input = gatherTick(botName, state, sighting, io.claudeDir)
+    if (state.status === 'active' && input.sessionActive) trackUsage(botName, state)
     for (const drop of input.dropped ?? []) {
       const names = projectNames(parseProjects(state.config.projects).projects).join(', ')
       if (drop.why === 'conversation') {

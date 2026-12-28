@@ -4,7 +4,7 @@
 
 // src/sentinel.ts
 import { chmodSync as chmodSync7, rmSync as rmSync17 } from "fs";
-import { join as join24 } from "path";
+import { join as join25 } from "path";
 
 // src/log.ts
 import { writeFileSync as writeFileSync2, mkdirSync as mkdirSync2, unlinkSync, readdirSync, chmodSync as chmodSync2 } from "fs";
@@ -182,6 +182,7 @@ function pruneOldLogs() {
 // src/discord-api.ts
 var DISCORD_API = "https://discord.com/api/v10";
 var DISCORD_TIMEOUT_MS = 1e4;
+var NO_MENTIONS = { parse: [] };
 async function openDmChannel(token, ownerId) {
   const res = await fetch(`${DISCORD_API}/users/@me/channels`, {
     method: "POST",
@@ -197,7 +198,7 @@ async function sendReply(token, to, content) {
     const res = await fetch(`${DISCORD_API}/channels/${to.chatId}/messages`, {
       method: "POST",
       headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
+      body: JSON.stringify({ content, allowed_mentions: NO_MENTIONS, message_reference: { message_id: to.messageId, fail_if_not_exists: false } }),
       signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
     });
     if (!res.ok)
@@ -223,7 +224,7 @@ async function notifyOwner(message, viaBot, replyTo) {
     await fetch(`${DISCORD_API}/channels/${channel}/messages`, {
       method: "POST",
       headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ content: message }),
+      body: JSON.stringify({ content: message, allowed_mentions: NO_MENTIONS }),
       signal: AbortSignal.timeout(DISCORD_TIMEOUT_MS)
     });
   } catch (err) {
@@ -973,17 +974,24 @@ It is due again {when}.`,
   command_busy: "**{label}** is still waiting for your {command} to take effect. Send that again after it.",
   command_unconfirmed: "\u26A0\uFE0F **{label}**: {command} was typed 10 minutes ago, but nothing shows that it took effect.",
   command_not_typed: "\u26A0\uFE0F **{label}**: {command} could not be typed into its session for 10 minutes. It was not done.",
+  sessions_header: "**Your open sessions** that wait for you, then those at work:",
+  sessions_footer: "Send **/take <number>** to carry on with one of them here.",
+  sessions_none: "No session of yours is open on this computer.",
+  sessions_unavailable: "\u26A0\uFE0F I could not list your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.",
   command_lost: "\u26A0\uFE0F **{label}**: the session ended before {command} took effect. It was not done."
 };
 function renderMessage(key, vars) {
   return (MESSAGES[key] ?? key).replace(/\{(\w+)\}/g, (placeholder, name) => vars[name] ?? placeholder);
 }
 function agoText(ms) {
+  return `${spanText(ms)} ago`;
+}
+function spanText(ms) {
   const minutes = Math.floor(ms / 60000);
   if (minutes < 1)
-    return "less than a minute ago";
+    return "less than a minute";
   const [count, unit] = minutes < 60 ? [minutes, "minute"] : minutes < 24 * 60 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / (24 * 60)), "day"];
-  return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }
 
 // src/notify.ts
@@ -1381,7 +1389,7 @@ async function spawnSession(botName, config, wake, options = {}) {
 
 // src/monitor.ts
 import { rmSync as rmSync14 } from "fs";
-import { join as join21 } from "path";
+import { join as join22 } from "path";
 
 // src/claude/prompts.ts
 import { readFileSync as readFileSync5, unlinkSync as unlinkSync4 } from "fs";
@@ -1619,8 +1627,8 @@ async function typeCommand(screenId, line, io = screenTypeIO) {
 }
 
 // src/commands.ts
-import { readFileSync as readFileSync11, statSync as statSync3, rmSync as rmSync10 } from "fs";
-import { join as join16 } from "path";
+import { readFileSync as readFileSync11, statSync as statSync4, rmSync as rmSync10 } from "fs";
+import { join as join17 } from "path";
 
 // src/bot-settings.ts
 import { readFileSync as readFileSync7, realpathSync as realpathSync2 } from "fs";
@@ -1668,6 +1676,12 @@ function saveBotSetting(botName, key, value, botsFile = BOTS_FILE) {
     return refuse(err.code ?? "the file could not be written");
   }
 }
+
+// src/claude/open-sessions.ts
+import { execFile } from "child_process";
+import { closeSync as closeSync3, fstatSync as fstatSync3, openSync as openSync3, readdirSync as readdirSync4, readSync as readSync2, realpathSync as realpathSync3, statSync as statSync3 } from "fs";
+import { tmpdir } from "os";
+import { isAbsolute as isAbsolute2, join as join13 } from "path";
 
 // src/claude/transcript.ts
 import { readFileSync as readFileSync8, openSync as openSync2, closeSync as closeSync2, fstatSync as fstatSync2, readSync } from "fs";
@@ -1955,13 +1969,256 @@ function readFailure(path, at) {
   }
 }
 
+// src/claude/open-sessions.ts
+var LIST_MAX = 15;
+var LIST_CHARS = 1900;
+var LAST_WORDS_CHARS = 120;
+var LIST_KEPT_MS = 60 * 60000;
+var LAST_WORDS_KEPT = 20000;
+var AGENTS_TIMEOUT_MS = 1e4;
+var AGENTS_MAX_BYTES = 8 * 1024 * 1024;
+var runClaudeAgents = () => new Promise((resolve4, reject) => {
+  const env = { ...process.env };
+  for (const name of ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"])
+    delete env[name];
+  execFile(resolveClaudeBin(), ["agents", "--json"], { timeout: AGENTS_TIMEOUT_MS, maxBuffer: AGENTS_MAX_BYTES, env }, (err, stdout) => err ? reject(err) : resolve4(stdout));
+});
+function lockedPids() {
+  const pids = new Set;
+  try {
+    for (const name of readdirSync4(LOCKS_DIR)) {
+      const pid = name.endsWith(".lock") ? readPid(join13(LOCKS_DIR, name)) : null;
+      if (pid !== null)
+        pids.add(pid);
+    }
+  } catch {}
+  return pids;
+}
+var defaultSessionsDeps = () => ({
+  runAgents: runClaudeAgents,
+  botPids: lockedPids,
+  tmpDirs: ["/tmp", "/private/tmp", "/var/folders", tmpdir()],
+  now: Date.now
+});
+var textOf = (record) => {
+  const blocks = record?.message?.content;
+  if (!Array.isArray(blocks))
+    return;
+  const parts = blocks.filter((b) => b?.type === "text" && typeof b.text === "string" && b.text.trim()).map((b) => b.text.trim());
+  return parts.length ? parts.join(`
+`) : undefined;
+};
+function questionOf(record) {
+  const blocks = record?.message?.content;
+  if (!Array.isArray(blocks))
+    return;
+  const lines = [];
+  for (const block of blocks) {
+    if (block?.type !== "tool_use" || block.name !== "AskUserQuestion" || !Array.isArray(block.input?.questions))
+      continue;
+    for (const q of block.input.questions) {
+      if (typeof q?.question !== "string")
+        continue;
+      lines.push(q.question);
+      const options = Array.isArray(q.options) ? q.options : [];
+      options.forEach((o, i) => {
+        if (typeof o?.label !== "string")
+          return;
+        lines.push(`${i + 1}. ${o.label}${typeof o.description === "string" && o.description ? `: ${o.description}` : ""}`);
+      });
+    }
+  }
+  return lines.length ? lines.join(`
+`) : undefined;
+}
+var tailOf = (lines) => {
+  const tail = {};
+  let answered = false;
+  for (let i = lines.length - 1;i >= 0; i--) {
+    let record;
+    try {
+      record = JSON.parse(lines[i]);
+    } catch {
+      continue;
+    }
+    if (record?.type === "permission-mode" && tail.permissionMode === undefined && typeof record.permissionMode === "string") {
+      tail.permissionMode = record.permissionMode;
+      continue;
+    }
+    const at = typeof record?.timestamp === "string" ? Date.parse(record.timestamp) : NaN;
+    if (record?.type === "user" && record.isMeta !== true && !Number.isNaN(at)) {
+      tail.lastTurnAt ??= at;
+      answered = true;
+    } else if (record?.type === "assistant" && record.isSidechain !== true) {
+      if (!Number.isNaN(at))
+        tail.lastTurnAt ??= at;
+      const words = textOf(record);
+      if (words && tail.lastWords === undefined)
+        tail.lastWords = Array.from(words).slice(-LAST_WORDS_KEPT).join("");
+      if (!answered && tail.question === undefined)
+        tail.question = questionOf(record);
+    }
+  }
+  return tail;
+};
+function readTranscriptTail(path) {
+  let tail = {};
+  try {
+    const fd = openSync3(path, "r");
+    try {
+      const { size } = fstatSync3(fd);
+      for (const window of TRANSCRIPT_TAIL_WINDOWS) {
+        const start = Math.max(0, size - window);
+        const buffer = Buffer.alloc(size - start);
+        const read = readSync2(fd, buffer, 0, buffer.length, start);
+        const lines = buffer.toString("utf8", 0, read).split(`
+`);
+        if (start > 0)
+          lines.shift();
+        tail = tailOf(lines);
+        if (start === 0 || tail.lastTurnAt !== undefined && tail.lastWords !== undefined && tail.permissionMode !== undefined)
+          break;
+      }
+    } finally {
+      closeSync3(fd);
+    }
+  } catch {
+    return {};
+  }
+  return tail;
+}
+var realPath2 = (path) => {
+  try {
+    return realpathSync3(path);
+  } catch {
+    return path;
+  }
+};
+var isDir = (path) => {
+  try {
+    return statSync3(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+var under = (path, dir) => path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+async function listOpenSessions(deps = defaultSessionsDeps()) {
+  let entries;
+  try {
+    entries = JSON.parse(await deps.runAgents());
+  } catch {
+    return { ok: false, reason: "unusable" };
+  }
+  if (!Array.isArray(entries))
+    return { ok: false, reason: "unusable" };
+  const bots2 = deps.botPids();
+  const temporary = deps.tmpDirs.flatMap((dir) => [dir, realPath2(dir)]);
+  const sessions = [];
+  for (const e of entries) {
+    if (!e || typeof e !== "object" || e.kind !== "interactive")
+      continue;
+    const { pid, cwd, sessionId, name } = e;
+    if (typeof sessionId !== "string" || !UUID_RE.test(sessionId))
+      continue;
+    if (e.status !== "busy" && e.status !== "idle" && e.status !== "waiting")
+      continue;
+    if (typeof cwd !== "string" || !isAbsolute2(cwd) || !isDir(cwd))
+      continue;
+    if (typeof pid !== "number" || bots2.has(pid))
+      continue;
+    const label = typeof name === "string" ? name : "";
+    if (label.startsWith("bot-"))
+      continue;
+    const real = realPath2(cwd);
+    if (temporary.some((dir) => under(cwd, dir) || under(real, dir)))
+      continue;
+    const transcriptPath = join13(projectSessionsDir(cwd, deps.claudeDir), `${sessionId}.jsonl`);
+    let mtime;
+    try {
+      const info = statSync3(transcriptPath);
+      if (!info.isFile())
+        continue;
+      mtime = info.mtimeMs;
+    } catch {
+      continue;
+    }
+    const tail = readTranscriptTail(transcriptPath);
+    sessions.push({
+      pid,
+      name: label,
+      cwd,
+      sessionId,
+      state: e.status,
+      transcriptPath,
+      ...typeof e.waitingFor === "string" && e.waitingFor ? { waitingFor: e.waitingFor } : {},
+      lastTurnAt: tail.lastTurnAt ?? mtime,
+      lastWords: tail.lastWords ?? ""
+    });
+  }
+  const rank = (s) => s.state === "busy" ? 1 : 0;
+  sessions.sort((a, b) => rank(a) - rank(b) || b.lastTurnAt - a.lastTurnAt);
+  return { ok: true, sessions: sessions.slice(0, LIST_MAX) };
+}
+var warned = false;
+var lists = new Map;
+function sessionNumbers(botName, now = Date.now()) {
+  const list = lists.get(botName);
+  return list && now - list.at <= LIST_KEPT_MS ? list.ids : undefined;
+}
+function rememberSessionList(botName, ids, now = Date.now()) {
+  lists.set(botName, { at: now, ids });
+}
+var oneLine = (text) => text.replace(/\s+/g, " ").trim();
+var cut = (text, max) => {
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max).join("")}\u2026` : text;
+};
+var lastParts = (cwd) => cwd.split("/").filter(Boolean).slice(-2).join("/");
+var stateText = (s, now) => {
+  const word = s.state === "busy" ? "working" : s.state === "waiting" ? `waiting${s.waitingFor ? ` (${oneLine(s.waitingFor)})` : ""}` : "idle";
+  return `${word} ${spanText(now - s.lastTurnAt)}`;
+};
+function sessionLine(number, s, now) {
+  const words = oneLine(s.lastWords);
+  const parts = [`${number}. **${cut(oneLine(s.name) || "unnamed", 40)}**`, `\`${cut(oneLine(lastParts(s.cwd)), 40)}\``, stateText(s, now)];
+  if (words)
+    parts.push(`"${cut(words, LAST_WORDS_CHARS)}"`);
+  return parts.join(" \xB7 ");
+}
+async function sessionsAnswer(botName, deps = defaultSessionsDeps()) {
+  const listing = await listOpenSessions(deps);
+  if (!listing.ok) {
+    if (!warned)
+      log("claude agents gave nothing usable \u2014 /sessions cannot list sessions (needs a newer Claude Code)");
+    warned = true;
+    return renderMessage("sessions_unavailable", {});
+  }
+  const now = deps.now();
+  const header = renderMessage("sessions_header", {});
+  const footer = renderMessage("sessions_footer", {});
+  const lines = [];
+  let used = header.length + footer.length + 2;
+  for (const [i, s] of listing.sessions.entries()) {
+    const line = sessionLine(i + 1, s, now);
+    if (used + line.length + 1 > LIST_CHARS)
+      break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  rememberSessionList(botName, listing.sessions.slice(0, lines.length).map((s) => s.sessionId), now);
+  if (!lines.length)
+    return renderMessage("sessions_none", {});
+  return [header, ...lines, footer].join(`
+`);
+}
+
 // src/dm-channel.ts
 import { readFileSync as readFileSync9, rmSync as rmSync7 } from "fs";
-import { join as join13 } from "path";
+import { join as join14 } from "path";
 var DM_CHANNEL_RE = /^\d{17,20}$/;
 var DM_LOOKUP_RETRY_MS = 60000;
 var DM_LOOKUP_LOG_MS = 10 * 60000;
-var dmChannelFile = (botName) => join13(runDirFor(botName), "dm-channel");
+var dmChannelFile = (botName) => join14(runDirFor(botName), "dm-channel");
 function rememberDmChannel(botName, state, id, owner) {
   state.dmChannel = { id, owner };
   try {
@@ -1992,7 +2249,7 @@ function forgetDmChannels(botNames, owner) {
     return;
   let previous = "";
   try {
-    previous = readFileSync9(join13(SENTINEL_DIR, ".owner"), "utf8").trim();
+    previous = readFileSync9(join14(SENTINEL_DIR, ".owner"), "utf8").trim();
   } catch {}
   if (previous === owner)
     return;
@@ -2024,8 +2281,8 @@ function lookUpDmChannel(botName, state, io, owner) {
 }
 
 // src/notes.ts
-import { readFileSync as readFileSync10, writeFileSync as writeFileSync4, unlinkSync as unlinkSync5, readdirSync as readdirSync4, lstatSync as lstatSync3, rmSync as rmSync8, renameSync as renameSync4 } from "fs";
-import { join as join14 } from "path";
+import { readFileSync as readFileSync10, writeFileSync as writeFileSync4, unlinkSync as unlinkSync5, readdirSync as readdirSync5, lstatSync as lstatSync3, rmSync as rmSync8, renameSync as renameSync4 } from "fs";
+import { join as join15 } from "path";
 var NOTE_EVERY_RE = /^(day|weekday) ([01][0-9]|2[0-3]):([0-5][0-9])$/;
 function nextRepeat(every, now) {
   const [, which, hour, minute] = every.match(NOTE_EVERY_RE);
@@ -2048,7 +2305,7 @@ var NOTE_ORIGIN_RE = /^[A-Za-z0-9._ -]{0,40}$/;
 var NOTE_TEXT_MAX = 2000;
 var NOTE_FILE_MAX = 64 * 1024;
 var NOTE_PREVIEW = 80;
-var notesDirFor = (botName, sentinelDir = SENTINEL_DIR) => join14(runDirFor(botName, sentinelDir), "notes");
+var notesDirFor = (botName, sentinelDir = SENTINEL_DIR) => join15(runDirFor(botName, sentinelDir), "notes");
 function cleanNoteText(text) {
   return text.replace(/\r\n|[\r\u2028\u2029]/g, `
 `).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim();
@@ -2098,7 +2355,7 @@ function readNotes(botName, sentinelDir = SENTINEL_DIR) {
   const bad = [];
   let names;
   try {
-    names = readdirSync4(dir);
+    names = readdirSync5(dir);
   } catch {
     return { notes, bad };
   }
@@ -2106,7 +2363,7 @@ function readNotes(botName, sentinelDir = SENTINEL_DIR) {
     if (name.startsWith(".") || NOTE_SET_ASIDE_RE.test(name))
       continue;
     const id = name.match(NOTE_FILE_RE)?.[1];
-    const read = id ? readNoteFile(join14(dir, name), id) : "not a note file name";
+    const read = id ? readNoteFile(join15(dir, name), id) : "not a note file name";
     if (typeof read === "string")
       bad.push({ name, why: read });
     else
@@ -2156,7 +2413,7 @@ function clearNotes(botName) {
   let removed = 0;
   for (const { id } of readNotes(botName).notes) {
     try {
-      unlinkSync5(join14(notesDirFor(botName), `${id}.json`));
+      unlinkSync5(join15(notesDirFor(botName), `${id}.json`));
       removed++;
     } catch (err) {
       log(`[${botName}] Could not remove note ${id}: ${err.message}`);
@@ -2202,14 +2459,14 @@ function noteGate(starts, now, retryAt = 0) {
 }
 function rearmNote(botName, state, id) {
   const dir = notesDirFor(botName);
-  const path = join14(dir, `${id}.json`);
+  const path = join15(dir, `${id}.json`);
   const note = readNoteFile(path, id);
   if (typeof note === "string" || !note.every)
     return;
   const due = nextRepeat(note.every, Date.now());
   state.noteAttempts?.delete(id);
   state.noteByKill?.delete(id);
-  const temp = join14(dir, `.tmp-${id}`);
+  const temp = join15(dir, `.tmp-${id}`);
   try {
     writeFileSync4(temp, `${JSON.stringify({ ...JSON.parse(readFileSync10(path, "utf8")), due })}
 `, { mode: 384 });
@@ -2289,7 +2546,7 @@ function setRemoveStatus(value) {
 
 // src/typed-command.ts
 import { existsSync as existsSync6, rmSync as rmSync9 } from "fs";
-import { join as join15 } from "path";
+import { join as join16 } from "path";
 var COMMAND_TIMEOUT_MS = 10 * 60000;
 var COMMAND_RETRY_MS = 15000;
 var CLEAR_WORDS = /^(clear|stop|off|reset|none|cancel)$/i;
@@ -2312,14 +2569,14 @@ function goalOf(botName) {
   const pin = readSessionPin(runDirFor(botName));
   return pin ? goalFacts(pin.transcriptPath) : undefined;
 }
-var cut = (text, max = REASON_MAX) => [...text].length > max ? `${[...text].slice(0, max).join("")}\u2026` : text;
+var cut2 = (text, max = REASON_MAX) => [...text].length > max ? `${[...text].slice(0, max).join("")}\u2026` : text;
 var PAUSED = "paused; any message to the bot carries it on";
 var ASLEEP = "asleep; the goal carries on at the next message";
 function goalStatusLine(botName) {
   const goal = goalOf(botName);
   if (goal?.state !== "active")
     return;
-  return `Goal: ${cut(goal.condition ?? "(no text)", 100)}${goal.paused ? ` (${PAUSED})` : ""}`;
+  return `Goal: ${cut2(goal.condition ?? "(no text)", 100)}${goal.paused ? ` (${PAUSED})` : ""}`;
 }
 function goalReport(botName, label, asleep) {
   const goal = goalOf(botName);
@@ -2329,7 +2586,7 @@ function goalReport(botName, label, asleep) {
   return [
     `**${label}** has a goal: ${goal.condition ?? "(no text)"}`,
     `State: ${goal.state === "met" ? `met${turns}` : asleep ? ASLEEP : goal.paused ? PAUSED : "active"}`,
-    ...goal.reason ? [`Last check: ${cut(goal.reason)}`] : []
+    ...goal.reason ? [`Last check: ${cut2(goal.reason)}`] : []
   ].join(`
 `);
 }
@@ -2341,7 +2598,7 @@ function asleepAnswer(botName, label, request) {
 function tell(botName, state, io, to, key, vars = {}) {
   io.notify(renderMessage(key, { label: state.config.label, ...vars }), state.config, { chatId: to.chatId, messageId: to.messageId }).catch((err) => log(`[${botName}] Notification failed: ${err.message}`));
 }
-var goalFile = (botName) => join15(runDirFor(botName), "goal.json");
+var goalFile = (botName) => join16(runDirFor(botName), "goal.json");
 var forgetGoalFile = (botName) => {
   try {
     rmSync9(goalFile(botName), { force: true });
@@ -2505,10 +2762,10 @@ var SETTINGS_WAIT_MS = 10 * 60000;
 var settingText = (key, value) => `${key} ${value ? `\`${value}\`` : "Claude Code's default"}`;
 var changesText = (saved) => Object.entries(saved).map(([key, value]) => settingText(key, value)).join(", ");
 function takeCommandRequest(botName, ownerId) {
-  const path = join16(runDirFor(botName), "command.json");
+  const path = join17(runDirFor(botName), "command.json");
   let stat;
   try {
-    stat = statSync3(path);
+    stat = statSync4(path);
   } catch {
     return;
   }
@@ -2544,7 +2801,9 @@ function runOwnerCommand(botName, state, name, rest) {
     return { later: usageAnswer() };
   if (name === "update")
     return { later: updateAnswer() };
-  if (name === "sessions" || name === "take" || name === "back")
+  if (name === "sessions")
+    return { later: sessionsAnswer(botName) };
+  if (name === "take" || name === "back")
     return { answer: "Not available yet." };
   const { label } = state.config;
   if (name === "compact" || name === "goal") {
@@ -2685,15 +2944,15 @@ async function answerNotes(botName, state, data, rest, io) {
 
 // src/monitor-inputs.ts
 import { rmSync as rmSync12 } from "fs";
-import { join as join19 } from "path";
+import { join as join20 } from "path";
 
 // src/note-delivery.ts
 import { rmSync as rmSync11 } from "fs";
-import { join as join18 } from "path";
+import { join as join19 } from "path";
 
 // src/wake.ts
 import { existsSync as existsSync7, renameSync as renameSync5 } from "fs";
-import { join as join17 } from "path";
+import { join as join18 } from "path";
 var SPAWN_COOLDOWN_MS = 15000;
 function wakeFromPayload(data) {
   const earlier = data.referenced_message;
@@ -2863,7 +3122,7 @@ function lostNoteWake(botName, state, io, wake, report = true) {
   let kept = 0;
   const setAside = [];
   for (const { id } of wake.notes) {
-    const path = join17(notesDirFor(botName), `${id}.json`);
+    const path = join18(notesDirFor(botName), `${id}.json`);
     if (!existsSync7(path)) {
       state.noteAttempts.delete(id);
       continue;
@@ -2978,7 +3237,7 @@ function deleteDeliveredNotes(botName, state) {
     if (rearmNote(botName, state, id))
       continue;
     try {
-      rmSync11(join18(notesDirFor(botName), `${id}.json`), { force: true });
+      rmSync11(join19(notesDirFor(botName), `${id}.json`), { force: true });
     } catch (err) {
       log(`[${botName}] Could not delete note ${id}: ${err.message}`);
     }
@@ -2991,10 +3250,10 @@ function deleteDeliveredNotes(botName, state) {
 }
 async function deliverByTyping(botName, state, io, wake) {
   const runDir = runDirFor(botName);
-  const file = join18(runDir, "note.txt");
+  const file = join19(runDir, "note.txt");
   let result = "not-now";
   try {
-    rmSync11(join18(runDir, "note.taken"), { force: true });
+    rmSync11(join19(runDir, "note.taken"), { force: true });
     writePrivateFile(file, buildNotesWakeFile(wake));
     const id = io.listScreenIds()?.find((id2) => listsScreen([id2], botName));
     if (id)
@@ -3018,14 +3277,14 @@ async function deliverByTyping(botName, state, io, wake) {
 function settleTypedNote(botName, state, io, i) {
   const typed = state.typedNote;
   if (typed) {
-    const receipt = mtimeOf(join18(runDirFor(botName), "note.taken"));
+    const receipt = mtimeOf(join19(runDirFor(botName), "note.taken"));
     if (receipt !== undefined) {
       state.noteLaunch = typed.wake;
       state.noteReceiptAt = receipt;
       state.typedNote = undefined;
     } else if (i.sessionActive && i.now - typed.at >= NOTE_RECEIPT_MS) {
       state.typedNote = undefined;
-      rmSync11(join18(runDirFor(botName), "note.txt"), { force: true });
+      rmSync11(join19(runDirFor(botName), "note.txt"), { force: true });
       state.noteByKill ??= new Map;
       for (const { id } of typed.wake.notes)
         state.noteByKill.set(id, i.now);
@@ -3082,7 +3341,7 @@ function gatherTick(botName, state, sighting, claudeDir) {
       state.sessionId = pin.sessionId;
   }
   const during = (name) => {
-    const at = mtimeOf(join19(runDir, name));
+    const at = mtimeOf(join20(runDir, name));
     return at !== undefined && at >= (state.sessionStartedAt ?? 0) ? at : undefined;
   };
   let switchRequested = false;
@@ -3117,12 +3376,12 @@ function gatherTick(botName, state, sighting, claudeDir) {
   const readyAt = during("ready");
   if (state.status === "active" && state.readyAt === undefined && state.sessionStartedAt !== undefined && readyAt !== undefined) {
     state.readyAt = readyAt;
-    rmSync12(join19(runDir, REJECTED_PIN), { force: true });
+    rmSync12(join20(runDir, REJECTED_PIN), { force: true });
     log(`[${botName}] Session ready`);
   }
   const stoppedAt = during("stopped-at");
   const failedAt = during("failure.json");
-  const failure = failedAt === undefined ? undefined : readFailure(join19(runDir, "failure.json"), failedAt);
+  const failure = failedAt === undefined ? undefined : readFailure(join20(runDir, "failure.json"), failedAt);
   const turnEndedAt = during("turn-ended");
   const promptedAt = during("prompted");
   if (state.status === "active" && state.noteLaunch && state.noteReceiptAt === undefined && turnEndedAt !== undefined && !lastTurnFailed({ failure, turnEndedAt })) {
@@ -3193,13 +3452,13 @@ function gatherTick(botName, state, sighting, claudeDir) {
 
 // src/reclaim.ts
 import { existsSync as existsSync8, rmSync as rmSync13, renameSync as renameSync6 } from "fs";
-import { join as join20 } from "path";
+import { join as join21 } from "path";
 function restorePin(botName) {
   const runDir = runDirFor(botName);
-  if (!existsSync8(join20(runDir, REJECTED_PIN)))
+  if (!existsSync8(join21(runDir, REJECTED_PIN)))
     return;
   try {
-    renameSync6(join20(runDir, REJECTED_PIN), join20(runDir, "session.json"));
+    renameSync6(join21(runDir, REJECTED_PIN), join21(runDir, "session.json"));
     log(`[${botName}] The fresh session never became ready \u2014 keeping the earlier conversation pinned`);
   } catch (err) {
     log(`[${botName}] Could not restore the pin: ${err.message}`);
@@ -3210,7 +3469,7 @@ async function reclaimBot(botName, state, io, notify, failure, ended = {}) {
   discardWakeFile(botName);
   const lostNotes = state.noteLaunch ?? state.typedNote?.wake;
   const launchNotes = state.noteReceiptAt === undefined ? state.noteLaunch : undefined;
-  rmSync13(join20(runDirFor(botName), "note.txt"), { force: true });
+  rmSync13(join21(runDirFor(botName), "note.txt"), { force: true });
   const reportNotes = !state.endReported && !failure;
   if (notify === "wake_lost" && (launchNotes || state.pendingWake && isNotesWake(state.pendingWake)))
     notify = undefined;
@@ -3266,9 +3525,9 @@ async function respawnFresh(botName, state, io) {
     const runDir = runDirFor(botName);
     ensurePrivateDir(RUN_DIR);
     ensurePrivateDir(runDir);
-    const pinPath = join20(runDir, "session.json");
+    const pinPath = join21(runDir, "session.json");
     if (existsSync8(pinPath))
-      renameSync6(pinPath, join20(runDir, REJECTED_PIN));
+      renameSync6(pinPath, join21(runDir, REJECTED_PIN));
     writePrivateFile(pinPath, `{}
 `);
     startedAt = Date.now();
@@ -3430,7 +3689,7 @@ async function monitorTick(botName, state, io = monitorIO) {
         else
           killSession(botName);
         if (kill === "sleep")
-          rmSync14(join21(runDirFor(botName), "sleep"), { recursive: true, force: true });
+          rmSync14(join22(runDirFor(botName), "sleep"), { recursive: true, force: true });
       }
       if (notify && !alreadySent) {
         const answersWake = !!failed && hadWake;
@@ -3512,7 +3771,7 @@ function createClient(botName, config) {
         if (!channel || !("messages" in channel))
           throw new Error("the channel has no messages");
         const msg = await channel.messages.fetch(data2.id);
-        await msg.reply(text);
+        await msg.reply({ content: text, allowedMentions: { parse: [] } });
       },
       disconnect: disconnectBot,
       spawn: spawnSession
@@ -3603,11 +3862,11 @@ async function disconnectBot(botName, state) {
 }
 
 // src/registry.ts
-import { readFileSync as readFileSync13, watch, statSync as statSync4, chmodSync as chmodSync5, rmSync as rmSync15 } from "fs";
+import { readFileSync as readFileSync13, watch, statSync as statSync5, chmodSync as chmodSync5, rmSync as rmSync15 } from "fs";
 
 // src/channels.ts
 import { readFileSync as readFileSync12, mkdirSync as mkdirSync3, existsSync as existsSync9 } from "fs";
-import { join as join22 } from "path";
+import { join as join23 } from "path";
 function updateAllowlist(allowFrom, owner, previousOwner) {
   if (!owner && !previousOwner)
     return null;
@@ -3633,7 +3892,7 @@ function provisionChannels(registry, owner) {
   const entries = Object.entries(registry);
   if (!entries.length)
     return;
-  const record = join22(SENTINEL_DIR, ".owner");
+  const record = join23(SENTINEL_DIR, ".owner");
   let previousOwner = "";
   try {
     previousOwner = readFileSync12(record, "utf8").trim();
@@ -3646,12 +3905,12 @@ function provisionChannels(registry, owner) {
 `);
 }
 function provisionChannel(botName, config, owner, previousOwner) {
-  const channelDir = join22(CHANNELS_DIR, `discord-${botName}`);
+  const channelDir = join23(CHANNELS_DIR, `discord-${botName}`);
   mkdirSync3(channelDir, { recursive: true, mode: 448 });
-  const envFile = join22(channelDir, ".env");
+  const envFile = join23(channelDir, ".env");
   writePrivateFile(envFile, `DISCORD_BOT_TOKEN=${config.token}
 `);
-  const accessFile = join22(channelDir, "access.json");
+  const accessFile = join23(channelDir, "access.json");
   if (existsSync9(accessFile)) {
     if (owner !== null)
       allowOwner(botName, accessFile, owner, previousOwner);
@@ -3663,8 +3922,8 @@ function provisionChannel(botName, config, owner, previousOwner) {
       pending: {}
     }, null, 2));
   }
-  mkdirSync3(join22(channelDir, "approved"), { recursive: true });
-  mkdirSync3(join22(channelDir, "inbox"), { recursive: true });
+  mkdirSync3(join23(channelDir, "approved"), { recursive: true });
+  mkdirSync3(join23(channelDir, "inbox"), { recursive: true });
   log(`[${botName}] Channel config provisioned at ${channelDir}`);
 }
 
@@ -3778,7 +4037,7 @@ async function syncBots() {
   else if (!poolConfig.owner_id)
     log("owner_id is not set in bots.json \u2014 DMs are ignored until it is");
   try {
-    if (statSync4(BOTS_FILE).mode & 63)
+    if (statSync5(BOTS_FILE).mode & 63)
       chmodSync5(BOTS_FILE, 384);
   } catch {}
   provisionChannels(registry, poolConfig.owner_id_malformed ? null : poolConfig.owner_id);
@@ -3804,15 +4063,15 @@ import {
   readFileSync as readFileSync14,
   writeFileSync as writeFileSync5,
   existsSync as existsSync10,
-  readdirSync as readdirSync5,
-  statSync as statSync5,
+  readdirSync as readdirSync6,
+  statSync as statSync6,
   copyFileSync as copyFileSync3,
   chmodSync as chmodSync6,
   rmSync as rmSync16,
   renameSync as renameSync7
 } from "fs";
-import { execFile } from "child_process";
-import { join as join23 } from "path";
+import { execFile as execFile2 } from "child_process";
+import { join as join24 } from "path";
 var PLUGIN_SYNC_INTERVAL_MS = 60000;
 var SYNC_RETRY_AFTER_MS = 60 * 60000;
 var INSTALL_TIMEOUT_MS = 120000;
@@ -3906,17 +4165,17 @@ function readVersion(path) {
     return null;
   }
 }
-var pluginManifest = (root) => join23(root, ".claude-plugin", "plugin.json");
+var pluginManifest = (root) => join24(root, ".claude-plugin", "plugin.json");
 function findCachedPlugin(cacheDir) {
   let best = null;
   let names;
   try {
-    names = readdirSync5(cacheDir);
+    names = readdirSync6(cacheDir);
   } catch {
     return null;
   }
   for (const name of names) {
-    const path = join23(cacheDir, name);
+    const path = join24(cacheDir, name);
     const semver = parseSemver(readVersion(pluginManifest(path)));
     const mtimeMs = mtimeOf(path);
     if (!semver || mtimeMs === undefined)
@@ -3930,17 +4189,17 @@ function findCachedPlugin(cacheDir) {
 function findSyncSource(pluginsDir) {
   let installed = null;
   try {
-    installed = pickInstallPath(readFileSync14(join23(pluginsDir, "installed_plugins.json"), "utf8"));
+    installed = pickInstallPath(readFileSync14(join24(pluginsDir, "installed_plugins.json"), "utf8"));
   } catch {}
   if (installed && existsSync10(pluginManifest(installed)))
     return installed;
-  return findCachedPlugin(join23(pluginsDir, "cache", "discord-sentinel", "discord-sentinel"));
+  return findCachedPlugin(join24(pluginsDir, "cache", "discord-sentinel", "discord-sentinel"));
 }
 function runtimeFilesOf(sourceRoot) {
-  const manifest = join23(sourceRoot, "sentinel", "runtime-files.txt");
+  const manifest = join24(sourceRoot, "sentinel", "runtime-files.txt");
   if (existsSync10(manifest))
     return parseRuntimeManifest(readFileSync14(manifest, "utf8"));
-  return DEFAULT_RUNTIME_FILES.filter((f) => existsSync10(join23(sourceRoot, f.src)));
+  return DEFAULT_RUNTIME_FILES.filter((f) => existsSync10(join24(sourceRoot, f.src)));
 }
 function differs(from, to) {
   const wanted = readFileSync14(from);
@@ -3952,22 +4211,22 @@ function differs(from, to) {
 }
 function reconcileRuntimeFiles(sourceRoot, destDir, files, opts = {}) {
   for (const f of files) {
-    if (!existsSync10(join23(sourceRoot, f.src)))
+    if (!existsSync10(join24(sourceRoot, f.src)))
       throw new Error(`${f.src} is missing from ${sourceRoot}`);
   }
   const copied = [];
   for (const f of files) {
     if (opts.skip?.includes(f.dst))
       continue;
-    const from = join23(sourceRoot, f.src);
-    const to = join23(destDir, f.dst);
+    const from = join24(sourceRoot, f.src);
+    const to = join24(destDir, f.dst);
     if (differs(from, to)) {
       const temp = `${to}.tmp-${process.pid}`;
       copyFileSync3(from, temp);
       chmodSync6(temp, f.mode);
       renameSync7(temp, to);
       copied.push(f.dst);
-    } else if ((statSync5(to).mode & 511) !== f.mode) {
+    } else if ((statSync6(to).mode & 511) !== f.mode) {
       chmodSync6(to, f.mode);
     }
   }
@@ -3976,7 +4235,7 @@ function reconcileRuntimeFiles(sourceRoot, destDir, files, opts = {}) {
 function removeObsoleteFiles(destDir) {
   for (const name of OBSOLETE_FILES) {
     try {
-      rmSync16(join23(destDir, name), { force: true });
+      rmSync16(join24(destDir, name), { force: true });
     } catch {}
   }
 }
@@ -3984,11 +4243,11 @@ function createSyncState() {
   return { busy: false, restarting: false, restarted: false, postponed: false, failedAt: new Map, loggedSkips: new Set };
 }
 async function installSourceDependencies(o, source, files, version, failure) {
-  const marker = join23(o.destDir, ".update-pending");
+  const marker = join24(o.destDir, ".update-pending");
   const resuming = existsSync10(marker);
   const deps = files.filter((f) => DEPENDENCY_FILES.includes(f.dst));
   const previous = deps.map((f) => {
-    const path = join23(o.destDir, f.dst);
+    const path = join24(o.destDir, f.dst);
     try {
       return { path, content: readFileSync14(path) };
     } catch {
@@ -4051,8 +4310,8 @@ async function restartWhenQuiet(o) {
   o.restart();
 }
 async function syncOnce(o, source, version) {
-  const marker = join23(o.destDir, ".update-pending");
-  let action = decideSync(version, readVersion(join23(o.destDir, "package.json")));
+  const marker = join24(o.destDir, ".update-pending");
+  let action = decideSync(version, readVersion(join24(o.destDir, "package.json")));
   if (action === "reconcile" && existsSync10(marker))
     action = "update";
   const skip = (why) => {
@@ -4064,7 +4323,7 @@ async function syncOnce(o, source, version) {
     return skip(`plugin v${version} is older than the deployed version`);
   const files = runtimeFilesOf(source);
   const packaged = files.find((f) => f.dst === "package.json");
-  if (packaged && readVersion(join23(source, packaged.src)) !== version) {
+  if (packaged && readVersion(join24(source, packaged.src)) !== version) {
     return skip(`plugin v${version} has a package.json with another version`);
   }
   const restart = async () => {
@@ -4076,7 +4335,7 @@ async function syncOnce(o, source, version) {
     const { copied } = reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
     if (copied.length)
       log(`Auto-sync: restored ${copied.join(", ")} from plugin v${version}`);
-    const stale = files.some((f) => DEPENDENCY_FILES.includes(f.dst) && differs(join23(source, f.src), join23(o.destDir, f.dst)));
+    const stale = files.some((f) => DEPENDENCY_FILES.includes(f.dst) && differs(join24(source, f.src), join24(o.destDir, f.dst)));
     if (stale && await installSourceDependencies(o, source, files, version, "reconcile_failed")) {
       log(`Auto-sync: dependencies updated for v${version}. Restart due`);
       await restart();
@@ -4086,7 +4345,7 @@ async function syncOnce(o, source, version) {
   if (!packaged || !files.some((f) => f.dst === "sentinel.ts")) {
     throw new Error("the source does not deploy sentinel.ts and package.json");
   }
-  const missing = files.find((f) => !existsSync10(join23(source, f.src)));
+  const missing = files.find((f) => !existsSync10(join24(source, f.src)));
   if (missing)
     throw new Error(`${missing.src} is missing from ${source}`);
   log(`Plugin update detected: v${version}. Syncing from ${source}`);
@@ -4094,9 +4353,9 @@ async function syncOnce(o, source, version) {
   if (!giveUp)
     return;
   const daemon = files.find((f) => f.dst === "sentinel.ts");
-  const staged = join23(o.destDir, STAGED_DAEMON);
+  const staged = join24(o.destDir, STAGED_DAEMON);
   try {
-    copyFileSync3(join23(source, daemon.src), staged);
+    copyFileSync3(join24(source, daemon.src), staged);
     chmodSync6(staged, daemon.mode);
     await o.selfCheck(o.destDir, staged);
   } catch (err) {
@@ -4104,8 +4363,8 @@ async function syncOnce(o, source, version) {
     return giveUp(`the new daemon failed its self-check: ${err.message}`, true);
   }
   reconcileRuntimeFiles(source, o.destDir, files, { skip: ["sentinel.ts", ...DEPENDENCY_FILES] });
-  renameSync7(staged, join23(o.destDir, "sentinel.ts"));
-  writePrivateFile(join23(o.destDir, ".synced-version"), `${version}
+  renameSync7(staged, join24(o.destDir, "sentinel.ts"));
+  writePrivateFile(join24(o.destDir, ".synced-version"), `${version}
 `);
   log(`Auto-sync: v${version} deployed. Restart due`);
   o.state.notice = renderMessage("sync_done", { version });
@@ -4136,12 +4395,12 @@ async function runPluginSync(o) {
 }
 function installDependencies(cwd) {
   return new Promise((resolve4, reject) => {
-    execFile(process.execPath, ["install", "--frozen-lockfile"], { cwd, timeout: INSTALL_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
+    execFile2(process.execPath, ["install", "--frozen-lockfile"], { cwd, timeout: INSTALL_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
   });
 }
 function selfCheckDaemon(cwd, file) {
   return new Promise((resolve4, reject) => {
-    execFile(process.execPath, [file, "--selfcheck"], { cwd, timeout: SELFCHECK_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
+    execFile2(process.execPath, [file, "--selfcheck"], { cwd, timeout: SELFCHECK_TIMEOUT_MS }, (err) => err ? reject(err) : resolve4());
   });
 }
 
@@ -4159,7 +4418,7 @@ async function shutdown() {
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 if (import.meta.main && process.argv.includes("--selfcheck")) {
-  console.log(readVersion(join24(import.meta.dir, "package.json")) ?? readVersion(join24(import.meta.dir, "..", "package.json")) ?? "unknown");
+  console.log(readVersion(join25(import.meta.dir, "package.json")) ?? readVersion(join25(import.meta.dir, "..", "package.json")) ?? "unknown");
   process.exit(0);
 }
 if (import.meta.main) {
@@ -4174,9 +4433,9 @@ if (import.meta.main) {
   if (process.env.CLAUDECODE) {
     log("Started from inside a Claude Code session; its session markers are removed from the sessions this daemon starts");
   }
-  const version = readVersion(join24(SENTINEL_DIR, "package.json")) ?? "unknown";
+  const version = readVersion(join25(SENTINEL_DIR, "package.json")) ?? "unknown";
   const startedAt = Date.now();
-  const statusFile = join24(SENTINEL_DIR, "status.json");
+  const statusFile = join25(SENTINEL_DIR, "status.json");
   setPublishStatus(createStatusPublisher(statusFile, (now) => buildStatus({
     version,
     pid: process.pid,
@@ -4233,8 +4492,11 @@ export {
   stuffChunks,
   startLockMonitor,
   spawnSession,
+  spanText,
   settleProject,
   settingHasToWait,
+  sessionsAnswer,
+  sessionNumbers,
   sessionMessagesProblem,
   sendReply,
   selfCheckDaemon,
@@ -4252,6 +4514,7 @@ export {
   redactSecrets,
   reconcileRuntimeFiles,
   readWhenComplete,
+  readTranscriptTail,
   readSessionPin,
   readNotes,
   readInstalledPluginIds,
@@ -4278,6 +4541,7 @@ export {
   markLaunched,
   literalForScreen,
   listScreenIds,
+  listOpenSessions,
   launchInScreen,
   isValidBotName,
   isOwnerDm,

@@ -64,6 +64,10 @@ export const MESSAGES: Record<string, string> = {
   command_busy: '**{label}** is still waiting for your {command} to take effect. Send that again after it.',
   command_unconfirmed: '⚠️ **{label}**: {command} was typed 10 minutes ago, but nothing shows that it took effect.',
   command_not_typed: '⚠️ **{label}**: {command} could not be typed into its session for 10 minutes. It was not done.',
+  sessions_header: '**Your open sessions** that wait for you, then those at work:',
+  sessions_footer: 'Send **/take <number>** to carry on with one of them here.',
+  sessions_none: 'No session of yours is open on this computer.',
+  sessions_unavailable: "⚠️ I could not list your sessions: this version of Claude Code does not answer `claude agents`. Update Claude Code and try again.",
   command_lost: '⚠️ **{label}**: the session ended before {command} took effect. It was not done.',
 }
 
@@ -74,10 +78,15 @@ export function renderMessage(key: string, vars: Record<string, string>): string
 
 /** How long ago, for a message: whole minutes, hours or days, rounded down. */
 export function agoText(ms: number): string {
+  return `${spanText(ms)} ago`
+}
+
+/** How long, for a message: whole minutes, hours or days, rounded down. */
+export function spanText(ms: number): string {
   const minutes = Math.floor(ms / 60_000)
-  if (minutes < 1) return 'less than a minute ago'
+  if (minutes < 1) return 'less than a minute'
   const [count, unit] = minutes < 60 ? [minutes, 'minute']
     : minutes < 24 * 60 ? [Math.floor(minutes / 60), 'hour']
     : [Math.floor(minutes / (24 * 60)), 'day']
-  return `${count} ${unit}${count === 1 ? '' : 's'} ago`
+  return `${count} ${unit}${count === 1 ? '' : 's'}`
 }

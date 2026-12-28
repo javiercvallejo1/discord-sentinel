@@ -4,6 +4,7 @@ import { readFileSync, statSync, rmSync } from 'fs'
 import { join } from 'path'
 import { type SettingKey, parseSettingValue, saveBotSetting } from './bot-settings.ts'
 import { readSessionPin, resetConversation } from './claude/conversation.ts'
+import { sessionsAnswer } from './claude/open-sessions.ts'
 import { transcriptFacts, type TranscriptFacts } from './claude/transcript.ts'
 import type { CommandRef } from './discord-api.ts'
 import { DM_CHANNEL_RE } from './dm-channel.ts'
@@ -107,7 +108,8 @@ export function runOwnerCommand(botName: string, state: BotState, name: OwnerCom
   if (name === 'help') return { answer: helpText(botName, state.config) }
   if (name === 'usage') return { later: usageAnswer() }
   if (name === 'update') return { later: updateAnswer() }
-  if (name === 'sessions' || name === 'take' || name === 'back') return { answer: 'Not available yet.' }
+  if (name === 'sessions') return { later: sessionsAnswer(botName) }
+  if (name === 'take' || name === 'back') return { answer: 'Not available yet.' }
   const { label } = state.config
   if (name === 'compact' || name === 'goal') {
     const asked = typedRequest(label, name, rest)

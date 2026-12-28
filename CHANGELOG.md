@@ -8,6 +8,9 @@ A beta, for a test bot. Updating needs nothing in `bots.json`.
 
 ### Added
 
+- **`/sessions`** lists your own Claude Code sessions that are open on the computer: name, folder, state, how long, and the last thing each said. The numbers it gives are what `/take` uses.
+- Text from other sessions that a bot sends to Discord never pings anyone: replies no longer resolve mentions.
+
 ## [2.6.0] - 2026-12-24
 
 Updating from 2.5 needs nothing in `bots.json`: `/update`. The new commands also reach a running session, if it was started by 2.3.0 or later.

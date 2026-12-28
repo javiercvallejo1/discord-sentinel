@@ -65,7 +65,7 @@ export interface SessionPin {
   at: number  // mtime of session.json in epoch ms; the JSON's own "at" only has second resolution
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Null when there is no usable pin: no file, bad JSON, no UUID session_id or no transcript_path. */
 export function readSessionPin(runDir: string): SessionPin | null {

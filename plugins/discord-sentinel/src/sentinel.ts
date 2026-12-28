@@ -48,7 +48,7 @@ import { wakingBot } from './wake.ts'
 export { resolveSentinelDir, createSentinelDirs, BOT_NAME_RE, isValidBotName, runDirFor } from './paths.ts'
 export { type BotState, newBotState, markLaunched } from './state.ts'
 export { redactSecrets, pruneLogs } from './log.ts'
-export { MESSAGES, renderMessage, agoText } from './messages.ts'
+export { MESSAGES, renderMessage, agoText, spanText } from './messages.ts'
 export { type CommandRef, sendReply } from './discord-api.ts'
 export { matchScreenSessions, quitScreen, listScreenIds } from './screen.ts'
 export {
@@ -114,6 +114,15 @@ export {
   resolveClaudeBin,
   spawnSession,
 } from './claude/launch.ts'
+export {
+  type AgentsRun,
+  type OpenSession,
+  type TranscriptTail,
+  listOpenSessions,
+  readTranscriptTail,
+  sessionsAnswer,
+  sessionNumbers,
+} from './claude/open-sessions.ts'
 export { type Note, nextRepeat, readNotes, noteWhat, notesList } from './notes.ts'
 export { forgetDmChannels } from './dm-channel.ts'
 export {

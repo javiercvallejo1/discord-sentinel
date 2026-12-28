@@ -97,7 +97,7 @@ For a sleeping bot this comes with the DM that wakes it, as above. In a running 
 
 `/usage` lists every bot with its tokens today and over the last 7 days, in three kinds: **written** (what the bot wrote: output), **new** (input read for the first time) and **re-read** (the conversation, read again from the cache with every turn, so it is by far the largest). A bot that has used none says `none`.
 
-The sentinel counts what a bot's own sessions use, helpers included, in `run/<bot>/usage.json`, which only you can read. The counts start when 2.7 is installed: what was used before is not counted, and neither is what you do in a bot's folder in a terminal. They are tokens, not a share of your plan's limit: Claude Code's own `/usage` shows that. A day is the local date; 35 days are kept.
+The sentinel counts what a bot's own sessions use, helpers included, in `run/<bot>/usage.json`, which only you can read. The counts start when 2.7 is installed: what was used before is not counted (a session already running at the update is counted from its start), and neither is what you do in a bot's folder in a terminal. They are tokens, not a share of your plan's limit: Claude Code's own `/usage` shows that. A day is the local date; 35 days are kept.
 
 ## Commands in Claude Code
 

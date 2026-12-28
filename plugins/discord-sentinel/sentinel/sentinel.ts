@@ -2483,7 +2483,6 @@ var MAX_HELPER_DEPTH = 4;
 var MAX_HELPER_FILES = 500;
 var READ_SLICE = 8 * 1024 * 1024;
 var ANSWER_LIMIT = 1900;
-var lastRun = new Map;
 var failed = new Set;
 var pad = (value) => String(value).padStart(2, "0");
 var dayKey = (at) => {
@@ -2503,9 +2502,9 @@ function readUsageLedger(botName, sentinelDir = SENTINEL_DIR, now = Date.now()) 
 }
 function trackUsage(botName, state, opts = {}) {
   const now = opts.now ?? Date.now();
-  if (!opts.force && now - (lastRun.get(botName) ?? -Infinity) < EVERY_MS)
+  if (!opts.force && now - (state.usageAt ?? -Infinity) < EVERY_MS)
     return;
-  lastRun.set(botName, now);
+  state.usageAt = now;
   try {
     countUsage(botName, state.sessionStartedAt, now, opts.sentinelDir ?? SENTINEL_DIR);
   } catch (err) {
@@ -2691,6 +2690,11 @@ function formatTokens(value) {
   return String(value);
 }
 var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function countedFrom(ledger) {
+  const oldest = Object.keys(ledger.days).sort()[0];
+  const [year, month, day] = oldest ? oldest.split("-").map(Number) : [];
+  return oldest ? Math.min(ledger.since, new Date(year, month - 1, day).getTime()) : ledger.since;
+}
 function usageAnswerFor(pool, opts = {}) {
   const now = opts.now ?? Date.now();
   const dir = opts.sentinelDir ?? SENTINEL_DIR;
@@ -2699,8 +2703,8 @@ function usageAnswerFor(pool, opts = {}) {
   let since;
   for (const [name, { config }] of pool) {
     const ledger = readUsageLedger(name, dir, now);
-    if (ledger.since < (since ?? Infinity) && Object.keys(ledger.files).length + Object.keys(ledger.days).length > 0)
-      since = ledger.since;
+    if (Object.keys(ledger.files).length + Object.keys(ledger.days).length > 0)
+      since = Math.min(since ?? Infinity, countedFrom(ledger));
     const sum = (keys) => keys.reduce((total, key) => {
       const day = ledger.days[key];
       return day ? { o: total.o + day.o, n: total.n + day.n, r: total.r + day.r } : total;

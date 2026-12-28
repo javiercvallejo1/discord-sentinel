@@ -34,7 +34,6 @@ export interface UsageOptions {
   force?: boolean  // Without the 30 second wait
 }
 
-const lastRun = new Map<string, number>()
 const failed = new Set<string>()
 
 const pad = (value: number) => String(value).padStart(2, '0')
@@ -58,10 +57,10 @@ export function readUsageLedger(botName: string, sentinelDir = SENTINEL_DIR, now
  * Add what the bot's session has used since the last look: its pinned
  * conversation, the ones it followed, and their helpers. Never throws.
  */
-export function trackUsage(botName: string, state: { sessionStartedAt?: number }, opts: UsageOptions = {}) {
+export function trackUsage(botName: string, state: { sessionStartedAt?: number; usageAt?: number }, opts: UsageOptions = {}) {
   const now = opts.now ?? Date.now()
-  if (!opts.force && now - (lastRun.get(botName) ?? -Infinity) < EVERY_MS) return
-  lastRun.set(botName, now)
+  if (!opts.force && now - (state.usageAt ?? -Infinity) < EVERY_MS) return
+  state.usageAt = now
   try {
     countUsage(botName, state.sessionStartedAt, now, opts.sentinelDir ?? SENTINEL_DIR)
   } catch (err: any) {
@@ -220,6 +219,13 @@ export function formatTokens(value: number): string {
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
+/** A session adopted after a restart can reach back before `since`: the oldest day counted is then earlier. */
+function countedFrom(ledger: Ledger): number {
+  const oldest = Object.keys(ledger.days).sort()[0]
+  const [year, month, day] = oldest ? oldest.split('-').map(Number) : []
+  return oldest ? Math.min(ledger.since, new Date(year, month - 1, day).getTime()) : ledger.since
+}
+
 /** The answer to /usage, for these bots. */
 export function usageAnswerFor(pool: Iterable<[string, { config: { label: string } }]>, opts: UsageOptions = {}): string {
   const now = opts.now ?? Date.now()
@@ -229,7 +235,7 @@ export function usageAnswerFor(pool: Iterable<[string, { config: { label: string
   let since: number | undefined
   for (const [name, { config }] of pool) {
     const ledger = readUsageLedger(name, dir, now)
-    if (ledger.since < (since ?? Infinity) && Object.keys(ledger.files).length + Object.keys(ledger.days).length > 0) since = ledger.since
+    if (Object.keys(ledger.files).length + Object.keys(ledger.days).length > 0) since = Math.min(since ?? Infinity, countedFrom(ledger))
     const sum = (keys: string[]): Day => keys.reduce((total, key) => {
       const day = ledger.days[key]
       return day ? { o: total.o + day.o, n: total.n + day.n, r: total.r + day.r } : total

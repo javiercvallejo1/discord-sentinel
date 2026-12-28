@@ -202,14 +202,18 @@ describe('the answer', () => {
   test('lists every bot, with today and the last 7 days', () => {
     ledgerFor('test-ans-0', {
       '2026-12-27': { o: 45_000, n: 1_200_000, r: 88_000_000 },
-      '2026-12-22': { o: 1000, n: 1000, r: 1000 },
-      '2026-12-20': { o: 999_999, n: 1, r: 1 },
+      '2026-12-26': { o: 1000, n: 1000, r: 1000 },
     })
     const text = usageAnswerFor(pool('Agent 1', 'Agent 2'), { now: NOW, sentinelDir: dir })
-    expect(text).toContain('**Tokens used** (counted since 27 Dec)')
+    expect(text).toContain('**Tokens used** (counted since 26 Dec)')
     expect(text).toContain('**Agent 1** · today: 45k written, 1.2M new, 88M re-read · 7 days: 46k written, 1.2M new, 88M re-read')
     expect(text).toContain('**Agent 2** · today: none · 7 days: none')
     expect(text).toContain('Written = output.')
+  })
+
+  test('counted since is not later than the oldest day counted', () => {
+    ledgerFor('test-ans-0', { '2026-12-25': { o: 1, n: 1, r: 1 } })
+    expect(usageAnswerFor(pool('Agent 1'), { now: NOW, sentinelDir: dir })).toContain('(counted since 25 Dec)')
   })
 
   test('says so when no bot has a ledger', () => {
